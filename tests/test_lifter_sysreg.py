@@ -26,10 +26,22 @@ class MrsTpidrTests(unittest.TestCase):
         # mrs x3, tpidr_el0
         self.assertEqual(dec(0xD53BD043), "x[3] = 0x6FFE0000ULL;")
 
-    def test_mrs_cntpct_uses_host_clock(self):
+    def test_mrs_cntpct_uses_monotonic_clock(self):
         out = dec(0xD53BE025)  # mrs x5, cntpct_el0
-        self.assertIn("clock()", out)
+        self.assertIn("clock_gettime", out)
         self.assertIn("x[5]", out)
+
+    def test_mrs_cntfrq_reads_19_2mhz(self):
+        # mrs x5, cntfrq_el0 — must not read 0 (guest calibration divides by it)
+        self.assertEqual(dec(0xD53BE005), "x[5] = 19200000ULL;")
+
+    def test_clrex_clears_exclusive_monitor(self):
+        # CLREX encoding lives in hint space; must not be swallowed by MSR block
+        self.assertEqual(dec(0xD503305F), "recomp_xaddr = ~0ULL;")
+
+    def test_msr_nzcv_xzr_clears_flags(self):
+        out = dec(0xD51B421F)  # msr nzcv, xzr
+        self.assertIn("fl_n = (int)((0ULL >> 31)", out)
 
     def test_mrs_nzcv_composes_flags(self):
         out = dec(0xD53B4202)  # mrs x2, nzcv

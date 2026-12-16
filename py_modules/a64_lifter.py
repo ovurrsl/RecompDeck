@@ -165,6 +165,10 @@ def decode_a64_instruction(
     if (insn & 0xFFE0001F) == 0xD4000001:
         imm16 = (insn >> 5) & 0xFFFF
         return f"x[0] = api->svc_dispatch(0x{imm16:04X}u, x);"
+    # CLREX must precede the MSR catch-all below: its encoding lives in the
+    # hint/system space (0xD5033xxx) that the MSR mask would swallow.
+    if (insn & 0xFFFFF0FF) == 0xD503305F:
+        return "recomp_xaddr = ~0ULL;"
     # MRS (system register read): 11010101001 sysreg Rt.  Only a few registers
     # have meaningful values in the single-threaded host model (sysreg field
     # values verified against sdk module text); unknown registers read as
@@ -176,9 +180,15 @@ def decode_a64_instruction(
         sreg = (insn >> 5) & 0x7FFF
         if sreg in (0x5E82, 0x5E83):  # TPIDR_EL0 / TPIDRRO_EL0
             return f"x[{rt}] = 0x{GUEST_TLS_BASE:X}ULL;"
-        if sreg in (0x5F01, 0x5F02):  # CNTPCT_EL0 / CNTVCT_EL0 (~19.2 MHz)
-            return ("{ extern unsigned long clock(void); "
-                    f"x[{rt}] = (uint64_t)clock() * 192ULL / 10ULL; }}")
+        if sreg == 0x5F00:  # CNTFRQ_EL0 (19.2 MHz, matches counter scaling below)
+            return f"x[{rt}] = 19200000ULL;"
+        # NOTE: the emitted block declares clock_gettime(int, void*) locally.
+        # Never add <time.h> to the lifter preamble — its prototype would
+        # clash with this block-scope declaration (C99 incompatible decl).
+        if sreg in (0x5F01, 0x5F02):  # CNTPCT_EL0 / CNTVCT_EL0 (~19.2 MHz, monotonic)
+            return ("{ extern int clock_gettime(int, void *); "
+                    "struct { long tv_sec; long tv_nsec; } _cts; clock_gettime(1, (void *)&_cts); "
+                    f"x[{rt}] = (uint64_t)_cts.tv_sec * 19200000ULL + (uint64_t)_cts.tv_nsec * 192ULL / 10000ULL; }}")
         if sreg == 0x5A10:  # NZCV
             return (f"x[{rt}] = ((uint64_t)(fl_n != 0) << 31) | ((uint64_t)(fl_z != 0) << 30) "
                     f"| ((uint64_t)(fl_c != 0) << 29) | ((uint64_t)(fl_v != 0) << 28);")
@@ -191,8 +201,8 @@ def decode_a64_instruction(
     if (insn & 0xFFE00000) == 0xD5000000:
         sreg = (insn >> 5) & 0x7FFF
         rt = insn & 0x1F
-        if sreg == 0x5A10 and rt != 31:  # MSR NZCV, Rt
-            src = f"x[{rt}]"
+        if sreg == 0x5A10:  # MSR NZCV, Rt (XZR source clears all flags)
+            src = "0ULL" if rt == 31 else f"x[{rt}]"
             return (f"fl_n = (int)(({src} >> 31) & 1ULL); fl_z = (int)(({src} >> 30) & 1ULL); "
                     f"fl_c = (int)(({src} >> 29) & 1ULL); fl_v = (int)(({src} >> 28) & 1ULL);")
         return "/* msr/hint no-op */"

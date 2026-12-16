@@ -43,7 +43,7 @@ static int hle_guest_range_ok(uint64_t addr, uint64_t len) {
         }
         return 0;
     }
-    return 1; /* no window table linked: arena bounds only */
+    return 0; /* fail closed: no window table linked — never deref PROT_NONE arena */
 }
 
 uint8_t *hle_get_hid_shared_mem(void) {
@@ -76,44 +76,57 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             return 0;
         case HLE_SVC_MAP_MEMORY:
             /* svcMapMemory(dst=x0, src=x1, size=x2): both ranges live in the
-               same arena, so this is a host memcpy when fully mapped. */
-            if (x[2] > 0 && hle_guest_range_ok(x[0], x[2]) && hle_guest_range_ok(x[1], x[2])) {
+               same arena, so this is a host memcpy when fully mapped (copy,
+               not alias — known limitation).  Unmapped ranges fail loudly
+               instead of silently pretending the map happened. */
+            if (x[2] > 0 && x[2] < (1ULL << 32) && hle_guest_range_ok(x[0], x[2]) && hle_guest_range_ok(x[1], x[2])) {
                 memmove(g_hle_guest_base + x[0], g_hle_guest_base + x[1], (size_t)x[2]);
+                x[0] = 0;
+                return 0;
             }
-            x[0] = 0;
-            return 0;
+            fprintf(stderr, "[HLE] svcMapMemory unmapped range dst=0x%llx src=0x%llx size=0x%llx\n",
+                    (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2]);
+            x[0] = 0xF401ULL;
+            return 0xF401;
         case HLE_SVC_UNMAP_MEMORY:
-            /* svcUnmapMemory(dst=x0, size=x1) */
-            if (x[1] > 0 && hle_guest_range_ok(x[0], x[1])) {
-                memset(g_hle_guest_base + x[0], 0, (size_t)x[1]);
+            /* svcUnmapMemory(dst=x0, src=x1, size=x2): clear the dst alias. */
+            if (x[2] > 0 && x[2] < (1ULL << 32) && hle_guest_range_ok(x[0], x[2])) {
+                memset(g_hle_guest_base + x[0], 0, (size_t)x[2]);
             }
             x[0] = 0;
             return 0;
         case HLE_SVC_QUERY_MEMORY: {
-            /* svcQueryMemory(info=x0, charac=x1, addr=x2).  MemoryInfo is
-               40 bytes (base,size,state,attr,perm,...); MemoryCharacterisation
-               is 36 bytes (state,attr,perm,refcount,...).  Report one RW
-               page-block at the queried address so walkers make progress. */
+            /* svcQueryMemory(info*=x0, addr=x2): write the 40-byte MemoryInfo
+               (base,size,state,attr,perm,type) through x0; PageInfo comes
+               back in register x1 (real kernel ABI — x1 is NOT a pointer).
+               Size spans to the end of the containing mapped window so
+               region walkers make progress in one step. */
             uint64_t addr = x[2] & ~0xFFFULL;
+            uint64_t size = 0x1000;
+            uint32_t state = 0x02, perm = 0x03; /* in-window: IPC/RW */
+            int found = 0;
+            if ((const void *)GUEST_WINDOWS != NULL && &GUEST_WINDOWS_COUNT != NULL) {
+                uint64_t next = 0;
+                for (size_t wi = 0; wi < GUEST_WINDOWS_COUNT; wi++) {
+                    uint64_t wb = GUEST_WINDOWS[wi].base, ws = GUEST_WINDOWS[wi].size;
+                    if (addr >= wb && addr - wb < ws) { size = ws - (addr - wb); found = 1; break; }
+                    if (wb > addr && (next == 0 || wb < next)) next = wb;
+                }
+                if (!found) { /* PROT_NONE gap: Free region up to the next window */
+                    state = 0x00; perm = 0x00;
+                    size = next ? (next - addr) : 0x10000;
+                }
+            }
             if (x[0] && hle_guest_range_ok(x[0], 40)) {
                 uint8_t *info = g_hle_guest_base + x[0];
-                uint64_t size = 0x1000;
-                uint32_t state = 0x02, perm = 0x03; /* state=IPC, perm=RW */
                 memset(info, 0, 40);
                 memcpy(info + 0, &addr, 8);
                 memcpy(info + 8, &size, 8);
                 memcpy(info + 16, &state, 4);
                 memcpy(info + 24, &perm, 4);
             }
-            if (x[1] && hle_guest_range_ok(x[1], 36)) {
-                uint8_t *ch = g_hle_guest_base + x[1];
-                uint32_t state = 0x02, perm = 0x03, refcount = 1;
-                memset(ch, 0, 36);
-                memcpy(ch + 0, &state, 4);
-                memcpy(ch + 8, &perm, 4);
-                memcpy(ch + 12, &refcount, 4);
-            }
             x[0] = 0;
+            x[1] = 0; /* PageInfo register return */
             return 0;
         }
         case HLE_SVC_EXIT_PROCESS:
@@ -123,7 +136,12 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             fprintf(stderr, "[HLE] svcExitProcess\n");
             fflush(stderr);
             _exit(0);
-        case HLE_SVC_SLEEP_THREAD_ALT:
+        case HLE_SVC_EXIT_THREAD:
+            /* svcExitThread never returns; in the single-threaded model we
+               log and return Result=0 so execution continues. */
+            fprintf(stderr, "[HLE] svcExitThread (ignored, single-threaded)\n");
+            x[0] = 0;
+            return 0;
         case HLE_SVC_SLEEP_THREAD:
             if ((int64_t)x[0] > 0) {
                 struct timespec ts;

@@ -28,7 +28,7 @@ typedef enum {
     HLE_SVC_UNMAP_MEMORY                   = 0x05,
     HLE_SVC_QUERY_MEMORY                   = 0x06,
     HLE_SVC_EXIT_PROCESS         = 0x07,
-    HLE_SVC_SLEEP_THREAD_ALT     = 0x0A,
+    HLE_SVC_EXIT_THREAD          = 0x0A,
     HLE_SVC_SLEEP_THREAD         = 0x0B,
     HLE_SVC_GET_CUR_PROC         = 0x13,
     HLE_SVC_CLOSE_HANDLE         = 0x16,

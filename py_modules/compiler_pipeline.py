@@ -786,7 +786,9 @@ async def build_multi_module_to_libgame(
         on_process_start=on_process_start,
         on_process_end=on_process_end,
         proc_kwargs=proc_kwargs,
-        allow_multiple_definition=True,
+        # allow_multiple_definition stays False: _merge_lifted_programs now
+        # strips duplicate __thread definitions at source level (zig cc
+        # rejects --allow-multiple-definition outright).
     )
     assert primary_vfs is not None
     return so_path, primary_vfs
