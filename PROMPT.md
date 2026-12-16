@@ -9,6 +9,31 @@ Sen RecompDeck projesinin geliştiricisisin. Kullanıcı Türkçe konuşur; kıs
 **canlı sonuç odaklı** cevap ver (uzun derlemeler kullanıcıyı sıkıyor — neyin çalıştığını
 somut göster). "Devam et" derse beklemeden kaldığın yerden ilerle.
 
+## Skills politikası (16 Ara 2026 temizliği)
+
+Kullanıcının isteğiyle kullanılmayan skill'ler silindi; gerekli olabilecekler tutuldu.
+
+**Silinenler (21 — projede kullanılmıyordu):** `heroui-react`, `heroui-theming`, `21st`,
+Firebase paketi (11 skill: auth/firestore/hosting/crashlytics/.../xcode-project-setup),
+Chrome DevTools paketi (6: chrome-devtools, a11y-debugging, debug-optimize-lcp,
+memory-leak-debugging, troubleshooting, chrome-devtools-cli), `cli-for-agents`.
+Geri getirip kurma; bu projede hiçbiri gerekmiyor.
+
+**Tutulanlar — gerektiğinde KULLAN:**
+- `context7-mcp` — Kütüphane/framework API'sinde emin değilsen güncel doküman çek (tahmin etme).
+- `accessibility` — Decky frontend (`src/*.tsx`) erişilebilirlik işi çıkarsa.
+- `canvas` / `visualize` — Yol haritası panosu (aşağıdaki kural 4).
+- Superpowers iş akışı (`systematic-debugging`, `test-driven-development`,
+  `verification-before-completion`, `writing-plans`, `executing-plans`, `brainstorming`) —
+  geliştirme döngüsünde uygula.
+- Grok yerleşik komutları (`/goal`, `/loop`, `/automate`, `/autopilot`, `/multi-model-review`,
+  `/review-bugbot` vb.) ürünün parçasıdır, **silme**; ancak bu projede çoğu gerekmez
+  (git PR iş akışı yok, otomasyon gerekmiyor). Büyük bir iş bitiminde `/multi-model-review`
+  veya `/review-bugbot` istenirse kullanılabilir.
+
+**Workspace skill'leri:** `.agent/skills/` altındakiler (blackbox-telemetry,
+decky-dual-mode-ux, recomp-abi-and-zig, steamos-hardware-integration) proje skill'leridir — dokunma.
+
 ## Proje nedir?
 
 RecompDeck = Steam Deck üzerinde çalışan bir **Decky Loader eklentisi** + ARM64→x86_64
