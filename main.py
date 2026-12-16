@@ -1,0 +1,742 @@
+# SPDX-License-Identifier: MIT
+import asyncio
+import json
+import os
+import sys
+import time
+import shutil
+import signal
+import socket
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+# Decky Loader v3 sandboxed plugins are exec'd in isolated mode WITHOUT the
+# plugin directory on sys.path, so `import py_modules...` fails with
+# ModuleNotFoundError and the backend never starts (verified on device:
+# all backend RPCs dead while the frontend JS still loads). Insert the
+# plugin root explicitly — harmless when the loader already does it.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from py_modules.auto_discovery import scan_emulator_locations
+from py_modules.cloud_drive import import_external_save, render_device_auth_qr_svg
+from py_modules.compiler_pipeline import TitlePackage, build_title_package_to_libgame
+from py_modules.diagnostics import (
+    HleSpoofRegistry,
+    harvest_blackbox_shm,
+    start_live_console_server,
+)
+from py_modules.lan_archive import (
+    park_game_to_lan,
+    restore_game_from_lan,
+    start_web_dropzone_server,
+)
+
+# Persistent data root outside immutable SteamOS /usr partition
+DATA_ROOT = Path(os.environ.get("RECOMPDECK_DATA_DIR", "/home/deck/homebrew/data/RecompDeck"))
+BIN_DIR = DATA_ROOT / "bin"
+KEYS_DIR = DATA_ROOT / "keys"
+GAMES_DIR = DATA_ROOT / "games"
+SAVES_DIR = DATA_ROOT / "saves"
+LOGS_DIR = DATA_ROOT / "logs"
+CACHE_DIR = DATA_ROOT / "cache" / "build_chunks"
+LAN_COLD_DIR = DATA_ROOT / "lan_archive"
+UPLOADS_DIR = DATA_ROOT / "uploads"
+SETTINGS_PATH = DATA_ROOT / "settings.json"
+RUNNER_BIN = BIN_DIR / "deck-recomp-runner"
+RUNNER_PREV_BIN = BIN_DIR / "deck-recomp-runner.prev"
+IPC_SOCK_PATH = os.environ.get("RECOMPDECK_SOCK_PATH", "/tmp/deck-recomp.sock")
+BLACKBOX_SHM_PATH = Path(os.environ.get("RECOMPDECK_BLACKBOX_PATH", "/dev/shm/recomp_blackbox.bin"))
+PLUGIN_ROOT = Path(__file__).resolve().parent
+
+
+DECK_UID = int(os.environ.get("RECOMPDECK_UID", "1000"))
+DECK_GID = int(os.environ.get("RECOMPDECK_GID", "1000"))
+
+
+def deck_proc_kwargs() -> Dict[str, Any]:
+    """Decky runs plugins as root: drop children (compiler, runner) to the deck user."""
+    return {"user": DECK_UID, "group": DECK_GID} if os.geteuid() == 0 else {}
+
+
+def chown_deck(path: Path, recursive: bool = False) -> None:
+    if os.geteuid() != 0:
+        return
+    targets = [path] + (list(path.rglob("*")) if recursive and path.is_dir() else [])
+    for t in targets:
+        try:
+            os.chown(t, DECK_UID, DECK_GID, follow_symlinks=False)
+        except OSError:
+            pass
+
+
+HID_UDEV_RULE = '/etc/udev/rules.d/99-recompdeck-hid.rules'
+
+
+def install_hid_udev_rule(path: str = HID_UDEV_RULE) -> bool:
+    """One-time (root) udev rule so the deck user can open Neptune/DualSense hidraw for LRA haptics."""
+    if os.geteuid() != 0 or os.path.exists(path):
+        return False
+    rule = (
+        'KERNEL=="hidraw*", ATTRS{idVendor}=="28de", MODE="0660", TAG+="uaccess"\n'
+        'KERNEL=="hidraw*", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ce6", MODE="0660", TAG+="uaccess"\n'
+    )
+    try:
+        Path(path).write_text(rule)
+        os.system("udevadm control --reload >/dev/null 2>&1")
+        return True
+    except OSError:
+        return False
+
+
+class Plugin:
+    def __init__(self) -> None:
+        self._active_build_pids: List[int] = []
+        self._game_running: bool = False
+        self._current_title_id: Optional[str] = None
+        self._developer_mode: bool = False
+        self._telemetry_mode: int = 0
+        self._spoof_registry: HleSpoofRegistry = HleSpoofRegistry()
+        self._live_console_server: Optional[asyncio.AbstractServer] = None
+        self._dropzone_server: Optional[asyncio.AbstractServer] = None
+        self._dropzone_enabled: bool = False
+        self._build_progress_pct: int = 0
+        self._build_active_title: Optional[str] = None
+        self._build_chunk_detail: str = ""
+        self._sleeping: bool = False
+        self._pending_sync: set = set()
+
+    def _load_settings(self) -> None:
+        """Restore persisted developer/dropzone toggles (survive plugin restarts)."""
+        try:
+            data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        self._developer_mode = bool(data.get("developer_mode", False))
+        mode = data.get("telemetry_mode", 0)
+        self._telemetry_mode = max(0, min(3, int(mode))) if isinstance(mode, int) else 0
+        if not self._developer_mode:
+            self._telemetry_mode = 0
+        self._dropzone_enabled = bool(data.get("dropzone_enabled", False))
+
+    def _save_settings(self) -> None:
+        try:
+            SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = SETTINGS_PATH.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "developer_mode": self._developer_mode,
+                        "telemetry_mode": self._telemetry_mode,
+                        "dropzone_enabled": self._dropzone_enabled,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            tmp.replace(SETTINGS_PATH)
+        except OSError:
+            pass  # persistence must never crash a toggle at runtime
+
+    async def _main(self) -> None:
+        for d in (DATA_ROOT, BIN_DIR, KEYS_DIR, GAMES_DIR, SAVES_DIR, LOGS_DIR, CACHE_DIR, LAN_COLD_DIR, UPLOADS_DIR):
+            d.mkdir(parents=True, exist_ok=True)
+        chown_deck(DATA_ROOT, recursive=False)
+        for d in (DATA_ROOT, BIN_DIR, KEYS_DIR, GAMES_DIR, SAVES_DIR, LOGS_DIR, CACHE_DIR, LAN_COLD_DIR, UPLOADS_DIR):
+            chown_deck(d)
+        install_hid_udev_rule()
+        self._load_settings()
+        await self._sync_live_console_lifecycle()
+        if self._dropzone_enabled:
+            await self.toggle_web_dropzone(True)
+        asyncio.create_task(self._watch_prepare_for_sleep())
+
+    async def _watch_prepare_for_sleep(self) -> None:
+        """
+        On PrepareForSleep D-Bus signal:
+        - If game is running: freeze/unfreeze virtual ARM clock via Unix socket IPC.
+        - If idle: safe window for pre-sleep cloud/LAN sync.
+        """
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "dbus-monitor",
+                "--system",
+                "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            if not proc.stdout:
+                return
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                if b"boolean true" in line:
+                    self._sleeping = True  # never touch the network while suspending
+                    if self._game_running:
+                        try:
+                            await self._ipc_request({"cmd": "prepare_for_sleep", "enabled": True, "host_ns": time.monotonic_ns()})
+                        except Exception:
+                            pass
+                elif b"boolean false" in line and not self._game_running:
+                    self._sleeping = False
+                    asyncio.create_task(self._flush_pending_sync(delay=10.0))
+                elif b"boolean false" in line and self._game_running:
+                    self._sleeping = False
+                    try:
+                        await self._ipc_request({"cmd": "prepare_for_sleep", "enabled": False, "host_ns": time.monotonic_ns()})
+                    except Exception:
+                        pass
+        except FileNotFoundError:
+            pass
+
+    async def _unload(self) -> None:
+        await self._stop_dropzone()
+        await self._stop_live_console()
+        self._resume_builds()
+
+    async def toggle_web_dropzone(self, enabled: bool) -> bool:
+        """Enable/disable http://steamdeck.local:8484 NSP/XCI Web Dropzone (strictly blocked during gameplay)."""
+        if self._game_running or not enabled:
+            await self._stop_dropzone()
+            self._dropzone_enabled = False
+            self._save_settings()
+            return False
+        if self._dropzone_server is None:
+            try:
+                self._dropzone_server = await start_web_dropzone_server(UPLOADS_DIR)
+            except OSError:
+                self._dropzone_server = None
+                self._dropzone_enabled = False
+                self._save_settings()
+                return False
+        self._dropzone_enabled = True
+        self._save_settings()
+        return True
+
+    async def _stop_dropzone(self) -> None:
+        if self._dropzone_server is not None:
+            self._dropzone_server.close()
+            await self._dropzone_server.wait_closed()
+            self._dropzone_server = None
+
+    async def _forward_spoof_to_runner(self, svc_id: int, result_code: Optional[int]) -> None:
+        if not self._developer_mode:
+            return
+        try:
+            if result_code is None:
+                await self._ipc_request({"cmd": "clear_spoof_svc", "svc_id": int(svc_id)})
+            else:
+                await self._ipc_request({"cmd": "spoof_svc", "svc_id": int(svc_id), "result": int(result_code)})
+        except Exception:
+            pass
+
+    async def set_hle_spoof(self, service: str, result: int = 0, svc_id: Optional[int] = None) -> Dict[str, Any]:
+        """Developer Mode live HLE/SVC spoof RPC: updates registry and forwards to runner IPC."""
+        if not self._developer_mode:
+            return {"status": "developer_mode_off", "spoofs": {}}
+        from py_modules.diagnostics import parse_svc_id
+
+        self._spoof_registry.set_override(service, result)
+        resolved = parse_svc_id(service, svc_id)
+        if resolved is not None:
+            await self._forward_spoof_to_runner(resolved, result)
+        return {"status": "ok", "spoofs": self._spoof_registry.snapshot()}
+
+    async def clear_hle_spoof(self, service: str, svc_id: Optional[int] = None) -> Dict[str, Any]:
+        from py_modules.diagnostics import parse_svc_id
+
+        self._spoof_registry.clear_override(service)
+        resolved = parse_svc_id(service, svc_id)
+        if resolved is not None:
+            await self._forward_spoof_to_runner(resolved, None)
+        return {"status": "ok", "spoofs": self._spoof_registry.snapshot()}
+
+    async def _sync_live_console_lifecycle(self) -> None:
+        """Allocate :8485 Live Console ONLY when Developer Mode is ON and Telemetry Mode >= 2."""
+        should_run = self._developer_mode and self._telemetry_mode >= 2
+        if should_run and self._live_console_server is None:
+            try:
+                self._live_console_server = await start_live_console_server(
+                    BLACKBOX_SHM_PATH,
+                    self._spoof_registry,
+                    on_spoof_ipc=self._forward_spoof_to_runner,
+                )
+            except OSError:
+                self._live_console_server = None
+        elif not should_run and self._live_console_server is not None:
+            await self._stop_live_console()
+
+    async def _stop_live_console(self) -> None:
+        if self._live_console_server is not None:
+            self._live_console_server.close()
+            await self._live_console_server.wait_closed()
+            self._live_console_server = None
+
+    def _register_build_pid(self, pid: int) -> None:
+        if pid not in self._active_build_pids:
+            self._active_build_pids.append(pid)
+        if self._game_running:
+            try:
+                os.killpg(pid, signal.SIGSTOP)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def _unregister_build_pid(self, pid: int) -> None:
+        if pid in self._active_build_pids:
+            self._active_build_pids.remove(pid)
+
+    def _pause_builds(self) -> None:
+        """Pause background compilation jobs (SIGSTOP) when a game starts."""
+        for pid in list(self._active_build_pids):
+            try:
+                os.killpg(pid, signal.SIGSTOP)
+            except ProcessLookupError:
+                self._unregister_build_pid(pid)
+            except PermissionError:
+                pass
+
+    def _resume_builds(self) -> None:
+        """Resume background compilation jobs (SIGCONT) when a game exits."""
+        for pid in list(self._active_build_pids):
+            try:
+                os.killpg(pid, signal.SIGCONT)
+            except ProcessLookupError:
+                self._unregister_build_pid(pid)
+            except PermissionError:
+                pass
+
+    async def get_studio_state(self) -> Dict[str, Any]:
+        keys_present = (KEYS_DIR / "prod.keys").is_file()
+        games: List[Dict[str, Any]] = []
+        if GAMES_DIR.is_dir():
+            for entry in sorted(GAMES_DIR.iterdir()):
+                if not entry.is_dir():
+                    continue
+                has_so = (entry / "libgame.so").is_file()
+                parked = (entry / "PARKED_ON_LAN").is_file()
+                if has_so or parked:
+                    manifest_path = entry / "manifest.json"
+                    name = entry.name
+                    if manifest_path.is_file():
+                        try:
+                            name = json.loads(manifest_path.read_text()).get("name", entry.name)
+                        except Exception:
+                            pass
+                    games.append(
+                        {
+                            "title_id": entry.name,
+                            "name": name,
+                            "status": "Parked on LAN" if (parked and not has_so) else "Ready",
+                            "parked": bool(parked and not has_so),
+                            "has_rollback": (entry / "libgame.prev.so").is_file(),
+                        }
+                    )
+        uploads: List[Dict[str, str]] = []
+        if UPLOADS_DIR.is_dir():
+            for up in sorted(UPLOADS_DIR.iterdir()):
+                if up.is_file() and up.suffix.lower() in {".nsp", ".xci"}:
+                    uploads.append({"name": up.name, "path": str(up)})
+        return {
+            "keys_present": keys_present,
+            "developer_mode": self._developer_mode,
+            "dropzone_active": self._dropzone_server is not None,
+            "runner_has_rollback": RUNNER_PREV_BIN.is_file(),
+            "build_active_title": self._build_active_title,
+            "build_progress_pct": self._build_progress_pct,
+            "build_chunk_detail": self._build_chunk_detail if self._developer_mode else "",
+            "games": games,
+            "uploads": uploads,
+        }
+
+    async def start_title_build(
+        self,
+        title_id: str,
+        base_nsp: str,
+        update_nsp: Optional[str] = None,
+        update_version: int = 65536,
+    ) -> Dict[str, Any]:
+        """Compile .nsp/.xci -> single libgame.so with 0-100% progress (and Developer Mode chunk details)."""
+        if self._game_running:
+            return {"status": "blocked_during_gameplay"}
+
+        self._build_active_title = title_id
+        self._build_progress_pct = 0
+        self._build_chunk_detail = "Initializing zero-unpacking NSP/NSO0 lifter..."
+
+        def _on_chunk_progress(done: int, total: int) -> None:
+            self._build_progress_pct = int((done * 100) / max(1, total))
+            self._build_chunk_detail = f"Compiled chunk {done}/{total} (-mcpu=znver2 -fno-plt -Wl,-Bsymbolic)"
+
+        pkg = TitlePackage(
+            title_id=title_id,
+            base_path=Path(base_nsp),
+            update_path=Path(update_nsp) if update_nsp else None,
+            base_version=0,
+            update_version=update_version if update_nsp else 0,
+        )
+        out_so = GAMES_DIR / title_id / "libgame.so"
+        include_dir = PLUGIN_ROOT / "native_runner" / "include"
+        zig_candidate = BIN_DIR / "zig"
+        for d in (DATA_ROOT / "work" / title_id, CACHE_DIR / title_id, out_so.parent):
+            d.mkdir(parents=True, exist_ok=True)
+            chown_deck(d)
+        try:
+            await build_title_package_to_libgame(
+                pkg=pkg,
+                work_dir=DATA_ROOT / "work" / title_id,
+                cache_dir=CACHE_DIR,
+                output_so=out_so,
+                include_dir=include_dir,
+                zig_bin=zig_candidate if zig_candidate.is_file() else None,
+                on_progress=_on_chunk_progress,
+                on_process_start=self._register_build_pid,
+                on_process_end=self._unregister_build_pid,
+                proc_kwargs=deck_proc_kwargs(),
+            )
+            chown_deck(GAMES_DIR / title_id, recursive=True)
+            self._build_progress_pct = 100
+            self._build_chunk_detail = "Linked single libgame.so + .recomp_pcs"
+            return {"status": "ok", "libgame_so": str(out_so)}
+        finally:
+            self._build_active_title = None
+
+    async def park_game_on_lan(self, title_id: str, lan_dir: Optional[str] = None) -> bool:
+        """Archive game to .tar.zst + .sha256 on LAN share, free SSD space, and retain Parked marker."""
+        if self._game_running:
+            return False
+        game_dir = GAMES_DIR / title_id
+        if not (game_dir / "libgame.so").is_file():
+            return False
+        manifest_backup = (game_dir / "manifest.json").read_text(encoding="utf-8") if (game_dir / "manifest.json").is_file() else None
+        dest_root = Path(lan_dir) if lan_dir else LAN_COLD_DIR
+        archive_path, sha_path = park_game_to_lan(game_dir, dest_root, title_id)
+
+        # Leave tiny marker directory so Studio UI lists title as "Parked on LAN"
+        game_dir.mkdir(parents=True, exist_ok=True)
+        if manifest_backup:
+            (game_dir / "manifest.json").write_text(manifest_backup, encoding="utf-8")
+        (game_dir / "PARKED_ON_LAN").write_text(
+            json.dumps({"archive": str(archive_path), "sha256_file": str(sha_path)}),
+            encoding="utf-8",
+        )
+        return True
+
+    async def restore_parked_game(self, title_id: str) -> bool:
+        """Verify SHA-256 and restore a Parked on LAN game back to active SSD library."""
+        if self._game_running:
+            return False
+        marker = GAMES_DIR / title_id / "PARKED_ON_LAN"
+        if not marker.is_file():
+            return False
+        info = json.loads(marker.read_text(encoding="utf-8"))
+        shutil.rmtree(GAMES_DIR / title_id, ignore_errors=True)
+        restore_game_from_lan(Path(info["archive"]), Path(info["sha256_file"]), GAMES_DIR)
+        return (GAMES_DIR / title_id / "libgame.so").is_file()
+
+    async def run_auto_discovery_import(self, steam_id64: str = "default") -> Dict[str, Any]:
+        """1-click Zero-Setup EmuDeck / Yuzu / Ryujinx / Eden migration (blocked during gameplay)."""
+        if self._game_running:
+            return {"status": "blocked_during_gameplay", "keys_imported": False, "roms_found": 0, "saves_copied": 0}
+
+        found = scan_emulator_locations()
+        keys_imported = False
+        if found.prod_keys and not (KEYS_DIR / "prod.keys").is_file():
+            KEYS_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(found.prod_keys, KEYS_DIR / "prod.keys")
+            keys_imported = True
+
+        saves_copied = 0
+        for save_root in found.save_dirs:
+            saves_copied += import_external_save(save_root, SAVES_DIR / steam_id64 / "imported")
+
+        return {
+            "status": "ok",
+            "keys_imported": keys_imported,
+            "roms_found": len(found.rom_files),
+            "saves_copied": saves_copied,
+        }
+
+    async def rollback_game_version(self, title_id: str) -> bool:
+        """1-click rollback from libgame.prev.so -> libgame.so."""
+        if self._game_running:
+            return False
+        game_dir = GAMES_DIR / title_id
+        prev_so = game_dir / "libgame.prev.so"
+        cur_so = game_dir / "libgame.so"
+        if not prev_so.is_file():
+            return False
+        shutil.copy2(prev_so, cur_so)
+        return True
+
+    async def rollback_runner_engine(self) -> bool:
+        """1-click engine rollback from deck-recomp-runner.prev -> deck-recomp-runner."""
+        if self._game_running or not RUNNER_PREV_BIN.is_file():
+            return False
+        shutil.copy2(RUNNER_PREV_BIN, RUNNER_BIN)
+        RUNNER_BIN.chmod(0o755)
+        return True
+
+    async def get_gdrive_qr_prompt(self, user_code: str = "DECK-SYNC") -> Dict[str, Any]:
+        """Generate OAuth 2.0 Device Flow scannable QR SVG prompt for StudioPage.tsx (blocked during gameplay)."""
+        if self._game_running:
+            return {"status": "blocked_during_gameplay", "qr_svg": "", "user_code": ""}
+        url = "https://www.google.com/device"
+        return {
+            "status": "ok",
+            "verification_url": url,
+            "user_code": user_code,
+            "qr_svg": render_device_auth_qr_svg(url, user_code),
+        }
+
+    async def start_gdrive_device_auth(self, client_id: str, endpoint: Optional[str] = None) -> Dict[str, Any]:
+        """Initiate live OAuth 2.0 Device Authorization Grant and return scannable QR SVG + device_code."""
+        if self._game_running:
+            return {"status": "blocked_during_gameplay"}
+        from py_modules.cloud_drive import GOOGLE_DEVICE_CODE_URL, request_google_device_code
+
+        prompt = await asyncio.to_thread(
+            request_google_device_code, client_id, endpoint or GOOGLE_DEVICE_CODE_URL
+        )
+        return {
+            "status": "ok",
+            "device_code": prompt.device_code,
+            "user_code": prompt.user_code,
+            "verification_url": prompt.verification_url,
+            "expires_in": prompt.expires_in,
+            "interval": prompt.interval,
+            "qr_svg": prompt.qr_svg,
+        }
+
+    async def poll_gdrive_device_auth(
+        self,
+        client_id: str,
+        client_secret: str,
+        device_code: str,
+        endpoint: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Poll OAuth 2.0 Device Flow token endpoint and persist tokens to DATA_ROOT/cloud_tokens.json (0600)."""
+        if self._game_running:
+            return {"status": "blocked_during_gameplay"}
+        from py_modules.cloud_drive import GOOGLE_TOKEN_URL, poll_google_device_token, save_oauth_tokens
+
+        tokens = await asyncio.to_thread(
+            poll_google_device_token,
+            client_id,
+            client_secret,
+            device_code,
+            endpoint or GOOGLE_TOKEN_URL,
+        )
+        if "access_token" in tokens:
+            save_oauth_tokens(DATA_ROOT / "cloud_tokens.json", tokens)
+            return {"status": "linked", "has_refresh_token": "refresh_token" in tokens}
+        return {"status": "pending", "detail": tokens}
+
+    async def sync_title_to_cloud(
+        self,
+        title_id: str,
+        steam_id64: str = "default",
+        parent_folder_id: str = "root",
+        upload_endpoint: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Archive rolling 5-slot .tar.zst save + .foz shaders and upload to Google Drive (blocked during gameplay)."""
+        if self._game_running:
+            return {"status": "blocked_during_gameplay"}
+        from py_modules.cloud_drive import (
+            GOOGLE_DRIVE_UPLOAD_URL,
+            create_rolling_save_archive,
+            load_oauth_tokens,
+            upload_file_to_gdrive,
+        )
+
+        save_dir = SAVES_DIR / steam_id64 / title_id
+        if not save_dir.is_dir():
+            return {"status": "no_save_dir"}
+        game_dir = GAMES_DIR / title_id
+        profile_json = game_dir / "profile.json"
+        foz_cache = game_dir / f"{title_id}.foz"
+        archive_path = create_rolling_save_archive(
+            save_dir=save_dir,
+            out_dir=DATA_ROOT / "cloud_staging",
+            steam_id64=steam_id64,
+            title_id=title_id,
+            profile_json=profile_json if profile_json.is_file() else None,
+            foz_shader_cache=foz_cache if foz_cache.is_file() else None,
+        )
+        tokens = load_oauth_tokens(DATA_ROOT / "cloud_tokens.json")
+        if not tokens or not tokens.get("access_token"):
+            return {"status": "staged_local_only", "archive": str(archive_path)}
+        res = await asyncio.to_thread(
+            upload_file_to_gdrive,
+            archive_path,
+            str(tokens["access_token"]),
+            parent_folder_id,
+            "application/zstd",
+            upload_endpoint or GOOGLE_DRIVE_UPLOAD_URL,
+        )
+        return {"status": "uploaded", "archive": str(archive_path), "drive_response": res}
+
+    async def get_runner_status(self) -> Dict[str, Any]:
+        default_state: Dict[str, Any] = {
+            "running": False,
+            "title_id": None,
+            "fps": 0.0,
+            "refresh_hz": 60,
+            "docked": False,
+            "split_joycon": False,
+            "audio_latency_ms": 15,
+            "swap_ab_glyphs": False,
+            "drs_locked": True,
+            "fsr31_fg": False,
+            "r5_turbo": 1,
+            "time_travel_sec": 0,
+            "developer_mode": self._developer_mode,
+            "telemetry_mode": self._telemetry_mode,
+        }
+        if not os.path.exists(IPC_SOCK_PATH):
+            return default_state
+        try:
+            res = await self._ipc_request({"cmd": "status"})
+            return {**default_state, **res}
+        except Exception:
+            return default_state
+
+    async def set_split_joycon(self, enabled: bool) -> bool:
+        return await self._simple_ipc_bool("set_split_joycon", "enabled", bool(enabled))
+
+    async def set_audio_latency(self, ms: int) -> bool:
+        try:
+            await self._ipc_request({"cmd": "set_audio_latency", "ms": int(ms)})
+            return True
+        except Exception:
+            return False
+
+    async def set_swap_ab_glyphs(self, enabled: bool) -> bool:
+        return await self._simple_ipc_bool("set_swap_ab_glyphs", "enabled", bool(enabled))
+
+    async def set_drs_lock(self, enabled: bool) -> bool:
+        return await self._simple_ipc_bool("set_drs_lock", "enabled", bool(enabled))
+
+    async def set_fsr31_fg(self, enabled: bool) -> bool:
+        return await self._simple_ipc_bool("set_fsr31_fg", "enabled", bool(enabled))
+
+    async def set_r5_turbo(self, multiplier: int) -> bool:
+        try:
+            await self._ipc_request({"cmd": "set_r5_turbo", "multiplier": max(1, min(3, int(multiplier)))})
+            return True
+        except Exception:
+            return False
+
+    async def set_time_travel_hours(self, hours: int) -> bool:
+        try:
+            await self._ipc_request({"cmd": "set_time_travel", "offset_sec": int(hours) * 3600})
+            return True
+        except Exception:
+            return False
+
+    async def _simple_ipc_bool(self, cmd: str, key: str, val: bool) -> bool:
+        try:
+            await self._ipc_request({"cmd": cmd, key: val})
+            return True
+        except Exception:
+            return False
+
+    async def set_developer_mode(self, enabled: bool) -> bool:
+        self._developer_mode = bool(enabled)
+        if not self._developer_mode:
+            self._telemetry_mode = 0
+        await self._sync_live_console_lifecycle()
+        self._save_settings()
+        try:
+            await self._ipc_request({"cmd": "set_developer_mode", "enabled": self._developer_mode})
+        except Exception:
+            pass
+        return self._developer_mode
+
+    async def set_telemetry_mode(self, mode: int) -> int:
+        if not self._developer_mode:
+            self._telemetry_mode = 0
+            await self._sync_live_console_lifecycle()
+            self._save_settings()
+            return 0
+        clamped = max(0, min(3, int(mode)))
+        self._telemetry_mode = clamped
+        await self._sync_live_console_lifecycle()
+        self._save_settings()
+        try:
+            await self._ipc_request({"cmd": "set_telemetry_mode", "mode": clamped})
+        except Exception:
+            pass
+        return clamped
+
+    async def launch_game(self, title_id: str) -> bool:
+        if not RUNNER_BIN.is_file():
+            return False
+        await self._stop_dropzone()
+        self._pause_builds()
+        # Runtime mods (<title>/mods/*.pchtxt|*.ips, Switch layout): parse in
+        # Python and hand the runner one absolute-address patch script.
+        patch_args: List[str] = []
+        mods_dir = GAMES_DIR / title_id / "mods"
+        if mods_dir.is_dir():
+            try:
+                from py_modules.a64_lifter import GUEST_TEXT_BASE
+                from py_modules.patch_loader import collect_title_patch_script
+
+                script_bytes, _mod_files = collect_title_patch_script(mods_dir, GUEST_TEXT_BASE)
+                if script_bytes:
+                    script_path = GAMES_DIR / title_id / "patch_script.bin"
+                    script_path.write_bytes(script_bytes)
+                    patch_args = ["--patch-script", str(script_path)]
+            except Exception:
+                patch_args = []
+        self._game_running = True
+        self._current_title_id = title_id
+        proc = await asyncio.create_subprocess_exec(
+            str(RUNNER_BIN),
+            "--run",
+            title_id,
+            *patch_args,
+            **deck_proc_kwargs(),
+        )
+        asyncio.create_task(self._watch_game_exit(proc))
+        return True
+
+    async def _flush_pending_sync(self, delay: float = 0.0) -> None:
+        """Upload queued saves only when idle, awake, and (after resume) 10 s after Wi-Fi had time to return."""
+        if delay:
+            await asyncio.sleep(delay)
+        for tid in list(self._pending_sync):
+            if self._game_running or self._sleeping:
+                return
+            self._pending_sync.discard(tid)
+            try:
+                await self.sync_title_to_cloud(tid)
+            except Exception:
+                self._pending_sync.add(tid)
+
+    async def _watch_game_exit(self, proc: asyncio.subprocess.Process) -> None:
+        rc = await proc.wait()
+        exited_title = self._current_title_id
+        self._game_running = False
+        self._current_title_id = None
+        if rc != 0:
+            harvest_blackbox_shm(BLACKBOX_SHM_PATH, max_events=512)
+        self._resume_builds()
+        if exited_title:
+            self._pending_sync.add(exited_title)
+            asyncio.create_task(self._flush_pending_sync())
+
+    async def _ipc_request(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        loop = asyncio.get_running_loop()
+
+        def _sync_exchange() -> Dict[str, Any]:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(1.0)
+                sock.connect(IPC_SOCK_PATH)
+                sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+                data = sock.recv(4096).decode("utf-8").strip()
+                return json.loads(data) if data else {}
+
+        return await loop.run_in_executor(None, _sync_exchange)

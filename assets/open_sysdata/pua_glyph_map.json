@@ -1,0 +1,28 @@
+{
+  "schema": "recompdeck.open_sysdata.pua_glyphs.v1",
+  "license": "CC0-1.0",
+  "range": "U+E000..U+E0FF",
+  "description": "Open-source metric-compatible fallback glyphs for Horizon nn::pl Private Use Area controller/system icons",
+  "glyphs": {
+    "U+E0A0": { "label": "[A]", "steam_glyph": "B_EAST" },
+    "U+E0A1": { "label": "[B]", "steam_glyph": "A_SOUTH" },
+    "U+E0A2": { "label": "[X]", "steam_glyph": "Y_NORTH" },
+    "U+E0A3": { "label": "[Y]", "steam_glyph": "X_WEST" },
+    "U+E0A4": { "label": "[L]", "steam_glyph": "L1" },
+    "U+E0A5": { "label": "[R]", "steam_glyph": "R1" },
+    "U+E0A6": { "label": "[ZL]", "steam_glyph": "L2" },
+    "U+E0A7": { "label": "[ZR]", "steam_glyph": "R2" },
+    "U+E0A8": { "label": "[SL]", "steam_glyph": "L4" },
+    "U+E0A9": { "label": "[SR]", "steam_glyph": "R4" },
+    "U+E0AF": { "label": "[D-UP]", "steam_glyph": "DPAD_UP" },
+    "U+E0B0": { "label": "[D-DOWN]", "steam_glyph": "DPAD_DOWN" },
+    "U+E0B1": { "label": "[D-LEFT]", "steam_glyph": "DPAD_LEFT" },
+    "U+E0B2": { "label": "[D-RIGHT]", "steam_glyph": "DPAD_RIGHT" },
+    "U+E0B3": { "label": "[+]", "steam_glyph": "START" },
+    "U+E0B4": { "label": "[-]", "steam_glyph": "SELECT" },
+    "U+E0B5": { "label": "[HOME]", "steam_glyph": "STEAM" },
+    "U+E0B6": { "label": "[CAPTURE]", "steam_glyph": "STEAM_R1" },
+    "U+E0C0": { "label": "[L-STICK]", "steam_glyph": "LSTICK" },
+    "U+E0C1": { "label": "[R-STICK]", "steam_glyph": "RSTICK" }
+  }
+}

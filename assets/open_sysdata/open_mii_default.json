@@ -1,0 +1,20 @@
+{
+  "schema": "recompdeck.open_sysdata.mii.v1",
+  "license": "CC0-1.0",
+  "description": "Clean open fallback Mii face geometry primitives for nn::mii when no firmware archive is installed",
+  "default_profiles": [
+    {
+      "nickname": "DeckPlayer1",
+      "gender": 0,
+      "favorite_color": 3,
+      "height": 64,
+      "build": 64,
+      "faceline_type": 0,
+      "hair_type": 1,
+      "eye_type": 2,
+      "eyebrow_type": 0,
+      "nose_type": 1,
+      "mouth_type": 3
+    }
+  ]
+}

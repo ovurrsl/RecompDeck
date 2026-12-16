@@ -1,0 +1,61 @@
+"""MRS/MSR system-register lifting (TPIDR/CNTVCT/NZCV) regression tests.
+
+Live-boot evidence: sdk nn::os code reads TPIDRRO_EL0 to reach its TLS
+struct; with MRS unhandled the register read as stale 0 and the runner
+segfaulted dereferencing [0 + 0x1F8].  Words verified against sdk text.
+"""
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "py_modules"))
+
+from a64_lifter import decode_a64_instruction  # noqa: E402
+
+
+def dec(word: int) -> str:
+    return decode_a64_instruction(word, 0x7100001000, [])
+
+
+class MrsTpidrTests(unittest.TestCase):
+    def test_mrs_tpidrro_el0_reads_guest_tls_base(self):
+        # mrs x8, tpidrro_el0 (sdk+0x14991C)
+        self.assertEqual(dec(0xD53BD068), "x[8] = 0x6FFE0000ULL;")
+
+    def test_mrs_tpidr_el0_reads_guest_tls_base(self):
+        # mrs x3, tpidr_el0
+        self.assertEqual(dec(0xD53BD043), "x[3] = 0x6FFE0000ULL;")
+
+    def test_mrs_cntpct_uses_host_clock(self):
+        out = dec(0xD53BE025)  # mrs x5, cntpct_el0
+        self.assertIn("clock()", out)
+        self.assertIn("x[5]", out)
+
+    def test_mrs_nzcv_composes_flags(self):
+        out = dec(0xD53B4202)  # mrs x2, nzcv
+        self.assertIn("fl_n", out)
+        self.assertIn("x[2]", out)
+
+    def test_mrs_fpcr_reads_zero(self):
+        self.assertEqual(dec(0xD53B4400), "x[0] = 0ULL;")  # mrs x0, fpcr
+
+    def test_mrs_xzr_is_noop(self):
+        self.assertEqual(dec(0xD53BD07F), "/* mrs xzr */")  # mrs xzr, tpidrro_el0
+
+    def test_msr_nzcv_writes_flags(self):
+        out = dec(0xD51B4207)  # msr nzcv, x7
+        self.assertIn("fl_n = (int)((x[7] >> 31)", out)
+        self.assertIn("fl_v = (int)((x[7] >> 28)", out)
+
+    def test_msr_fpcr_is_noop_comment(self):
+        self.assertEqual(dec(0xD51B4401), "/* msr/hint no-op */")  # msr fpcr, x1
+
+    def test_msr_tpidr_write_is_noop(self):
+        self.assertEqual(dec(0xD51BD056), "/* msr/hint no-op */")  # msr tpidr_el0, x22
+
+    def test_hint_space_still_noop(self):
+        self.assertEqual(dec(0xD503205F), "/* msr/hint no-op */")  # wfe-ish hint
+
+
+if __name__ == "__main__":
+    unittest.main()

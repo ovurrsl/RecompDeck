@@ -1,0 +1,15 @@
+node_modules/
+__pycache__/
+*.pyc
+recompforge/target/
+build/
+native_runner/deck-recomp-runner
+
+# Secrets / game dumps — never commit (project invariant)
+*.keys
+*.nsp
+*.nca
+*.xci
+*.so
+*.o
+*.zip

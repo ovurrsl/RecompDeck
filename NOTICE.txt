@@ -1,0 +1,11 @@
+RecompDeck Upstream Reference & License Attribution
+
+This project references architectural patterns and interfaces from the following upstream projects:
+- ChrisColeTech/Switch2RECOMP-turbo (AGPLv3)
+- eden-emulator / edenvk (GPLv3)
+- Vnnc1/MK8-online
+- kuraeow/ultratears & didslima/PokeV-Recomp
+- elripalda/RecompLauncher-SDK (MIT)
+- SteamDeckHomebrew/decky-plugin-template
+
+RecompDeck ships ZERO Nintendo keys (prod.keys), firmware binaries, Mii dumps, or proprietary game assets.

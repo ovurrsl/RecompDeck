@@ -1,0 +1,11 @@
+{
+  "name": "RecompDeck",
+  "author": "RecompDeck Contributors",
+  "flags": ["debug"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["emulation", "recompilation", "switch", "vulkan"],
+    "description": "Native static recompilation engine and launcher for Steam Deck (100% Native Linux ELF, RADV Vulkan, zero Proton).",
+    "image": ""
+  }
+}

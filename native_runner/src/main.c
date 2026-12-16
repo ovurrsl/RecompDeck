@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#define _GNU_SOURCE
+#include "../include/recomp_host_api.h"
+#include "../deck_hw/dock_monitor.h"
+#include "../deck_hw/lra_haptics.h"
+#include "../deck_hw/virtual_clock.h"
+#include "../deck_hw/swkbd_osk.h"
+#include "../gpu_edenvk/gpu_edenvk.h"
+#include "atomic_save.h"
+#include "blackbox_shm.h"
+#include "dual_unwinder.h"
+#include "hle_kernel.h"
+#include "open_sysdata.h"
+#include "nvdec_vaapi.h"
+#include "uma_memory.h"
+
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DEFAULT_DATA_ROOT "/home/deck/homebrew/data/RecompDeck"
+#define DEFAULT_SOCK_PATH "/tmp/deck-recomp.sock"
+#define GUEST_ARENA_SIZE (1ULL << 39) /* 512 GiB Horizon 39-bit VA reservation (PROT_NONE, 0 RSS) */
+#define GUEST_CODE_BASE  0x7100000000ULL
+#define GUEST_CODE_SIZE  (256ULL << 20)
+#define GUEST_HEAP_BASE  0x1000000000ULL
+#define GUEST_HEAP_SIZE  (1ULL << 30)
+#define GUEST_STACK_BASE 0x70000000ULL
+#define GUEST_STACK_SIZE (2ULL << 20)
+#define GUEST_TLS_BASE   0x6FFE0000ULL
+#define GUEST_TLS_SIZE   0x10000ULL
+/* Additional module windows for multi-module titles (sdk / subsdkN loaded
+   alongside main in one merged libgame.so; bases must match the driver's
+   compile-time text bases). */
+#define GUEST_SDK_BASE     0x7200000000ULL
+#define GUEST_SDK_SIZE     (256ULL << 20)
+#define GUEST_SUBSDK_BASE  0x7300000000ULL
+#define GUEST_SUBSDK_SIZE  (256ULL << 20)
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { GUEST_CODE_BASE, GUEST_CODE_SIZE }, { GUEST_HEAP_BASE, GUEST_HEAP_SIZE },
+    { GUEST_STACK_BASE, GUEST_STACK_SIZE }, { GUEST_TLS_BASE, GUEST_TLS_SIZE },
+    { GUEST_SDK_BASE, GUEST_SDK_SIZE }, { GUEST_SUBSDK_BASE, GUEST_SUBSDK_SIZE },
+};
+const size_t GUEST_WINDOWS_COUNT = sizeof(GUEST_WINDOWS) / sizeof(GUEST_WINDOWS[0]);
+
+static volatile sig_atomic_t g_should_exit = 0;
+static char g_save_dir[512] = {0};
+
+/* Lock-free Live HLE/SVC Spoof Table (Mode 2 real-time return-code override) */
+static uint8_t g_svc_spoof_active[256] = {0};
+static uint64_t g_svc_spoof_result[256] = {0};
+
+typedef struct RunnerIpcContext {
+    int ep_fd;
+    int ipc_fd;
+    int stop_efd;
+    const char *title_id;
+    pthread_mutex_t lock;
+    DockState dock_state;
+    EdenVkConfig gpu_cfg;
+    VirtualArmClock vclock;
+    int audio_latency_ms;
+    bool swap_ab_glyphs;
+    bool developer_mode;
+    int telemetry_mode;
+} RunnerIpcContext;
+
+static void handle_signal(int sig) {
+    (void)sig;
+    g_should_exit = 1;
+}
+
+static int host_flush_saves(void) {
+    if (g_save_dir[0] == '\0') {
+        return 0;
+    }
+    /* Commit every journaled staged save (save_staging/<rel>.tmp) via the
+       atomic rename+fsync path, then fsync the save directory itself.
+       Names are collected first so renames never happen mid-readdir. */
+    char stage_dir[640];
+    snprintf(stage_dir, sizeof(stage_dir), "%s/save_staging", g_save_dir);
+    DIR *stage = opendir(stage_dir);
+    if (stage) {
+        char rel_names[64][512];
+        size_t rel_count = 0;
+        struct dirent *ent;
+        while ((ent = readdir(stage)) != NULL) {
+            size_t len = strlen(ent->d_name);
+            if (len <= 4 || strcmp(ent->d_name + len - 4, ".tmp") != 0) continue;
+            if (rel_count >= sizeof(rel_names) / sizeof(rel_names[0])) break;
+            snprintf(rel_names[rel_count], sizeof(rel_names[rel_count]), "%.*s",
+                     (int)(len - 4), ent->d_name);
+            rel_count++;
+        }
+        closedir(stage);
+        for (size_t i = 0; i < rel_count; i++) {
+            atomic_save_commit(g_save_dir, rel_names[i]); /* failures leave the .tmp for the next flush */
+        }
+    }
+    int dir_fd = open(g_save_dir, O_RDONLY | O_DIRECTORY);
+    if (dir_fd >= 0) {
+        fsync(dir_fd);
+        close(dir_fd);
+    }
+    return 0;
+}
+
+static void host_mem_barrier_dmb(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+static void host_mem_barrier_dsb(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+static void host_mem_barrier_isb(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+
+static uint64_t host_svc_dispatch(uint32_t svc_id, uint64_t *regs_x0_x7) {
+    uint64_t arg0 = regs_x0_x7 ? regs_x0_x7[0] : 0;
+    uint64_t arg1 = regs_x0_x7 ? regs_x0_x7[1] : 0;
+    /* The lifter passes the full X0-X30 register file pointer here; keep the
+       crash-forensics TLS snapshot fresh at every SVC boundary (SP/PC kept). */
+    dual_unwinder_snapshot_regs(regs_x0_x7, 0, 0);
+    blackbox_shm_record(0, 0, 1, (uint16_t)svc_id, arg0, arg1, 0);
+
+    if (svc_id < 256u && __atomic_load_n(&g_svc_spoof_active[svc_id], __ATOMIC_ACQUIRE)) {
+        return __atomic_load_n(&g_svc_spoof_result[svc_id], __ATOMIC_RELAXED);
+    }
+    /* Mode 2 spoof (above) wins; otherwise dispatch to the real HLE kernel. */
+    return hle_svc_dispatch(svc_id, regs_x0_x7);
+}
+
+static void host_hle_log(int level, const char *tag, const char *msg) {
+    fprintf(stderr, "[HLE:%d][%s] %s\n", level, tag ? tag : "CORE", msg ? msg : "");
+}
+
+static int host_nvn_submit_commands(const void *cmd_buf, size_t cmd_size) {
+    (void)cmd_buf;
+    (void)cmd_size;
+    return 0;
+}
+
+static int host_nvn_present_frame(uint32_t swapchain_idx) {
+    (void)swapchain_idx;
+    return g_should_exit ? 1 : 0;
+}
+
+static void enforce_radv_and_steam_env(const char *title_id) {
+    /* Force Native AMD RADV Vulkan, completely disable OpenGL */
+    setenv("AMD_VULKAN_ICD", "RADV", 1);
+    setenv("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json", 0);
+    setenv("LIBGL_ALWAYS_SOFTWARE", "0", 1);
+    if (!getenv("STEAM_GAME") && title_id) {
+        setenv("STEAM_GAME", title_id, 1);
+    }
+}
+
+static int setup_ipc_socket(const char *sock_path) {
+    unlink(sock_path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 8) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static long parse_json_int_field(const char *buf, const char *key, long fallback) {
+    const char *p = strstr(buf, key);
+    if (!p) return fallback;
+    const char *colon = strchr(p, ':');
+    if (!colon) return fallback;
+    return strtol(colon + 1, NULL, 0);
+}
+
+static uint64_t host_monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void handle_ipc_client(RunnerIpcContext *ctx, int client_fd) {
+    char buf[512];
+    ssize_t r = read(client_fd, buf, sizeof(buf) - 1);
+    if (r <= 0) return;
+    buf[r] = '\0';
+
+    pthread_mutex_lock(&ctx->lock);
+    if (strstr(buf, "set_split_joycon")) {
+        dock_set_split_joycon(&ctx->dock_state, strstr(buf, "true") != NULL);
+    } else if (strstr(buf, "set_audio_latency")) {
+        ctx->audio_latency_ms = (parse_json_int_field(buf, "\"ms\"", 15) >= 40) ? 40 : 15;
+    } else if (strstr(buf, "set_swap_ab_glyphs")) {
+        ctx->swap_ab_glyphs = (strstr(buf, "true") != NULL);
+    } else if (strstr(buf, "set_drs_lock")) {
+        ctx->gpu_cfg.drs_locked = (strstr(buf, "true") != NULL);
+    } else if (strstr(buf, "set_fsr31_fg")) {
+        ctx->gpu_cfg.fsr31_framegen_enabled = (strstr(buf, "true") != NULL);
+    } else if (strstr(buf, "set_r5_turbo")) {
+        long mult = parse_json_int_field(buf, "\"multiplier\"", 1);
+        virtual_clock_set_r5_turbo(&ctx->vclock, (uint32_t)(mult < 1 ? 1 : (mult > 3 ? 3 : mult)));
+    } else if (strstr(buf, "set_time_travel")) {
+        long off_sec = parse_json_int_field(buf, "\"offset_sec\"", 0);
+        virtual_clock_set_time_travel_offset(&ctx->vclock, (int64_t)off_sec);
+    } else if (strstr(buf, "prepare_for_sleep")) {
+        {
+            uint64_t now_ns = host_monotonic_ns();
+            const char *hn = strstr(buf, "\"host_ns\"");
+            if (hn) {
+                hn = strchr(hn, ':');
+                if (hn) now_ns = strtoull(hn + 1, NULL, 10); /* Python time.monotonic_ns() == CLOCK_MONOTONIC */
+            }
+            virtual_clock_on_prepare_for_sleep(&ctx->vclock, strstr(buf, "\"enabled\": true") != NULL || strstr(buf, "\"enabled\":true") != NULL, now_ns);
+        }
+    } else if (strstr(buf, "set_developer_mode")) {
+        ctx->developer_mode = (strstr(buf, "true") != NULL);
+        if (!ctx->developer_mode) ctx->telemetry_mode = 0;
+    } else if (strstr(buf, "set_telemetry_mode") && ctx->developer_mode) {
+        long m = parse_json_int_field(buf, "\"mode\"", 0);
+        ctx->telemetry_mode = (int)(m < 0 ? 0 : (m > 3 ? 3 : m));
+    } else if (strstr(buf, "clear_spoof_svc") && ctx->developer_mode) {
+        long svc = parse_json_int_field(buf, "\"svc_id\"", -1);
+        if (svc >= 0 && svc < 256) {
+            __atomic_store_n(&g_svc_spoof_active[svc], 0u, __ATOMIC_RELEASE);
+        }
+    } else if (strstr(buf, "spoof_svc") && ctx->developer_mode) {
+        long svc = parse_json_int_field(buf, "\"svc_id\"", -1);
+        long val = parse_json_int_field(buf, "\"result\"", 0);
+        if (svc >= 0 && svc < 256) {
+            __atomic_store_n(&g_svc_spoof_result[svc], (uint64_t)val, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_svc_spoof_active[svc], 1u, __ATOMIC_RELEASE);
+        }
+    } else if (strstr(buf, "uma_trim")) {
+        uma_trim_host_heap();
+    }
+
+    char resp[640];
+    snprintf(
+        resp,
+        sizeof(resp),
+        "{\"running\":true,\"title_id\":\"%s\",\"fps\":60.0,\"refresh_hz\":%u,\"docked\":%s,"
+        "\"split_joycon\":%s,\"audio_latency_ms\":%d,\"swap_ab_glyphs\":%s,\"drs_locked\":%s,"
+        "\"fsr31_fg\":%s,\"r5_turbo\":%u,\"time_travel_sec\":%lld,\"frozen_for_sleep\":%s,"
+        "\"accumulated_sleep_ns\":%llu,\"developer_mode\":%s,\"telemetry_mode\":%d}\n",
+        ctx->title_id ? ctx->title_id : "0000000000000000",
+        ctx->dock_state.gamescope_refresh_hz,
+        ctx->dock_state.external_display_connected ? "true" : "false",
+        ctx->dock_state.npad_mode == NPAD_MODE_SPLIT_JOYCON ? "true" : "false",
+        ctx->audio_latency_ms,
+        ctx->swap_ab_glyphs ? "true" : "false",
+        ctx->gpu_cfg.drs_locked ? "true" : "false",
+        ctx->gpu_cfg.fsr31_framegen_enabled ? "true" : "false",
+        ctx->vclock.r5_turbo_multiplier,
+        (long long)ctx->vclock.time_travel_offset_sec,
+        ctx->vclock.frozen_for_sleep ? "true" : "false",
+        (unsigned long long)ctx->vclock.accumulated_sleep_ns,
+        ctx->developer_mode ? "true" : "false",
+        ctx->telemetry_mode
+    );
+    pthread_mutex_unlock(&ctx->lock);
+
+    ssize_t w = write(client_fd, resp, strlen(resp));
+    (void)w;
+}
+
+static void *ipc_epoll_thread_main(void *arg) {
+    RunnerIpcContext *ctx = (RunnerIpcContext *)arg;
+    struct epoll_event events[4];
+
+    /* Non-polling blocking epoll_wait (-1): 0.0% CPU while idle, instant live response mid-game */
+    while (true) {
+        int n = epoll_wait(ctx->ep_fd, events, 4, -1);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (int i = 0; i < n; i++) {
+            if (events[i].data.fd == ctx->stop_efd) {
+                return NULL;
+            }
+            if (events[i].data.fd == ctx->ipc_fd) {
+                while (true) {
+                    int client = accept4(ctx->ipc_fd, NULL, NULL, SOCK_CLOEXEC);
+                    if (client < 0) break;
+                    handle_ipc_client(ctx, client);
+                    close(client);
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    const char *title_id = NULL;
+    const char *explicit_lib = NULL;
+    const char *patches_path = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--run") == 0 && i + 1 < argc) {
+            title_id = argv[++i];
+        } else if (strcmp(argv[i], "--lib") == 0 && i + 1 < argc) {
+            explicit_lib = argv[++i];
+        } else if (strcmp(argv[i], "--patches") == 0 && i + 1 < argc) {
+            patches_path = argv[++i];
+        }
+    }
+
+    if (!title_id && !explicit_lib) {
+        fprintf(stderr, "Usage: %s --run <TitleID> | --lib <path/to/libgame.so>\n", argv[0]);
+        return 2;
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+    enforce_radv_and_steam_env(title_id ? title_id : "0000000000000000");
+
+    const char *data_root = getenv("RECOMPDECK_DATA_DIR");
+    if (!data_root) data_root = DEFAULT_DATA_ROOT;
+
+    char lib_path[1024];
+    if (explicit_lib) {
+        snprintf(lib_path, sizeof(lib_path), "%s", explicit_lib);
+    } else {
+        snprintf(lib_path, sizeof(lib_path), "%s/games/%s/libgame.so", data_root, title_id);
+        snprintf(g_save_dir, sizeof(g_save_dir), "%s/saves/%s", data_root, title_id);
+    }
+
+    /* Allocate non-zero guest_base virtual memory arena (no sudo / vm.mmap_min_addr=0) */
+    uint8_t *guest_base = (uint8_t *)mmap(
+        NULL,
+        GUEST_ARENA_SIZE,
+        PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+        -1,
+        0
+    );
+    if (guest_base == MAP_FAILED) {
+        perror("mmap guest_base");
+        return 1;
+    }
+    {
+        for (size_t r = 0; r < sizeof(GUEST_WINDOWS) / sizeof(GUEST_WINDOWS[0]); r++) {
+            if (mprotect(guest_base + GUEST_WINDOWS[r].base, GUEST_WINDOWS[r].size, PROT_READ | PROT_WRITE) != 0) {
+                perror("mprotect guest region");
+                return 1;
+            }
+        }
+    }
+    hle_kernel_init(guest_base, GUEST_ARENA_SIZE);
+    /* --load <file>@<hexaddr>: copy pre-relocated segment images into guest memory */
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--load") != 0) continue;
+        char spec[1100];
+        snprintf(spec, sizeof(spec), "%s", argv[++i]);
+        char *at = strrchr(spec, '@');
+        if (!at) { fprintf(stderr, "bad --load spec\n"); return 2; }
+        *at = 0;
+        uint64_t addr = strtoull(at + 1, NULL, 16);
+        FILE *f = fopen(spec, "rb");
+        if (!f) { perror("--load open"); return 2; }
+        fseek(f, 0, SEEK_END); long len = ftell(f); fseek(f, 0, SEEK_SET);
+        int in_window = 0;
+        for (size_t w = 0; w < sizeof(GUEST_WINDOWS) / sizeof(GUEST_WINDOWS[0]); w++) {
+            uint64_t wb = GUEST_WINDOWS[w].base, ws = GUEST_WINDOWS[w].size;
+            if (addr >= wb && addr + (uint64_t)len >= addr && addr + (uint64_t)len <= wb + ws) { in_window = 1; break; }
+        }
+        if (!in_window) {
+            fprintf(stderr, "--load out of range\n"); return 2;
+        }
+        if (fread(guest_base + addr, 1, (size_t)len, f) != (size_t)len) { perror("--load read"); return 2; }
+        fclose(f);
+    }
+
+    /* --patch-script <file>: RDPT{u32 count}{u64 guest_addr,u32 len,bytes}...
+       built by py_modules/patch_loader.py from the title's mods directory
+       (.pchtxt and .ips mod files); applied into the guest arena
+       (bounds-checked) before the guest entry point runs. */
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--patch-script") != 0) continue;
+        const char *spec = argv[++i];
+        FILE *pf = fopen(spec, "rb");
+        if (!pf) { perror("--patch-script open"); return 2; }
+        fseek(pf, 0, SEEK_END);
+        long flen_long = ftell(pf);
+        fseek(pf, 0, SEEK_SET);
+        if (flen_long < 8) { fclose(pf); fprintf(stderr, "--patch-script too small\n"); return 2; }
+        size_t flen = (size_t)flen_long;
+        char *blob = (char *)malloc(flen);
+        if (!blob) { fclose(pf); return 2; }
+        if (fread(blob, 1, flen, pf) != flen) { free(blob); fclose(pf); perror("--patch-script read"); return 2; }
+        fclose(pf);
+        if (memcmp(blob, "RDPT", 4) != 0) { free(blob); fprintf(stderr, "--patch-script bad magic\n"); return 2; }
+        uint32_t patch_count;
+        memcpy(&patch_count, blob + 4, sizeof(patch_count));
+        size_t cur = 8;
+        int patch_ok = 1;
+        for (uint32_t k = 0; k < patch_count && patch_ok; k++) {
+            if (cur + 12 > flen) { patch_ok = 0; break; }
+            uint64_t addr;
+            uint32_t len;
+            memcpy(&addr, blob + cur, sizeof(addr));
+            memcpy(&len, blob + cur + 8, sizeof(len));
+            cur += 12;
+            if ((size_t)len > flen - cur) { patch_ok = 0; break; }
+            if (addr > GUEST_ARENA_SIZE || (uint64_t)len > GUEST_ARENA_SIZE - addr) { patch_ok = 0; break; }
+            memcpy(guest_base + addr, blob + cur, len);
+            cur += len;
+        }
+        free(blob);
+        if (!patch_ok) { fprintf(stderr, "--patch-script corrupt or out of arena range\n"); return 2; }
+    }
+
+    /* --patches <file>: RDPA{u32 count}{u64 slot_va, u64 value, u8 mode}[pad]
+       nnrtld relocation records computed at compile time: mode 0 assigns
+       *(u64 *)slot_va = value (resolved GOT/import slot), mode 1 adds
+       *(u64 *)slot_va += value (RELATIVE reloc, value = module base).
+       Applied after all --load segments, before the entry point runs. */
+    if (patches_path) {
+        FILE *pf = fopen(patches_path, "rb");
+        if (!pf) { perror("--patches open"); return 2; }
+        fseek(pf, 0, SEEK_END);
+        long flen_long = ftell(pf);
+        fseek(pf, 0, SEEK_SET);
+        if (flen_long < 8) { fclose(pf); fprintf(stderr, "--patches too small\n"); return 2; }
+        size_t flen = (size_t)flen_long;
+        char *blob = (char *)malloc(flen);
+        if (!blob) { fclose(pf); return 2; }
+        if (fread(blob, 1, flen, pf) != flen) { free(blob); fclose(pf); perror("--patches read"); return 2; }
+        fclose(pf);
+        if (memcmp(blob, "RDPA", 4) != 0) { free(blob); fprintf(stderr, "--patches bad magic\n"); return 2; }
+        uint32_t patch_count;
+        memcpy(&patch_count, blob + 4, sizeof(patch_count));
+        size_t cur = 8;
+        int patch_ok = 1;
+        for (uint32_t k = 0; k < patch_count && patch_ok; k++) {
+            if (cur + 24 > flen) { patch_ok = 0; break; }
+            uint64_t slot_va, value;
+            uint8_t mode = (uint8_t)blob[cur + 16];
+            memcpy(&slot_va, blob + cur, sizeof(slot_va));
+            memcpy(&value, blob + cur + 8, sizeof(value));
+            cur += 24;
+            if (slot_va > GUEST_ARENA_SIZE - 8) { patch_ok = 0; break; }
+            if (mode == 0) {
+                memcpy(guest_base + slot_va, &value, sizeof(value));
+            } else if (mode == 1) {
+                uint64_t cur_v;
+                memcpy(&cur_v, guest_base + slot_va, sizeof(cur_v));
+                cur_v += value;
+                memcpy(guest_base + slot_va, &cur_v, sizeof(cur_v));
+            } else {
+                patch_ok = 0;
+            }
+        }
+        free(blob);
+        if (!patch_ok) { fprintf(stderr, "--patches corrupt or out of arena range\n"); return 2; }
+        fprintf(stderr, "[deck-recomp-runner] applied %u relocation patches\n", patch_count);
+    }
+
+    void *handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        fprintf(stderr, "[deck-recomp-runner] dlopen(%s) failed: %s\n", lib_path, dlerror());
+        munmap(guest_base, GUEST_ARENA_SIZE);
+        return 1;
+    }
+
+    recomp_module_entry_fn entry = (recomp_module_entry_fn)dlsym(handle, RECOMP_MODULE_ENTRY_SYMBOL);
+    if (!entry) {
+        fprintf(stderr, "[deck-recomp-runner] dlsym(%s) failed: %s\n", RECOMP_MODULE_ENTRY_SYMBOL, dlerror());
+        dlclose(handle);
+        munmap(guest_base, GUEST_ARENA_SIZE);
+        return 1;
+    }
+
+    RecompHostAPI_v1 api = {
+        .abi_version = RECOMP_HOST_ABI_VERSION_1,
+        .struct_size = sizeof(RecompHostAPI_v1),
+        .guest_base = guest_base,
+        .guest_arena_size = GUEST_ARENA_SIZE,
+        .mem_barrier_dmb = host_mem_barrier_dmb,
+        .mem_barrier_dsb = host_mem_barrier_dsb,
+        .mem_barrier_isb = host_mem_barrier_isb,
+        .svc_dispatch = host_svc_dispatch,
+        .hle_log = host_hle_log,
+        .nvn_submit_commands = host_nvn_submit_commands,
+        .nvn_present_frame = host_nvn_present_frame,
+        .flush_saves = host_flush_saves,
+        .snapshot_regs = dual_unwinder_snapshot_regs,
+    };
+
+    dual_unwinder_install_handlers();
+    blackbox_shm_init(getenv("RECOMPDECK_BLACKBOX_PATH"));
+
+    char pcs_path[1040];
+    snprintf(pcs_path, sizeof(pcs_path), "%s", lib_path);
+    char *dot_so = strrchr(pcs_path, '.');
+    if (dot_so && strcmp(dot_so, ".so") == 0) {
+        snprintf(dot_so, sizeof(pcs_path) - (size_t)(dot_so - pcs_path), ".recomp_pcs");
+        dual_unwinder_load_pc_map(pcs_path, 0);
+    }
+
+    RunnerIpcContext ipc_ctx;
+    memset(&ipc_ctx, 0, sizeof(ipc_ctx));
+    ipc_ctx.ep_fd = -1;
+    ipc_ctx.ipc_fd = -1;
+    ipc_ctx.stop_efd = -1;
+    ipc_ctx.title_id = title_id;
+    pthread_mutex_init(&ipc_ctx.lock, NULL);
+    dock_state_init(&ipc_ctx.dock_state);
+    edenvk_config_init(&ipc_ctx.gpu_cfg, ZEN2_MAX_SHADER_THREADS);
+    virtual_clock_init(&ipc_ctx.vclock);
+    ipc_ctx.audio_latency_ms = 15;
+
+    const char *sock_path = getenv("RECOMPDECK_SOCK_PATH");
+    if (!sock_path) sock_path = DEFAULT_SOCK_PATH;
+    ipc_ctx.ipc_fd = setup_ipc_socket(sock_path);
+    ipc_ctx.stop_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ipc_ctx.ep_fd = (ipc_ctx.ipc_fd >= 0 && ipc_ctx.stop_efd >= 0) ? epoll_create1(EPOLL_CLOEXEC) : -1;
+
+    bool ipc_thread_started = false;
+    pthread_t ipc_thread;
+    if (ipc_ctx.ep_fd >= 0) {
+        struct epoll_event ev_sock = { .events = EPOLLIN, .data.fd = ipc_ctx.ipc_fd };
+        struct epoll_event ev_stop = { .events = EPOLLIN, .data.fd = ipc_ctx.stop_efd };
+        epoll_ctl(ipc_ctx.ep_fd, EPOLL_CTL_ADD, ipc_ctx.ipc_fd, &ev_sock);
+        epoll_ctl(ipc_ctx.ep_fd, EPOLL_CTL_ADD, ipc_ctx.stop_efd, &ev_stop);
+        if (pthread_create(&ipc_thread, NULL, ipc_epoll_thread_main, &ipc_ctx) == 0) {
+            ipc_thread_started = true;
+        }
+    }
+
+    int rc;
+    {
+        /* RECOMPDECK_ENTRY_OFF=<hex>: call the guest function at
+           GUEST_CODE_BASE+off directly (e.g. a title's real _init) instead
+           of recomp_module_entry, which only reaches the stub at base+0. */
+        const char *entry_off_env = getenv("RECOMPDECK_ENTRY_OFF");
+        if (entry_off_env && *entry_off_env) {
+            typedef uint64_t (*recomp_fn_ptr_t)(const RecompHostAPI_v1 *, uint64_t *, uint64_t);
+            typedef recomp_fn_ptr_t (*recomp_lookup_fn_t)(uint64_t);
+            recomp_lookup_fn_t lookup = (recomp_lookup_fn_t)dlsym(handle, "recomp_lookup_fn");
+            uint64_t off = strtoull(entry_off_env, NULL, 0);
+            recomp_fn_ptr_t fn = lookup ? lookup(GUEST_CODE_BASE + off) : NULL;
+            if (!fn) {
+                fprintf(stderr, "[deck-recomp-runner] entry override offset 0x%llX not found\n",
+                        (unsigned long long)off);
+                rc = 2;
+            } else {
+                static uint64_t entry_regs[32];
+                memset(entry_regs, 0, sizeof(entry_regs));
+                uint64_t sp = GUEST_STACK_BASE + GUEST_STACK_SIZE - 0x1000;
+                fprintf(stderr, "[deck-recomp-runner] entry override: calling guest fn at 0x%llX (off 0x%llX)\n",
+                        (unsigned long long)(GUEST_CODE_BASE + off), (unsigned long long)off);
+                rc = (int)fn(&api, entry_regs, sp);
+                fprintf(stderr, "[deck-recomp-runner] entry override returned %d x0=0x%llX x1=0x%llX x2=0x%llX\n",
+                        rc, (unsigned long long)entry_regs[0], (unsigned long long)entry_regs[1],
+                        (unsigned long long)entry_regs[2]);
+            }
+        } else {
+            rc = entry(&api);
+        }
+    }
+
+    if (ipc_thread_started) {
+        uint64_t one = 1ULL;
+        ssize_t w = write(ipc_ctx.stop_efd, &one, sizeof(one));
+        (void)w;
+        pthread_join(ipc_thread, NULL);
+    }
+
+    host_flush_saves();
+    uma_trim_host_heap();
+    dual_unwinder_unload_pc_map();
+    blackbox_shm_close();
+    pthread_mutex_destroy(&ipc_ctx.lock);
+    if (ipc_ctx.ep_fd >= 0) close(ipc_ctx.ep_fd);
+    if (ipc_ctx.stop_efd >= 0) close(ipc_ctx.stop_efd);
+    if (ipc_ctx.ipc_fd >= 0) {
+        close(ipc_ctx.ipc_fd);
+        unlink(sock_path);
+    }
+    dlclose(handle);
+    munmap(guest_base, GUEST_ARENA_SIZE);
+    return rc;
+}

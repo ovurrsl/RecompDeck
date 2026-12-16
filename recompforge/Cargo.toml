@@ -1,0 +1,7 @@
+[package]
+name = "recompforge"
+version = "0.1.0"
+edition = "2021"
+description = "Headless PC Builder for RecompDeck (compiles .nsp -> libgame.so for Steam Deck Zen 2; strictly incapable of executing games on PC)"
+
+[dependencies]
