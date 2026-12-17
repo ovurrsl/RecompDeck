@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""Incremental function-override patcher for cached multi-module RecompDeck builds.
+
+Re-lifts only targeted functions (system-register TLS accessors and/or recovered
+jump-table switch functions) from extracted NSO modules, compiles them in small
+-O0 shards, weakens colliding symbols in recent cached object chunks via
+`objcopy`, links a patched shared library without touching non-target chunks,
+and disarms recoverable UBSan handlers (`push rbp` -> `ret`).
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import concurrent.futures
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "py_modules"))
+
+from a64_lifter import (  # noqa: E402
+    GUEST_TLS_BASE,
+    UNRESOLVED_PC_TRAP_C,
+    find_jumptable_targets,
+    find_tpidr_functions,
+    lift_arm64_text_to_c,
+)
+from nsp_vfs import (  # noqa: E402
+    VfsFileSlice,
+    extract_nso_rodata,
+    extract_nso_text,
+)
+
+RECOMP_PCS_MAGIC = 0x53435052  # 'RPCS'
+
+RECOVERABLE_UBSAN_HANDLERS = (
+    "__ubsan_handle_type_mismatch_v1",
+    "__ubsan_handle_pointer_overflow",
+    "__ubsan_handle_add_overflow",
+    "__ubsan_handle_sub_overflow",
+    "__ubsan_handle_mul_overflow",
+    "__ubsan_handle_negate_overflow",
+    "__ubsan_handle_shift_out_of_bounds",
+)
+
+_FN_DEF_RE = re.compile(
+    r"^uint64_t\s+(recomp_fn_([0-9A-Fa-f]{10}))\s*\([^)]*\)\s*\{",
+    re.MULTILINE,
+)
+_FN_CALL_RE = re.compile(r"\b(recomp_fn_[0-9A-Fa-f]{10})\(")
+
+
+@dataclass(frozen=True)
+class ModuleInput:
+    name: str
+    nso_path: Path
+    base_va: int
+
+
+def parse_module_arg(spec: str) -> ModuleInput:
+    """Parse `name=sdk,nso=/path/sdk,base=0x7200000000` CLI module spec."""
+    kv: Dict[str, str] = {}
+    for part in spec.split(","):
+        if "=" not in part:
+            raise ValueError(f"Invalid --module entry (expected key=value): {part!r}")
+        k, v = part.split("=", 1)
+        kv[k.strip()] = v.strip()
+    for req in ("name", "nso", "base"):
+        if req not in kv:
+            raise ValueError(f"Missing {req!r} in --module spec: {spec!r}")
+    return ModuleInput(
+        name=kv["name"],
+        nso_path=Path(kv["nso"]),
+        base_va=int(kv["base"], 0),
+    )
+
+
+def load_recomp_pcs(pcs_path: Path) -> List[int]:
+    """Load sorted unique guest ARM64 function start PCs from a `.recomp_pcs` table."""
+    raw = pcs_path.read_bytes()
+    if len(raw) < 8:
+        raise ValueError(f"Invalid .recomp_pcs file (too short): {pcs_path}")
+    magic, count = struct.unpack_from("<II", raw, 0)
+    if magic != RECOMP_PCS_MAGIC:
+        raise ValueError(f"Bad .recomp_pcs magic 0x{magic:08x} in {pcs_path}")
+    expected = 8 + count * 16
+    if len(raw) < expected:
+        raise ValueError(f"Truncated .recomp_pcs table: expected {expected} bytes, got {len(raw)}")
+    pcs = {struct.unpack_from("<QQ", raw, 8 + i * 16)[1] for i in range(count)}
+    return sorted(pcs)
+
+
+def find_target_pcs_for_module(
+    text: bytes,
+    text_base: int,
+    rodata: bytes,
+    rodata_base: int,
+    module_fn_starts: Sequence[int],
+    modes: Set[str],
+) -> Tuple[List[int], Dict[int, List[int]]]:
+    """Identify sorted target function VAs and jump-table maps for one module."""
+    sorted_starts = sorted({pc for pc in module_fn_starts if text_base <= pc < text_base + len(text)})
+    targets: Set[int] = set()
+    jt_map: Dict[int, List[int]] = {}
+
+    if "tpidr" in modes:
+        targets.update(find_tpidr_functions(text, text_base, sorted_starts))
+
+    if "jumptable" in modes and rodata:
+        jt_map = find_jumptable_targets(text, text_base, rodata, rodata_base)
+        for br_pc in jt_map:
+            idx = bisect.bisect_right(sorted_starts, br_pc) - 1
+            if idx >= 0:
+                targets.add(sorted_starts[idx])
+
+    return sorted(targets), jt_map
+
+
+def extract_lifted_fn_definition(c_func_blob: str) -> Tuple[str, str]:
+    """Strip lifted preamble/forward-decl block, returning `(fn_symbol, fn_c_source)`."""
+    m = _FN_DEF_RE.search(c_func_blob)
+    if not m:
+        raise ValueError("Could not locate recomp_fn_* definition in lifted function output")
+    return m.group(1), c_func_blob[m.start() :]
+
+
+def build_shard_c_source(fn_defs: Sequence[Tuple[str, str]]) -> str:
+    """Assemble a standalone C99 shard with minimal forward declarations."""
+    defined_syms = {sym for sym, _ in fn_defs}
+    referenced_syms: Set[str] = set()
+    for _, body in fn_defs:
+        referenced_syms.update(_FN_CALL_RE.findall(body))
+    external_refs = sorted(referenced_syms - defined_syms)
+
+    lines = [
+        '#include "recomp_host_api.h"',
+        "#include <math.h>",
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+        "#include <string.h>",
+        "",
+        "#ifndef RECOMP_VREG_DEFINED",
+        "#define RECOMP_VREG_DEFINED",
+        "typedef union __attribute__((aligned(16))) {",
+        "  uint8_t b[16]; uint16_t h[8]; uint32_t w[4]; uint64_t d[2];",
+        "  int8_t sb[16]; int16_t sh[8]; int32_t sw[4]; int64_t sd[2];",
+        "  float f[4]; double df[2];",
+        "} recomp_vreg_t;",
+        "#endif",
+        "",
+        "extern __thread uint64_t recomp_xaddr, recomp_xval, recomp_tpidr_el0;",
+        "extern __thread recomp_vreg_t recomp_v[32];",
+        "uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp);",
+    ]
+    for sym in sorted(defined_syms):
+        lines.append(f"uint64_t {sym}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);")
+    for sym in external_refs:
+        lines.append(f"uint64_t {sym}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);")
+    lines.append("")
+    for _, body in fn_defs:
+        lines.append(body)
+        lines.append("")
+    return "\n".join(lines)
+
+
+def build_override_globals_c(emit_tpidr_el0: bool, emit_call_pc: bool) -> str:
+    """Build small globals/dispatch C unit for missing TLS globals and/or `recomp_call_pc`."""
+    lines = [
+        '#include "recomp_host_api.h"',
+        "#include <stdint.h>",
+        "",
+    ]
+    if emit_tpidr_el0:
+        lines.append(f"__thread uint64_t recomp_tpidr_el0 = 0x{GUEST_TLS_BASE:X}ULL;")
+        lines.append("")
+    if emit_call_pc:
+        lines.extend([
+            "typedef uint64_t (*recomp_fn_t)(const RecompHostAPI_v1 *, uint64_t *, uint64_t);",
+            "recomp_fn_t recomp_lookup_fn(uint64_t pc);",
+            "uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp) {",
+            "  if (api->snapshot_regs) api->snapshot_regs(x, sp, pc);",
+            "  recomp_fn_t f = recomp_lookup_fn(pc);",
+            UNRESOLVED_PC_TRAP_C.rstrip("\n"),
+            "  return f(api, x, sp);",
+            "}",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def select_recent_chunk_objects(cache_dir: Path, window_hours: float) -> Tuple[List[Path], List[Path]]:
+    """Select active `chunk_*.o` files within `window_hours` of the newest chunk mtime."""
+    all_chunks = sorted(cache_dir.glob("chunk_*.o"))
+    if not all_chunks:
+        raise FileNotFoundError(f"No chunk_*.o files found in {cache_dir}")
+    if window_hours <= 0:
+        return all_chunks, []
+    newest_mtime = max(p.stat().st_mtime for p in all_chunks)
+    cutoff = newest_mtime - window_hours * 3600.0
+    kept = [p for p in all_chunks if p.stat().st_mtime >= cutoff]
+    skipped = [p for p in all_chunks if p.stat().st_mtime < cutoff]
+    return kept, skipped
+
+
+def scan_defined_global_symbols(obj_paths: Sequence[Path], nm_bin: str = "nm") -> Dict[Path, Set[str]]:
+    """Map each `.o` path to its defined external symbol names using `nm -g --defined-only -A`."""
+    mapping: Dict[Path, Set[str]] = {p: set() for p in obj_paths}
+    if not obj_paths:
+        return mapping
+    # Batch nm invocations to stay comfortably below OS argument length limits.
+    batch_size = 50
+    for i in range(0, len(obj_paths), batch_size):
+        batch = obj_paths[i : i + batch_size]
+        res = subprocess.run(
+            [nm_bin, "-g", "--defined-only", "-A", *[str(p) for p in batch]],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        for line in res.stdout.splitlines():
+            # Format: "/path/to/chunk_000.o:0000000000000000 T recomp_fn_7100000000" (or ": " on some nm builds)
+            if ":" not in line:
+                continue
+            path_str, rest = line.split(":", 1)
+            parts = rest.strip().split()
+            if len(parts) >= 2:
+                sym = parts[-1]
+                p = Path(path_str)
+                if p in mapping:
+                    mapping[p].add(sym)
+    return mapping
+
+
+def weaken_colliding_objects(
+    chunk_objs: Sequence[Path],
+    chunk_syms: Dict[Path, Set[str]],
+    override_syms: Set[str],
+    weak_dir: Path,
+    objcopy_bin: str = "objcopy",
+) -> Tuple[List[Path], int]:
+    """Copy colliding chunks to `weak_dir` and weaken overridden symbols via `objcopy`."""
+    weak_dir.mkdir(parents=True, exist_ok=True)
+    final_objs: List[Path] = []
+    weakened_count = 0
+    for obj in chunk_objs:
+        overlap = sorted(chunk_syms.get(obj, set()) & override_syms)
+        if not overlap:
+            final_objs.append(obj)
+            continue
+        dst = weak_dir / obj.name
+        sym_file = weak_dir / f"{obj.stem}.weaken.txt"
+        shutil.copy2(obj, dst)
+        sym_file.write_text("\n".join(overlap) + "\n", encoding="utf-8")
+        subprocess.run(
+            [objcopy_bin, f"--weaken-symbols={sym_file}", str(dst)],
+            check=True,
+        )
+        final_objs.append(dst)
+        weakened_count += 1
+    return final_objs, weakened_count
+
+
+def patch_ubsan_handlers(so_path: Path, nm_bin: str = "nm") -> List[str]:
+    """Replace `push rbp` (0x55) prologue with `ret` (0xc3) on recoverable UBSan handlers."""
+    res = subprocess.run(
+        [nm_bin, "--defined-only", str(so_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    target_set = set(RECOVERABLE_UBSAN_HANDLERS)
+    va_by_name: Dict[str, int] = {}
+    for line in res.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 3 and parts[-1] in target_set:
+            va_by_name[parts[-1]] = int(parts[0], 16)
+
+    if not va_by_name:
+        return []
+
+    patched: List[str] = []
+    with so_path.open("r+b") as fh:
+        ehdr = fh.read(64)
+        if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF" or ehdr[4] != 2:
+            raise ValueError(f"Expected 64-bit ELF shared object: {so_path}")
+        e_phoff = struct.unpack_from("<Q", ehdr, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 54)
+        segments: List[Tuple[int, int, int, int]] = []
+        for idx in range(e_phnum):
+            fh.seek(e_phoff + idx * e_phentsize)
+            ph = fh.read(56)
+            p_type = struct.unpack_from("<I", ph, 0)[0]
+            if p_type == 1:  # PT_LOAD
+                p_offset, p_vaddr, _, p_filesz = struct.unpack_from("<QQQQ", ph, 8)
+                segments.append((p_vaddr, p_vaddr + p_filesz, p_offset, p_filesz))
+
+        for name in RECOVERABLE_UBSAN_HANDLERS:
+            va = va_by_name.get(name)
+            if va is None:
+                continue
+            file_off: Optional[int] = None
+            for seg_start, seg_end, p_off, _ in segments:
+                if seg_start <= va < seg_end:
+                    file_off = p_off + (va - seg_start)
+                    break
+            if file_off is None:
+                continue
+            fh.seek(file_off)
+            first_byte = fh.read(1)
+            if first_byte == b"\x55":
+                fh.seek(file_off)
+                fh.write(b"\xc3")
+                patched.append(name)
+            elif first_byte == b"\xc3":
+                patched.append(f"{name}(already)")
+    return patched
+
+
+def lift_module_overrides(
+    mod: ModuleInput,
+    all_pcs: Sequence[int],
+    modes: Set[str],
+) -> List[Tuple[str, str]]:
+    """Lift only targeted functions from one NSO module into `(symbol, c_source)` pairs."""
+    sl = VfsFileSlice(mod.nso_path, mod.name, 0, mod.nso_path.stat().st_size)
+    info, text = extract_nso_text(sl)
+    text_base = mod.base_va + info.text_mem_offset
+    rodata = b""
+    rodata_base = 0
+    if "jumptable" in modes:
+        r_info, rodata = extract_nso_rodata(sl)
+        rodata_base = mod.base_va + r_info.rodata_mem_offset
+
+    mod_end = text_base + len(text)
+    module_pcs = [pc for pc in all_pcs if text_base <= pc < mod_end]
+    target_pcs, jt_map = find_target_pcs_for_module(
+        text, text_base, rodata, rodata_base, module_pcs, modes
+    )
+    if not target_pcs:
+        return []
+
+    pc_to_idx = {pc: i for i, pc in enumerate(module_pcs)}
+    results: List[Tuple[str, str]] = []
+    for fn_pc in target_pcs:
+        i = pc_to_idx[fn_pc]
+        fn_end = module_pcs[i + 1] if i + 1 < len(module_pcs) else mod_end
+        slice_bytes = text[fn_pc - text_base : fn_end - text_base]
+        slice_jt = {k: v for k, v in jt_map.items() if fn_pc <= k < fn_end}
+        slice_labels = sorted(
+            {t for arms in slice_jt.values() for t in arms if fn_pc <= t < fn_end}
+        )
+        prog = lift_arm64_text_to_c(
+            slice_bytes,
+            base_pc=fn_pc,
+            extra_labels=slice_labels,
+            jump_tables=slice_jt,
+            external_fn_pcs=module_pcs,
+        )
+        if len(prog.c_functions) < 4:
+            continue
+        # Only take the function body (the primary start at fn_pc; module_pcs already partitions all functions).
+        sym, c_def = extract_lifted_fn_definition(prog.c_functions[0])
+        results.append((sym, c_def))
+    return results
+
+
+def _write_text_if_changed(path: Path, text: str) -> bool:
+    if path.is_file() and path.read_text(encoding="utf-8") == text:
+        return False
+    path.write_text(text, encoding="utf-8")
+    return True
+
+
+def _compile_shard(args: Tuple[str, Path, Path, Path]) -> Path:
+    zig_bin, include_dir, c_path, o_path = args
+    if o_path.is_file() and o_path.stat().st_size > 0 and o_path.stat().st_mtime >= c_path.stat().st_mtime:
+        return o_path
+    subprocess.run(
+        [
+            zig_bin,
+            "cc",
+            "-target",
+            "x86_64-linux-gnu.2.35",
+            "-mcpu=znver2",
+            "-O0",
+            "-fPIC",
+            "-fno-plt",
+            "-Wno-parentheses-equality",
+            f"-I{include_dir}",
+            "-c",
+            str(c_path),
+            "-o",
+            str(o_path),
+        ],
+        check=True,
+    )
+    return o_path
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--module",
+        action="append",
+        required=True,
+        help="Module spec: name=<name>,nso=<path>,base=<hex_va>",
+    )
+    parser.add_argument("--recomp-pcs", required=True, type=Path, help="Input .recomp_pcs file")
+    parser.add_argument("--cache-dir", required=True, type=Path, help="Directory holding cached chunk_*.o")
+    parser.add_argument("--work-dir", required=True, type=Path, help="NVMe scratch dir for shards and weakened .o")
+    parser.add_argument("--output-so", required=True, type=Path, help="Destination patched shared library")
+    parser.add_argument(
+        "--modes",
+        default="tpidr,jumptable",
+        help="Comma-separated override modes: tpidr,jumptable (default: tpidr,jumptable)",
+    )
+    parser.add_argument("--zig", default="/home/deck/zig/zig", help="Path to zig compiler binary")
+    parser.add_argument("--nm", default="nm", help="Path to nm binary")
+    parser.add_argument("--objcopy", default="objcopy", help="Path to objcopy binary")
+    parser.add_argument("--jobs", type=int, default=4, help="Parallel compile workers (default: 4)")
+    parser.add_argument("--shard-size", type=int, default=40, help="Functions per C shard (default: 40)")
+    parser.add_argument(
+        "--chunk-window-hours",
+        type=float,
+        default=2.0,
+        help="Only keep cached chunks within N hours of newest mtime (default: 2.0, 0=all)",
+    )
+    parser.add_argument(
+        "--no-override-call-pc",
+        action="store_true",
+        help="Skip overriding recomp_call_pc",
+    )
+    args = parser.parse_args(argv)
+
+    modes = {m.strip().lower() for m in args.modes.split(",") if m.strip()}
+    unknown = modes - {"tpidr", "jumptable"}
+    if unknown:
+        raise SystemExit(f"Unknown --modes values: {sorted(unknown)}")
+
+    modules = [parse_module_arg(m) for m in args.module]
+    all_pcs = load_recomp_pcs(args.recomp_pcs)
+    print(f"[patch] Loaded {len(all_pcs)} function PCs from {args.recomp_pcs}")
+
+    all_fn_defs: List[Tuple[str, str]] = []
+    for mod in modules:
+        defs = lift_module_overrides(mod, all_pcs, modes)
+        print(f"[patch] {mod.name}: {len(defs)} override functions ({','.join(sorted(modes))})")
+        all_fn_defs.extend(defs)
+
+    if not all_fn_defs:
+        raise SystemExit("No target functions found to override; aborting")
+
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+    shard_dir = args.work_dir / "shards"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+
+    chunk_objs, skipped_chunks = select_recent_chunk_objects(args.cache_dir, args.chunk_window_hours)
+    print(f"[patch] Selected {len(chunk_objs)} cached chunks (skipped {len(skipped_chunks)} stale)")
+    chunk_syms = scan_defined_global_symbols(chunk_objs, nm_bin=args.nm)
+    all_cached_syms: Set[str] = set()
+    for syms in chunk_syms.values():
+        all_cached_syms.update(syms)
+
+    need_tpidr_el0 = "recomp_tpidr_el0" not in all_cached_syms
+    emit_call_pc = (not args.no_override_call_pc) and ("recomp_lookup_fn" in all_cached_syms)
+    if emit_call_pc:
+        print("[patch] Including recomp_call_pc override (UNRESOLVED_PC_TRAP_C)")
+    if need_tpidr_el0:
+        print("[patch] Defining missing TLS global recomp_tpidr_el0")
+
+    include_dir = REPO_ROOT / "native_runner" / "include"
+    compile_tasks: List[Tuple[str, Path, Path, Path]] = []
+
+    if need_tpidr_el0 or emit_call_pc:
+        g_c = shard_dir / "override_globals.c"
+        g_o = shard_dir / "override_globals.o"
+        _write_text_if_changed(g_c, build_override_globals_c(need_tpidr_el0, emit_call_pc))
+        compile_tasks.append((args.zig, include_dir, g_c, g_o))
+
+    for shard_idx, off in enumerate(range(0, len(all_fn_defs), args.shard_size)):
+        batch = all_fn_defs[off : off + args.shard_size]
+        c_path = shard_dir / f"override_{shard_idx:03d}.c"
+        o_path = shard_dir / f"override_{shard_idx:03d}.o"
+        _write_text_if_changed(c_path, build_shard_c_source(batch))
+        compile_tasks.append((args.zig, include_dir, c_path, o_path))
+
+    print(f"[patch] Compiling {len(compile_tasks)} shards with -j{args.jobs}...")
+    override_objs: List[Path] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        for o_path in pool.map(_compile_shard, compile_tasks):
+            override_objs.append(o_path)
+
+    override_syms = {sym for sym, _ in all_fn_defs}
+    if emit_call_pc:
+        override_syms.add("recomp_call_pc")
+
+    link_chunks, weakened_count = weaken_colliding_objects(
+        chunk_objs,
+        chunk_syms,
+        override_syms,
+        args.work_dir / "weak_chunks",
+        objcopy_bin=args.objcopy,
+    )
+    print(f"[patch] Weakened colliding symbols in {weakened_count}/{len(chunk_objs)} cached chunks")
+
+    args.output_so.parent.mkdir(parents=True, exist_ok=True)
+    print(f"[patch] Linking {args.output_so}...")
+    subprocess.run(
+        [
+            args.zig,
+            "cc",
+            "-target",
+            "x86_64-linux-gnu.2.35",
+            "-mcpu=znver2",
+            "-shared",
+            "-Wl,-Bsymbolic",
+            "-o",
+            str(args.output_so),
+            *[str(p) for p in link_chunks],
+            *[str(p) for p in override_objs],
+            "-lm",
+        ],
+        check=True,
+    )
+
+    dst_pcs = args.output_so.with_suffix(".recomp_pcs")
+    if args.recomp_pcs.resolve() != dst_pcs.resolve():
+        shutil.copy2(args.recomp_pcs, dst_pcs)
+
+    patched_ubsan = patch_ubsan_handlers(args.output_so, nm_bin=args.nm)
+    print(f"[patch] UBSan handlers disarmed: {len(patched_ubsan)} ({', '.join(patched_ubsan)})")
+    print(f"[patch] Done: {args.output_so} ({args.output_so.stat().st_size / (1024 * 1024):.1f} MiB)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

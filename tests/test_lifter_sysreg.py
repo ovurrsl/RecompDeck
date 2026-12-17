@@ -10,9 +10,16 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "py_modules"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from a64_lifter import decode_a64_instruction, find_jumptable_targets, lift_arm64_text_to_c  # noqa: E402
+from a64_lifter import (  # noqa: E402
+    decode_a64_instruction,
+    find_jumptable_targets,
+    find_tpidr_functions,
+    lift_arm64_text_to_c,
+)
 from nsp_vfs import lz4_decompress_block  # noqa: E402
+from patch_libgame_overrides import build_shard_c_source, extract_lifted_fn_definition  # noqa: E402
 
 
 def dec(word: int) -> str:
@@ -173,6 +180,54 @@ class JumpTableAndLz4Tests(unittest.TestCase):
         self.assertEqual(lz4_decompress_block(raw_lit, 4), b"ABCD")
         with self.assertRaises(ValueError):
             lz4_decompress_block(b"\x50AB", 5)
+
+    def test_find_tpidr_functions_detects_tpidrro_and_tpidr(self):
+        base = 0x7200000000
+        words = [
+            0xD2800000,  # +0x00: fn0: mov x0, #0
+            0xD65F03C0,  # +0x04: ret
+            0xD53BD068,  # +0x08: fn1: mrs x8, tpidrro_el0
+            0xD65F03C0,  # +0x0C: ret
+            0xD53BD049,  # +0x10: fn2: mrs x9, tpidr_el0
+            0xD65F03C0,  # +0x14: ret
+            0xD503201F,  # +0x18: fn3: nop
+            0xD51BD049,  # +0x1C: msr tpidr_el0, x9
+            0xD65F03C0,  # +0x20: ret
+        ]
+        raw = b"".join(struct.pack("<I", w) for w in words)
+        starts = [base, base + 0x08, base + 0x10, base + 0x18]
+        self.assertEqual(
+            find_tpidr_functions(raw, base, starts),
+            [base + 0x08, base + 0x10, base + 0x18],
+        )
+        self.assertEqual(find_tpidr_functions(raw, base, []), [])
+
+    def test_lift_slice_with_external_fn_pcs_resolves_tail_branch(self):
+        fn_pc = 0x7200001000
+        ext_pc = 0x7200002000
+        imm26 = ((ext_pc - (fn_pc + 4)) // 4) & 0x03FFFFFF
+        slice_words = [
+            0xD53BD068,           # mrs x8, tpidrro_el0
+            0x14000000 | imm26,   # b ext_pc
+        ]
+        raw = b"".join(struct.pack("<I", w) for w in slice_words)
+        prog = lift_arm64_text_to_c(raw, base_pc=fn_pc, external_fn_pcs={ext_pc})
+        c_src = prog.c_functions[0]
+        self.assertIn("api->get_tpidrro_el0()", c_src)
+        self.assertIn(f"return recomp_fn_{ext_pc:010X}(api, x, sp);", c_src)
+
+    def test_patch_shard_builder_emits_minimal_external_decls(self):
+        fn_pc = 0x7200003000
+        ext_pc = 0x7200004000
+        imm26 = ((ext_pc - (fn_pc + 4)) // 4) & 0x03FFFFFF
+        raw = b"".join(struct.pack("<I", w) for w in (0xD53BD068, 0x14000000 | imm26))
+        prog = lift_arm64_text_to_c(raw, base_pc=fn_pc, external_fn_pcs={ext_pc})
+        sym, fn_body = extract_lifted_fn_definition(prog.c_functions[0])
+        shard = build_shard_c_source([(sym, fn_body)])
+        self.assertIn('#include "recomp_host_api.h"', shard)
+        self.assertIn("extern __thread uint64_t recomp_xaddr, recomp_xval, recomp_tpidr_el0;", shard)
+        self.assertIn(f"uint64_t recomp_fn_{ext_pc:010X}(", shard)
+
 
 
 if __name__ == "__main__":
