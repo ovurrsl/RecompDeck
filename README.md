@@ -28,9 +28,9 @@
   - `ldn_discovery.py`, `patch_loader.py`: Async `nn::ldn` UDP LAN room discovery + Rustendo/P2P room codes (strict Nextendo block), runtime `.pchtxt` and `.ips`/`IPS32` mod loader.
 - **Rust Headless PC Companion (`recompforge/`)**:
   - `Cargo.toml`, `src/lib.rs`, `src/main.rs` (Rust ARM64-to-C lifter, zero-unpacking `PFS0`/`NSO0` parser, `.recomp_pcs` writer, `_deckrecomp._tcp.local.` mDNS PTR builder, `:8484` LAN package streamer, strict PC game execution block).
-- **Antigravity Skills & MCP Package**:
+- **Antigravity Skills & Documentation**:
   - `.agent/skills/{recomp-abi-and-zig,decky-dual-mode-ux,blackbox-telemetry,steamos-hardware-integration}/SKILL.md`
-  - `docs/ANTIGRAVITY_MASTER_PROMPT.md`, `docs/mcp_config.json`, `ARCHITECTURE_TR.md`, `NOTICE.txt`
+  - `docs/ARCHITECTURE_TR.md`, `docs/DECISIONS_AND_RESEARCH_TR.md`, `NOTICE.txt`
 
 ## Running Verification Suite
 ```bash
