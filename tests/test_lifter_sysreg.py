@@ -4,8 +4,12 @@ Live-boot evidence: sdk nn::os code reads TPIDRRO_EL0 to reach its TLS
 struct; with MRS unhandled the register read as stale 0 and the runner
 segfaulted dereferencing [0 + 0x1F8].  Words verified against sdk text.
 """
+import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -14,12 +18,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from a64_lifter import (  # noqa: E402
     decode_a64_instruction,
+    find_bitops_functions,
     find_jumptable_targets,
     find_tpidr_functions,
     lift_arm64_text_to_c,
 )
 from nsp_vfs import lz4_decompress_block  # noqa: E402
-from patch_libgame_overrides import build_shard_c_source, extract_lifted_fn_definition  # noqa: E402
+from patch_libgame_overrides import (  # noqa: E402
+    build_shard_c_source,
+    extract_lifted_fn_definition,
+    find_target_pcs_for_module,
+)
 
 
 def dec(word: int) -> str:
@@ -228,6 +237,462 @@ class JumpTableAndLz4Tests(unittest.TestCase):
         self.assertIn("extern __thread uint64_t recomp_xaddr, recomp_xval, recomp_tpidr_el0;", shard)
         self.assertIn(f"uint64_t recomp_fn_{ext_pc:010X}(", shard)
 
+
+def _compile_and_run_lifted_c(c_src: str) -> subprocess.CompletedProcess:
+    """Compile and execute a standalone C test harness using gcc/clang/zig or MSVC cl.exe."""
+    repo_root = Path(__file__).resolve().parent.parent
+    include_dir = repo_root / "native_runner" / "include"
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        src_path = td_path / "test_harness.c"
+        exe_path = td_path / ("test_harness.exe" if os.name == "nt" else "test_harness")
+        src_path.write_text(c_src, encoding="utf-8")
+
+        cc = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+        zig = shutil.which("zig") or ("/home/deck/zig/zig" if Path("/home/deck/zig/zig").is_file() else None)
+        if cc:
+            subprocess.run([cc, "-std=c99", "-O2", f"-I{include_dir}", str(src_path), "-o", str(exe_path), "-lm"], check=True)
+        elif zig:
+            subprocess.run([zig, "cc", "-std=c99", "-O2", f"-I{include_dir}", str(src_path), "-o", str(exe_path), "-lm"], check=True)
+        elif os.name == "nt":
+            vswhere = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
+            if not vswhere.is_file():
+                raise unittest.SkipTest("No C compiler (gcc/clang/zig/MSVC) available")
+            inst = subprocess.check_output(
+                [
+                    str(vswhere),
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property",
+                    "installationPath",
+                ],
+                text=True,
+            ).strip()
+            vcvars = Path(inst) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+            if not vcvars.is_file():
+                raise unittest.SkipTest("MSVC vcvars64.bat not found")
+            bat_path = td_path / "build.bat"
+            obj_path = td_path / "test_harness.obj"
+            bat_path.write_text(
+                f'@echo off\r\ncall "{vcvars}" >nul\r\ncl.exe /nologo /O2 /I"{include_dir}" "{src_path}" /Fo:"{obj_path}" /Fe:"{exe_path}"\r\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["cmd.exe", "/c", str(bat_path)], cwd=str(td_path), check=True)
+        else:
+            raise unittest.SkipTest("No C compiler (gcc/clang/zig) available")
+
+        return subprocess.run([str(exe_path)], check=True, capture_output=True, text=True)
+
+
+def _build_sha1_arm64_insns() -> bytes:
+    """Assemble ARM64 SHA-1 compression block function using EXTR (ROR #imm) and RORV."""
+    # Inputs: X0 = guest W[80] u32 array, X1 = guest H[5] u32 array.
+    words: list[int] = []
+    labels: dict[str, int] = {}
+    fixups: list[tuple[int, str, str, int]] = []  # (idx, kind, label, cond)
+
+    def emit(w: int) -> None:
+        words.append(w & 0xFFFFFFFF)
+
+    def mark(name: str) -> None:
+        labels[name] = len(words)
+
+    def b_to(name: str) -> None:
+        fixups.append((len(words), "b", name, 0))
+        emit(0x14000000)
+
+    def b_cond(cond: int, name: str) -> None:
+        fixups.append((len(words), "bcond", name, cond))
+        emit(0x54000000 | cond)
+
+    def movz_w(rd: int, imm16: int, hw: int = 0) -> None:
+        emit(0x52800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | rd)
+
+    def movk_w(rd: int, imm16: int, hw: int = 1) -> None:
+        emit(0x72800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | rd)
+
+    def mov_w(rd: int, rm: int) -> None:
+        emit(0x2A0003E0 | (rm << 16) | rd)
+
+    def add_w_imm(rd: int, rn: int, imm12: int) -> None:
+        emit(0x11000000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd)
+
+    def sub_w_imm(rd: int, rn: int, imm12: int) -> None:
+        emit(0x51000000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd)
+
+    def cmp_w_imm(rn: int, imm12: int) -> None:
+        emit(0x7100001F | ((imm12 & 0xFFF) << 10) | (rn << 5))
+
+    def add_w(rd: int, rn: int, rm: int) -> None:
+        emit(0x0B000000 | (rm << 16) | (rn << 5) | rd)
+
+    def and_w(rd: int, rn: int, rm: int) -> None:
+        emit(0x0A000000 | (rm << 16) | (rn << 5) | rd)
+
+    def bic_w(rd: int, rn: int, rm: int) -> None:
+        emit(0x0A200000 | (rm << 16) | (rn << 5) | rd)
+
+    def orr_w(rd: int, rn: int, rm: int) -> None:
+        emit(0x2A000000 | (rm << 16) | (rn << 5) | rd)
+
+    def eor_w(rd: int, rn: int, rm: int) -> None:
+        emit(0x4A000000 | (rm << 16) | (rn << 5) | rd)
+
+    def ror_w_imm(rd: int, rn: int, imms: int) -> None:
+        emit(0x13800000 | (rn << 16) | (imms << 10) | (rn << 5) | rd)
+
+    def rorv_w(rd: int, rn: int, rm: int) -> None:
+        emit(0x1AC02C00 | (rm << 16) | (rn << 5) | rd)
+
+    def ldr_w_uoff(rt: int, rn: int, idx: int) -> None:
+        emit(0xB9400000 | (idx << 10) | (rn << 5) | rt)
+
+    def str_w_uoff(rt: int, rn: int, idx: int) -> None:
+        emit(0xB9000000 | (idx << 10) | (rn << 5) | rt)
+
+    def ldr_w_idx(rt: int, rn: int, rm: int) -> None:
+        emit(0xB8607800 | (rm << 16) | (rn << 5) | rt)
+
+    def str_w_idx(rt: int, rn: int, rm: int) -> None:
+        emit(0xB8207800 | (rm << 16) | (rn << 5) | rt)
+
+    # 1. Expand W[16..79] using RORV (rotate right by 31 == rotl by 1)
+    movz_w(16, 31)
+    movz_w(7, 16)
+    mark("loop_w")
+    sub_w_imm(8, 7, 3)
+    ldr_w_idx(9, 0, 8)
+    sub_w_imm(8, 7, 8)
+    ldr_w_idx(10, 0, 8)
+    eor_w(9, 9, 10)
+    sub_w_imm(8, 7, 14)
+    ldr_w_idx(10, 0, 8)
+    eor_w(9, 9, 10)
+    sub_w_imm(8, 7, 16)
+    ldr_w_idx(10, 0, 8)
+    eor_w(9, 9, 10)
+    rorv_w(9, 9, 16)
+    str_w_idx(9, 0, 7)
+    add_w_imm(7, 7, 1)
+    cmp_w_imm(7, 80)
+    b_cond(0xB, "loop_w")  # B.LT
+
+    # 2. Load H[0..4] -> W2..W6 (a..e)
+    for idx, reg in enumerate((2, 3, 4, 5, 6)):
+        ldr_w_uoff(reg, 1, idx)
+
+    # 3. 80 rounds using EXTR (ROR #27 and ROR #2)
+    movz_w(7, 0)
+    mark("loop_r")
+    cmp_w_imm(7, 20)
+    b_cond(0xA, "chk_40")  # B.GE
+    and_w(9, 3, 4)
+    bic_w(10, 5, 3)
+    orr_w(9, 9, 10)
+    movz_w(11, 0x7999)
+    movk_w(11, 0x5A82, 1)
+    b_to("do_step")
+
+    mark("chk_40")
+    cmp_w_imm(7, 40)
+    b_cond(0xA, "chk_60")
+    eor_w(9, 3, 4)
+    eor_w(9, 9, 5)
+    movz_w(11, 0xEBA1)
+    movk_w(11, 0x6ED9, 1)
+    b_to("do_step")
+
+    mark("chk_60")
+    cmp_w_imm(7, 60)
+    b_cond(0xA, "do_80")
+    and_w(9, 3, 4)
+    and_w(10, 3, 5)
+    orr_w(9, 9, 10)
+    and_w(10, 4, 5)
+    orr_w(9, 9, 10)
+    movz_w(11, 0xBCDC)
+    movk_w(11, 0x8F1B, 1)
+    b_to("do_step")
+
+    mark("do_80")
+    eor_w(9, 3, 4)
+    eor_w(9, 9, 5)
+    movz_w(11, 0xC1D6)
+    movk_w(11, 0xCA62, 1)
+
+    mark("do_step")
+    ror_w_imm(8, 2, 27)  # EXTR W8, W2, W2, #27 == ROTL32(a, 5)
+    add_w(8, 8, 9)
+    add_w(8, 8, 6)
+    add_w(8, 8, 11)
+    ldr_w_idx(12, 0, 7)
+    add_w(8, 8, 12)
+    mov_w(6, 5)
+    mov_w(5, 4)
+    ror_w_imm(4, 3, 2)   # EXTR W4, W3, W3, #2 == ROTL32(b, 30)
+    mov_w(3, 2)
+    mov_w(2, 8)
+    add_w_imm(7, 7, 1)
+    cmp_w_imm(7, 80)
+    b_cond(0xB, "loop_r")
+
+    # 4. Accumulate into H[0..4]
+    for idx, reg in enumerate((2, 3, 4, 5, 6)):
+        ldr_w_uoff(8, 1, idx)
+        add_w(8, 8, reg)
+        str_w_uoff(8, 1, idx)
+
+    movz_w(0, 0)
+    emit(0xD65F03C0)  # ret
+
+    for idx, kind, label, cond in fixups:
+        delta = labels[label] - idx
+        if kind == "b":
+            words[idx] = 0x14000000 | (delta & 0x03FFFFFF)
+        else:
+            words[idx] = 0x54000000 | ((delta & 0x7FFFF) << 5) | cond
+    return struct.pack(f"<{len(words)}I", *words)
+
+
+class BitopsExtrNeonTests(unittest.TestCase):
+    def test_extr_32_and_64_bit_encodings(self):
+        # 32-bit ROR W0, W1, #5 (EXTR W0, W1, W1, #5)
+        out = dec(0x13811420)
+        self.assertIn(">> 5)", out)
+        self.assertIn("<< 27)", out)
+        self.assertIn("(uint32_t)", out)
+
+        # 64-bit ROR X0, X1, #13 (EXTR X0, X1, X1, #13)
+        out64 = dec(0x93C13420)
+        self.assertEqual(out64, "x[0] = ((x[1]) >> 13) | ((x[1]) << 51);")
+
+        # 32-bit EXTR W2, W3, W4, #8 (Rm != Rn)
+        out_mix32 = dec(0x13842062)
+        self.assertIn("((uint32_t)x[4]) >> 8", out_mix32)
+        self.assertIn("((uint32_t)x[3]) << 24", out_mix32)
+
+        # 64-bit EXTR X2, X3, X4, #16 (Rm != Rn)
+        out_mix64 = dec(0x93C44062)
+        self.assertEqual(out_mix64, "x[2] = ((x[4]) >> 16) | ((x[3]) << 48);")
+
+        # imms == 0 must copy Rm with zero shift UB
+        self.assertEqual(dec(0x138700C5), "x[5] = (uint64_t)(uint32_t)x[7];")
+        self.assertEqual(dec(0x93C700C5), "x[5] = x[7];")
+
+        # Rd == 31 (XZR/WZR) is a no-op
+        self.assertEqual(dec(0x93C2103F), "/* extr xzr */")
+
+        # Invalid sf=0, imms=32 or N=1 must remain unhandled
+        self.assertIn("unhandled a64", dec(0x13818020))
+        self.assertIn("unhandled a64", dec(0x13C11420))
+
+    def test_rorv_32_and_64_bit_encodings(self):
+        out32 = dec(0x1AC22C20)  # ror w0, w1, w2
+        self.assertIn("& 31u", out32)
+        self.assertIn("32u - _sh", out32)
+        self.assertIn("x[0] = (uint64_t)_res;", out32)
+
+        out64 = dec(0x9AC22C20)  # ror x0, x1, x2
+        self.assertIn("& 63u", out64)
+        self.assertIn("64u - _sh", out64)
+        self.assertIn("x[0] = _res;", out64)
+
+        self.assertEqual(dec(0x1AC22C3F), "/* shiftv xzr */")
+
+    def test_neon_cnt_and_addlv_encodings(self):
+        cnt8 = dec(0x0E205820)   # cnt v0.8b, v1.8b
+        self.assertIn("_i < 8", cnt8)
+        self.assertIn("__builtin_popcount", cnt8)
+
+        cnt16 = dec(0x4E205862)  # cnt v2.16b, v3.16b
+        self.assertIn("_i < 16", cnt16)
+        self.assertIn("recomp_v[3].b[_i]", cnt16)
+
+        u8 = dec(0x2E303820)     # uaddlv h0, v1.8b
+        self.assertIn("_i < 8", u8)
+        self.assertIn("recomp_v[1].b[_i]", u8)
+        self.assertIn("_t.h[0] = (uint16_t)_r;", u8)
+
+        s8 = dec(0x0E303820)     # saddlv h0, v1.8b
+        self.assertIn("(int64_t)recomp_v[1].sb[_i]", s8)
+        self.assertIn("_t.h[0] = (uint16_t)_r;", s8)
+
+        u16 = dec(0x6E703820)    # uaddlv s0, v1.8h
+        self.assertIn("_i < 8", u16)
+        self.assertIn("_t.w[0] = (uint32_t)_r;", u16)
+
+        s32 = dec(0x4EB03820)    # saddlv d0, v1.4s
+        self.assertIn("_i < 4", s32)
+        self.assertIn("(int64_t)recomp_v[1].sw[_i]", s32)
+        self.assertIn("_t.d[0] = (uint64_t)_r;", s32)
+
+        # Invalid size=2, Q=0 (2S) must stay unhandled
+        self.assertIn("unhandled a64", dec(0x2EB03820))
+
+    def test_find_bitops_functions_and_patch_modes(self):
+        base = 0x7200000000
+        words = [
+            0xD2800000, 0xD65F03C0,  # +0x00: plain mov; ret
+            0x13811420, 0xD65F03C0,  # +0x08: extr/ror; ret
+            0x9AC22C20, 0xD65F03C0,  # +0x10: rorv; ret
+            0x0E205820, 0xD65F03C0,  # +0x18: cnt; ret
+            0x2E303820, 0xD65F03C0,  # +0x20: uaddlv; ret
+            0xD53BD068, 0xD65F03C0,  # +0x28: mrs tpidrro_el0; ret
+        ]
+        raw = b"".join(struct.pack("<I", w) for w in words)
+        starts = [base + i * 8 for i in range(6)]
+        self.assertEqual(
+            find_bitops_functions(raw, base, starts),
+            [base + 0x08, base + 0x10, base + 0x18, base + 0x20],
+        )
+        targets_bitops, _ = find_target_pcs_for_module(raw, base, b"", 0, starts, {"tpidr", "jumptable", "bitops"})
+        self.assertEqual(
+            targets_bitops,
+            [base + 0x08, base + 0x10, base + 0x18, base + 0x20, base + 0x28],
+        )
+        targets_extr, _ = find_target_pcs_for_module(raw, base, b"", 0, starts, {"extr"})
+        self.assertEqual(
+            targets_extr,
+            [base + 0x08, base + 0x10, base + 0x18, base + 0x20],
+        )
+
+    def test_compiled_sha1_empty_and_bitops_execution(self):
+        sha1_bytes = _build_sha1_arm64_insns()
+        # Second function exercising 64-bit EXTR (Rm!=Rn & imms==0), 64-bit RORV (sh==0 & sh==17),
+        # CNT 8B/16B, UADDLV, and SADDLV.
+        bitops_words = [
+            0x93C44062,  # extr x2, x3, x4, #16
+            0x93C700C5,  # extr x5, x6, x7, #0
+            0x9AC92D08,  # rorv x8, x8, x9
+            0x9ACB2D4A,  # rorv x10, x10, x11
+            0x0E205820,  # cnt v0.8b, v1.8b
+            0x2E303800,  # uaddlv h0, v0.8b
+            0x0E023C0C,  # umov w12, v0.h[0]
+            0x4E205862,  # cnt v2.16b, v3.16b
+            0x6E303842,  # uaddlv h2, v2.16b
+            0x0E023C4D,  # umov w13, v2.h[0]
+            0x0E303884,  # saddlv h4, v4.8b
+            0x0E023C8E,  # umov w14, v4.h[0]
+            0x4EB038A5,  # saddlv d5, v5.4s
+            0x4E083CAF,  # umov x15, v5.d[0]
+            0xD65F03C0,  # ret
+        ]
+        bitops_bytes = struct.pack(f"<{len(bitops_words)}I", *bitops_words)
+
+        sha1_pc = 0x7100001000
+        bitops_pc = 0x7100002000
+        prog1 = lift_arm64_text_to_c(sha1_bytes, base_pc=sha1_pc)
+        prog2 = lift_arm64_text_to_c(bitops_bytes, base_pc=bitops_pc)
+        sym1, fn1 = extract_lifted_fn_definition(prog1.c_functions[0])
+        sym2, fn2 = extract_lifted_fn_definition(prog2.c_functions[0])
+
+        harness = f"""
+#ifdef _MSC_VER
+#include <intrin.h>
+#define __thread __declspec(thread)
+#define __attribute__(x)
+#define __builtin_trap() abort()
+static __inline int __builtin_popcount(unsigned v) {{ return (int)__popcnt(v); }}
+#endif
+#include "recomp_host_api.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#ifndef RECOMP_VREG_DEFINED
+#define RECOMP_VREG_DEFINED
+typedef union __attribute__((aligned(16))) {{
+  uint8_t b[16]; uint16_t h[8]; uint32_t w[4]; uint64_t d[2];
+  int8_t sb[16]; int16_t sh[8]; int32_t sw[4]; int64_t sd[2];
+  float f[4]; double df[2];
+}} recomp_vreg_t;
+#endif
+
+__thread uint64_t recomp_xaddr = ~0ULL, recomp_xval = 0, recomp_tpidr_el0 = 0x6FFE0000ULL;
+__thread recomp_vreg_t recomp_v[32];
+uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp) {{
+  (void)api; (void)pc; (void)x; (void)sp;
+  return 0;
+}}
+
+{fn1}
+
+{fn2}
+
+int main(void) {{
+  static uint8_t arena[4096];
+  memset(arena, 0, sizeof(arena));
+  RecompHostAPI_v1 api;
+  memset(&api, 0, sizeof(api));
+  api.abi_version = RECOMP_HOST_ABI_VERSION_1;
+  api.struct_size = (uint32_t)sizeof(api);
+  api.guest_base = arena;
+  api.guest_arena_size = sizeof(arena);
+
+  // SHA-1("") padded 512-bit block at offset 0x100, H[5] at offset 0x300
+  uint32_t *w_buf = (uint32_t *)(arena + 0x100);
+  w_buf[0] = 0x80000000u;
+  uint32_t *h_buf = (uint32_t *)(arena + 0x300);
+  h_buf[0] = 0x67452301u;
+  h_buf[1] = 0xEFCDAB89u;
+  h_buf[2] = 0x98BADCFEu;
+  h_buf[3] = 0x10325476u;
+  h_buf[4] = 0xC3D2E1F0u;
+
+  uint64_t regs[32];
+  memset(regs, 0, sizeof(regs));
+  regs[0] = 0x100ULL;
+  regs[1] = 0x300ULL;
+  {sym1}(&api, regs, 0xF00ULL);
+
+  char hex[41];
+  snprintf(hex, sizeof(hex), "%08x%08x%08x%08x%08x",
+           h_buf[0], h_buf[1], h_buf[2], h_buf[3], h_buf[4]);
+  if (strcmp(hex, "da39a3ee5e6b4b0d3255bfef95601890afd80709") != 0) {{
+    fprintf(stderr, "SHA-1 mismatch: %s\\n", hex);
+    return 1;
+  }}
+
+  // Bitops & NEON popcount/addlv verification
+  memset(regs, 0, sizeof(regs));
+  memset(recomp_v, 0, sizeof(recomp_v));
+  regs[3] = 0x1122334455667788ULL;
+  regs[4] = 0xAABBCCDDEEFF0011ULL;
+  regs[6] = 0xCAFEBABE12345678ULL;
+  regs[7] = 0xDEADBEEF87654321ULL;
+  regs[8] = 0x0123456789ABCDEFULL;
+  regs[9] = 17ULL;
+  regs[10] = 0xFEDCBA9876543210ULL;
+  regs[11] = 64ULL; // masked to 0 -> must not UB
+  recomp_v[1].d[0] = 0xFF0F0301000715AAULL; // popcount = 8+4+2+1+0+3+3+4 = 25
+  recomp_v[1].d[1] = 0xFFFFFFFFFFFFFFFFULL; // upper 64 bits ignored by 8B CNT
+  recomp_v[3].d[0] = 0xFFFFFFFFFFFFFFFFULL;
+  recomp_v[3].d[1] = 0x0103070F1F3F7FFFULL; // 64 + (1+2+3+4+5+6+7+8) = 100
+  recomp_v[4].sb[0] = -10; recomp_v[4].sb[1] = 3; recomp_v[4].sb[2] = -1;
+  recomp_v[5].sw[0] = -1000000000; recomp_v[5].sw[1] = -2000000000;
+  recomp_v[5].sw[2] = -1500000000; recomp_v[5].sw[3] = 500000000;
+
+  {sym2}(&api, regs, 0xF00ULL);
+  if (regs[2] != 0x7788AABBCCDDEEFFULL) return 2;
+  if (regs[5] != 0xDEADBEEF87654321ULL) return 3;
+  uint64_t exp_r8 = (0x0123456789ABCDEFULL >> 17) | (0x0123456789ABCDEFULL << (64 - 17));
+  if (regs[8] != exp_r8) return 4;
+  if (regs[10] != 0xFEDCBA9876543210ULL) return 5;
+  if (regs[12] != 25ULL) return 6;
+  if (regs[13] != 100ULL) return 7;
+  if (regs[14] != (uint16_t)(-8)) return 8;
+  if (regs[15] != (uint64_t)(int64_t)(-4000000000LL)) return 9;
+  if (recomp_v[0].d[1] != 0ULL || recomp_v[4].w[0] != (uint32_t)(uint16_t)(-8)) return 10;
+  return 0;
+}}
+"""
+        res = _compile_and_run_lifted_c(harness)
+        self.assertEqual(res.returncode, 0)
 
 
 if __name__ == "__main__":

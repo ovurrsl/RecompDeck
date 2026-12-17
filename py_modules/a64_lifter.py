@@ -412,7 +412,15 @@ def decode_a64_instruction(
             utype = "uint64_t" if is64 else "uint32_t"
             expr = f"(({utype})(({stype})({lhs}) >> {sh}))"
         else:
-            return f"/* rorv 0x{insn:08X} */"
+            w = 64 if is64 else 32
+            utype = "uint64_t" if is64 else "uint32_t"
+            rhs = _reg_read(rm, is64)
+            res_expr = "_res" if is64 else "(uint64_t)_res"
+            return (
+                f"{{ {utype} _v = ({utype})({lhs}); unsigned _sh = (unsigned)({rhs}) & {mask}u; "
+                f"{utype} _res = _sh ? (({utype})((_v >> _sh) | (_v << ({w}u - _sh)))) : _v; "
+                f"x[{rd}] = {res_expr}; }}"
+            )
         return f"x[{rd}] = {expr};" if is64 else f"x[{rd}] = (uint64_t)(uint32_t){expr};"
 
     # --- Multiply-Add / Sub (MADD / MUL / MSUB) 64-bit & 32-bit ---
@@ -566,6 +574,26 @@ def decode_a64_instruction(
                 else:
                     expr = field
             return f"x[{rd}] = {expr};"
+
+    # --- Extract: EXTR (including ROR #imm alias when Rm == Rn) ---
+    if (insn & 0x7FA00000) == 0x13800000:
+        sf = (insn >> 31) & 1
+        n_bit = (insn >> 22) & 1
+        imms = (insn >> 10) & 0x3F
+        width = 64 if sf else 32
+        if n_bit == sf and imms < width:
+            rm = (insn >> 16) & 0x1F
+            rn = (insn >> 5) & 0x1F
+            rd = insn & 0x1F
+            if rd == 31:
+                return "/* extr xzr */"
+            rm_expr = _reg_read(rm, bool(sf))
+            if imms == 0:
+                return f"x[{rd}] = {rm_expr};" if sf else f"x[{rd}] = (uint64_t){rm_expr};"
+            rn_expr = _reg_read(rn, bool(sf))
+            if sf:
+                return f"x[{rd}] = (({rm_expr}) >> {imms}) | (({rn_expr}) << {64 - imms});"
+            return f"x[{rd}] = (uint64_t)(uint32_t)((({rm_expr}) >> {imms}) | (({rn_expr}) << {32 - imms}));"
 
     # --- Load/Store Pair 32-bit: STP / LDP (W regs) and LDPSW ---
     if ((insn & 0xFE000000) == 0x28000000 or (insn & 0xFE000000) == 0x68000000) and ((insn >> 23) & 0x3) != 0:
@@ -1600,6 +1628,42 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
             mem = f"*({ct} *)(gb + {base})"
             return f"{lane} = {mem};" if is_load else f"{mem} = {lane};"
 
+    # --- NEON CNT (per-byte population count: 8B / 16B) ---
+    if (insn & 0xBFFFFC00) == 0x0E205800:
+        q = (insn >> 30) & 1
+        rn = (insn >> 5) & 0x1F
+        rd = insn & 0x1F
+        lanes = 16 if q else 8
+        return (
+            f"{{ recomp_vreg_t _t = {{0}}; "
+            f"for (int _i = 0; _i < {lanes}; _i++) _t.b[_i] = (uint8_t)__builtin_popcount((unsigned)recomp_v[{rn}].b[_i]); "
+            f"recomp_v[{rd}] = _t; }}"
+        )
+
+    # --- NEON across-lanes widening sum: SADDLV / UADDLV (reduce to scalar Vd) ---
+    if (insn & 0x9F3FFC00) == 0x0E303800:
+        q = (insn >> 30) & 1
+        u = (insn >> 29) & 1
+        size = (insn >> 22) & 3
+        rn = (insn >> 5) & 0x1F
+        rd = insn & 0x1F
+        if size == 3 or (size == 2 and not q):
+            return None
+        sfld = {0: "b", 1: "h", 2: "w"}[size]
+        ssfld = {0: "sb", 1: "sh", 2: "sw"}[size]
+        dfld = {0: "h", 1: "w", 2: "d"}[size]
+        dt = {0: "uint16_t", 1: "uint32_t", 2: "uint64_t"}[size]
+        lanes = (16 if q else 8) >> size
+        if u:
+            return (
+                f"{{ uint64_t _r = 0ULL; for (int _i = 0; _i < {lanes}; _i++) _r += (uint64_t)recomp_v[{rn}].{sfld}[_i]; "
+                f"recomp_vreg_t _t = {{0}}; _t.{dfld}[0] = ({dt})_r; recomp_v[{rd}] = _t; }}"
+            )
+        return (
+            f"{{ int64_t _r = 0LL; for (int _i = 0; _i < {lanes}; _i++) _r += (int64_t)recomp_v[{rn}].{ssfld}[_i]; "
+            f"recomp_vreg_t _t = {{0}}; _t.{dfld}[0] = ({dt})_r; recomp_v[{rd}] = _t; }}"
+        )
+
     # --- NEON across-lanes: ADDV, SMAXV/UMAXV, SMINV/UMINV (reduce to scalar Vd) ---
     if (insn & 0x9F3E0C00) == 0x0E300800:
         q = (insn >> 30) & 1
@@ -2174,6 +2238,38 @@ def find_tpidr_functions(
         w = struct.unpack_from("<I", text, off)[0]
         # MRS Rt, TPIDRRO_EL0 (0xD53BD060..0xD53BD07F) or MRS/MSR TPIDR_EL0 (0xD51BD040/0xD53BD040..+0x1F)
         if (w & 0xFFFFFFE0) == 0xD53BD060 or (w & 0xFFDFFFE0) == 0xD51BD040:
+            pc = text_base + off
+            idx = bisect.bisect_right(sorted_starts, pc) - 1
+            if idx >= 0:
+                hits.add(sorted_starts[idx])
+    return sorted(hits)
+
+
+def find_bitops_functions(
+    text: bytes,
+    text_base: int,
+    fn_starts: Sequence[int],
+) -> List[int]:
+    """Return sorted function start VAs within [text_base, text_base + len(text)) using EXTR, RORV, CNT, or UADDLV/SADDLV."""
+    text_end = text_base + len(text)
+    sorted_starts = sorted({pc for pc in fn_starts if text_base <= pc < text_end})
+    if not sorted_starts:
+        return []
+    hits: Set[int] = set()
+    limit = len(text) - (len(text) % 4)
+    for off in range(0, limit, 4):
+        w = struct.unpack_from("<I", text, off)[0]
+        sf = (w >> 31) & 1
+        is_extr = (
+            (w & 0x7FA00000) == 0x13800000
+            and ((w >> 22) & 1) == sf
+            and ((w >> 10) & 0x3F) < (64 if sf else 32)
+        )
+        is_rorv = (w & 0x7FE0FC00) == 0x1AC02C00
+        is_cnt = (w & 0xBFFFFC00) == 0x0E205800
+        sz = (w >> 22) & 3
+        is_addlv = (w & 0x9F3FFC00) == 0x0E303800 and (sz < 2 or (sz == 2 and bool((w >> 30) & 1)))
+        if is_extr or is_rorv or is_cnt or is_addlv:
             pc = text_base + off
             idx = bisect.bisect_right(sorted_starts, pc) - 1
             if idx >= 0:

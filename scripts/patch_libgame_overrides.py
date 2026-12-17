@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Incremental function-override patcher for cached multi-module RecompDeck builds.
 
-Re-lifts only targeted functions (system-register TLS accessors and/or recovered
-jump-table switch functions) from extracted NSO modules, compiles them in small
+Re-lifts only targeted functions (system-register TLS accessors, recovered
+jump-table switch functions, and/or bit-manipulation/NEON popcount functions) from extracted NSO modules, compiles them in small
 -O0 shards, weakens colliding symbols in recent cached object chunks via
 `objcopy`, links a patched shared library without touching non-target chunks,
 and disarms recoverable UBSan handlers (`push rbp` -> `ret`).
@@ -28,6 +28,7 @@ sys.path.insert(0, str(REPO_ROOT / "py_modules"))
 from a64_lifter import (  # noqa: E402
     GUEST_TLS_BASE,
     UNRESOLVED_PC_TRAP_C,
+    find_bitops_functions,
     find_jumptable_targets,
     find_tpidr_functions,
     lift_arm64_text_to_c,
@@ -112,6 +113,9 @@ def find_target_pcs_for_module(
 
     if "tpidr" in modes:
         targets.update(find_tpidr_functions(text, text_base, sorted_starts))
+
+    if "bitops" in modes or "extr" in modes:
+        targets.update(find_bitops_functions(text, text_base, sorted_starts))
 
     if "jumptable" in modes and rodata:
         jt_map = find_jumptable_targets(text, text_base, rodata, rodata_base)
@@ -417,8 +421,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--output-so", required=True, type=Path, help="Destination patched shared library")
     parser.add_argument(
         "--modes",
-        default="tpidr,jumptable",
-        help="Comma-separated override modes: tpidr,jumptable (default: tpidr,jumptable)",
+        default="tpidr,jumptable,bitops",
+        help="Comma-separated override modes: tpidr,jumptable,bitops (or extr) (default: tpidr,jumptable,bitops)",
     )
     parser.add_argument("--zig", default="/home/deck/zig/zig", help="Path to zig compiler binary")
     parser.add_argument("--nm", default="nm", help="Path to nm binary")
@@ -439,7 +443,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     modes = {m.strip().lower() for m in args.modes.split(",") if m.strip()}
-    unknown = modes - {"tpidr", "jumptable"}
+    unknown = modes - {"tpidr", "jumptable", "bitops", "extr"}
     if unknown:
         raise SystemExit(f"Unknown --modes values: {sorted(unknown)}")
 
