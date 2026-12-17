@@ -119,7 +119,7 @@ def main(argv=None) -> int:
     )
     args = parser.parse_args(argv)
     repo_root = Path(__file__).resolve().parent.parent
-    out_zip = repo_root / "build" / "RecompDeck-v2.0.0.zip"
+    out_zip = repo_root / "build" / "RecompDeck-v0.0.1.zip"
     try:
         zip_path, digest, sz = build_decky_plugin_zip(
             repo_root, out_zip, require_runner=not args.allow_no_runner
