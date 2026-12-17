@@ -354,6 +354,12 @@ int _start(void) {
     return 0;
 }
 """
+        rc = self._compile_and_run_nro(src)
+        self.assertEqual(rc, 0)
+
+    def _compile_and_run_nro(self, src: str) -> int:
+        from tools.nrotest.build_nro import BASE, build
+
         img = load_nro(build(src, "-O1"), BASE)
         lifted = lift_arm64_text_to_c(img.code, BASE + 0x80, extra_starts=find_code_pointers(img))
         joined = "\n".join(lifted.c_functions)
@@ -392,5 +398,266 @@ int _start(void) {
                 await asyncio.wait_for(proc.communicate(), 10)
                 return proc.returncode
 
-            rc = asyncio.run(_run())
-            self.assertEqual(rc, 0)
+            return asyncio.run(_run())
+
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck runtime test only")
+    def test_oe_app_proxy_and_early_boot_services_unit(self):
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+
+        harness = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "hle_kernel.h"
+
+static uint32_t read_u32(const uint8_t *p) {
+    uint32_t v = 0; memcpy(&v, p, 4); return v;
+}
+static uint64_t read_u64(const uint8_t *p) {
+    uint64_t v = 0; memcpy(&v, p, 8); return v;
+}
+static int32_t read_i32(const uint8_t *p) {
+    int32_t v = 0; memcpy(&v, p, 4); return v;
+}
+static void write_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+
+static void prep_cmif(uint8_t *tls, size_t sz, uint32_t cmd_id) {
+    memset(tls, 0, sz);
+    write_u32(tls + 0, 4u);
+    write_u32(tls + 4, 8u);
+    write_u32(tls + 16, 0x49434653u);
+    write_u32(tls + 24, cmd_id);
+}
+
+static void prep_domain(uint8_t *tls, size_t sz, uint32_t obj_id, uint32_t cmd_id) {
+    memset(tls, 0, sz);
+    write_u32(tls + 0, 4u);
+    write_u32(tls + 4, 12u);
+    tls[16] = 1u;
+    write_u32(tls + 20, obj_id);
+    write_u32(tls + 32, 0x49434653u);
+    write_u32(tls + 40, cmd_id);
+}
+
+int main(void) {
+    hle_kernel_init(NULL, 0);
+    uint8_t tls[256];
+
+    /* 1. TIPC GetServiceHandle("appletOE") + ConvertCurrentObjectToDomain */
+    memset(tls, 0, sizeof(tls));
+    write_u32(tls + 0, 0x11u);
+    write_u32(tls + 4, 2u);
+    memcpy(tls + 8, "appletOE", 8);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_SM, tls, sizeof(tls)) != 0) return 1;
+    uint32_t oe_h = read_u32(tls + 12);
+    if (oe_h != HLE_HANDLE_OE) return 2;
+
+    memset(tls, 0, sizeof(tls));
+    write_u32(tls + 0, 5u);
+    write_u32(tls + 4, 8u);
+    write_u32(tls + 16, 0x49434653u);
+    write_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 32) != 1u) return 3;
+
+    /* 2. OpenApplicationProxy (cmd=0) -> proxy_obj */
+    prep_domain(tls, sizeof(tls), 1u, 0u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 16) != 1u) return 4;
+    uint32_t proxy_obj = read_u32(tls + 48);
+    if (proxy_obj < 2u) return 5;
+
+    /* 3. GetCommonStateGetter (0), GetSelfController (1), GetWindowController (2), GetApplicationFunctions (20) */
+    prep_domain(tls, sizeof(tls), proxy_obj, 0u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 16) != 1u) return 6;
+    uint32_t csg_obj = read_u32(tls + 48);
+
+    prep_domain(tls, sizeof(tls), proxy_obj, 1u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 16) != 1u) return 7;
+    uint32_t self_obj = read_u32(tls + 48);
+    (void)self_obj;
+
+    prep_domain(tls, sizeof(tls), proxy_obj, 2u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 16) != 1u) return 8;
+    uint32_t win_obj = read_u32(tls + 48);
+
+    prep_domain(tls, sizeof(tls), proxy_obj, 20u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 16) != 1u) return 9;
+    uint32_t appf_obj = read_u32(tls + 48);
+
+    /* 4. CommonStateGetter: GetEventHandle (0) copy handle + ReceiveMessage (1) 0x680 + focus (9) + res (60) */
+    prep_domain(tls, sizeof(tls), csg_obj, 0u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0) return 10;
+    if ((read_u32(tls + 4) & (1u << 31)) == 0u) return 11;
+    if ((read_u32(tls + 4) & 0x3FFu) != 12u) return 12;
+    if (read_u32(tls + 8) != 2u || read_u32(tls + 12) != HLE_HANDLE_OE_EVENT) return 13;
+    if (read_u32(tls + 32) != 0x4F434653u || read_u64(tls + 40) != 0ULL) return 14;
+
+    /* Verify bounds check rejects domain copy-handle reply if buffer < 64 bytes */
+    uint8_t small_tls[60];
+    prep_domain(small_tls, sizeof(small_tls), csg_obj, 0u);
+    if (hle_ipc_handle_cmif(oe_h, small_tls, sizeof(small_tls)) != -1) return 15;
+
+    prep_domain(tls, sizeof(tls), csg_obj, 1u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u64(tls + 40) != 0x680ULL) return 16;
+
+    prep_domain(tls, sizeof(tls), csg_obj, 9u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 48) != 1u) return 17;
+
+    prep_domain(tls, sizeof(tls), csg_obj, 60u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 ||
+        read_i32(tls + 48) != 1280 || read_i32(tls + 52) != 720) return 18;
+
+    /* 5. WindowController::GetAppletResourceUserId (1) + ApplicationFunctions */
+    prep_domain(tls, sizeof(tls), win_obj, 1u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u64(tls + 48) != 1ULL) return 19;
+
+    prep_domain(tls, sizeof(tls), appf_obj, 21u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || memcmp(tls + 48, "en-US", 5) != 0) return 20;
+
+    prep_domain(tls, sizeof(tls), appf_obj, 40u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 48) != 1u) return 21;
+
+    prep_domain(tls, sizeof(tls), appf_obj, 1u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u64(tls + 40) != 0x680ULL) return 22;
+
+    /* 6. apm, time:u, set, lm, and hid_shm copy handle */
+    prep_cmif(tls, sizeof(tls), 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_APM, tls, sizeof(tls)) != 0 ||
+        read_u32(tls + 12) != HLE_HANDLE_APM_SESSION) return 23;
+    prep_cmif(tls, sizeof(tls), 1u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_APM_SESSION, tls, sizeof(tls)) != 0 ||
+        read_u32(tls + 32) != 0x00020003u) return 24;
+
+    prep_cmif(tls, sizeof(tls), 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_TIME, tls, sizeof(tls)) != 0 ||
+        read_u32(tls + 12) != HLE_HANDLE_TIME_CLOCK) return 25;
+    prep_cmif(tls, sizeof(tls), 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_TIME_CLOCK, tls, sizeof(tls)) != 0 ||
+        read_u64(tls + 32) <= 1700000000ULL) return 26;
+
+    prep_cmif(tls, sizeof(tls), 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_SET, tls, sizeof(tls)) != 0 ||
+        memcmp(tls + 32, "en-US", 5) != 0) return 27;
+
+    prep_cmif(tls, sizeof(tls), 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_LM, tls, sizeof(tls)) != 0 ||
+        read_u32(tls + 12) != HLE_HANDLE_LM_LOGGER) return 28;
+
+    prep_cmif(tls, sizeof(tls), 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID_SHM, tls, sizeof(tls)) != 0 ||
+        read_u32(tls + 8) != 2u || read_u32(tls + 12) != HLE_HANDLE_HID_SHM) return 29;
+
+    printf("OE_EARLY_BOOT_SERVICES_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_oe.c"
+            bin_file = tdp / "test_oe"
+            c_file.write_text(harness, encoding="utf-8")
+            cmd = [
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                f"-I{RUNNER_DIR / 'deck_hw'}",
+                f"-I{RUNNER_DIR / 'src'}",
+                str(c_file),
+                str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+                str(RUNNER_DIR / "src" / "hle_kernel.c"),
+                "-o", str(bin_file),
+            ]
+            subprocess.check_call(cmd)
+            out = subprocess.check_output([str(bin_file)], text=True).strip()
+            self.assertIn("OE_EARLY_BOOT_SERVICES_OK", out)
+
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck E2E only")
+    def test_guest_nro_oe_applet_proxy_boot_e2e(self):
+        src = r"""
+typedef unsigned int u32;
+typedef unsigned long long u64;
+
+static inline u64 svc_connect_port(const char *name, u32 *out_handle) {
+    register u64 x0 __asm__("x0") = (u64)name;
+    register u64 x1 __asm__("x1");
+    __asm__ volatile("svc #0x1F" : "+r"(x0), "=r"(x1) : : "memory");
+    *out_handle = (u32)x1;
+    return x0;
+}
+
+static inline u64 svc_send_sync(u32 handle) {
+    register u64 x0 __asm__("x0") = (u64)handle;
+    __asm__ volatile("svc #0x21" : "+r"(x0) : : "memory");
+    return x0;
+}
+
+static void domain_req(volatile u32 *tls, u32 obj_id, u32 cmd_id) {
+    for (int i = 0; i < 20; i++) tls[i] = 0;
+    tls[0] = 4u;
+    tls[1] = 12u;
+    tls[4] = 1u;
+    tls[5] = obj_id;
+    tls[8] = 0x49434653u;
+    tls[10] = cmd_id;
+}
+
+int _start(void) {
+    volatile u32 *tls = (volatile u32 *)0x6FFE0000ULL;
+    u32 sm_h = 0;
+    if (svc_connect_port("sm:", &sm_h) != 0 || sm_h == 0) return 1;
+
+    /* sm::RegisterClient */
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 0x10u; tls[1] = (1u << 31); tls[2] = 1u;
+    if (svc_send_sync(sm_h) != 0 || tls[2] != 0u) return 2;
+
+    /* sm::GetServiceHandle("appletOE") */
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 0x11u; tls[1] = 2u;
+    const char oe[8] = {'a','p','p','l','e','t','O','E'};
+    volatile char *dst = (volatile char *)&tls[2];
+    for (int i = 0; i < 8; i++) dst[i] = oe[i];
+    if (svc_send_sync(sm_h) != 0 || tls[4] != 0u) return 3;
+    u32 oe_h = tls[3];
+    if (oe_h == 0) return 4;
+
+    /* ConvertCurrentObjectToDomain */
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 5u; tls[1] = 8u; tls[4] = 0x49434653u; tls[6] = 0u;
+    if (svc_send_sync(oe_h) != 0 || tls[8] != 1u) return 5;
+
+    /* OpenApplicationProxy -> GetCommonStateGetter & GetApplicationFunctions */
+    domain_req(tls, 1u, 0u);
+    if (svc_send_sync(oe_h) != 0 || tls[4] != 1u) return 6;
+    u32 proxy_obj = tls[12];
+
+    domain_req(tls, proxy_obj, 0u);
+    if (svc_send_sync(oe_h) != 0 || tls[4] != 1u) return 7;
+    u32 csg_obj = tls[12];
+
+    domain_req(tls, proxy_obj, 20u);
+    if (svc_send_sync(oe_h) != 0 || tls[4] != 1u) return 8;
+    u32 appf_obj = tls[12];
+
+    /* GetEventHandle (copy handle @ +12), GetCurrentFocusState (1), ReceiveMessage (0x680) */
+    domain_req(tls, csg_obj, 0u);
+    if (svc_send_sync(oe_h) != 0 || tls[2] != 2u || tls[3] == 0u || tls[8] != 0x4F434653u) return 9;
+
+    domain_req(tls, csg_obj, 9u);
+    if (svc_send_sync(oe_h) != 0 || tls[12] != 1u) return 10;
+
+    domain_req(tls, csg_obj, 1u);
+    if (svc_send_sync(oe_h) != 0 || tls[10] != 0x680u) return 11;
+
+    /* NotifyRunning (1) & GetDesiredLanguage ("en-US") */
+    domain_req(tls, appf_obj, 40u);
+    if (svc_send_sync(oe_h) != 0 || tls[12] != 1u) return 12;
+
+    domain_req(tls, appf_obj, 21u);
+    if (svc_send_sync(oe_h) != 0 || tls[8] != 0x4F434653u) return 13;
+    volatile const char *lang = (volatile const char *)&tls[12];
+    if (lang[0] != 'e' || lang[1] != 'n' || lang[2] != '-' || lang[3] != 'U' || lang[4] != 'S') return 14;
+
+    return 0;
+}
+"""
+        self.assertEqual(self._compile_and_run_nro(src), 0)
