@@ -69,11 +69,42 @@ def parse_prod_keys(keys_path: Path) -> Dict[str, bytes]:
     return keys
 
 
+_NATIVE_LZ4 = False
+
+
+def _get_native_lz4():
+    """Return ctypes handle to liblz4 LZ4_decompress_safe if present on host."""
+    global _NATIVE_LZ4
+    if _NATIVE_LZ4 is not False:
+        return _NATIVE_LZ4
+    import ctypes
+    for soname in ("liblz4.so.1", "liblz4.so"):
+        try:
+            lib = ctypes.CDLL(soname)
+            fn = lib.LZ4_decompress_safe
+            fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+            fn.restype = ctypes.c_int
+            _NATIVE_LZ4 = fn
+            return fn
+        except OSError:
+            continue
+    _NATIVE_LZ4 = None
+    return None
+
+
 def lz4_decompress_block(src: bytes, uncompressed_size: int) -> bytes:
     """
-    Pure Python raw LZ4 block decompressor for Switch NSO0 (.text/.rodata/.data) segments.
-    Handles overlapping RLE match copies without external native dependencies.
+    Raw LZ4 block decompressor for guest NSO0 (.text/.rodata/.data) segments.
+    Uses native liblz4 when available and falls back to the pure-Python loop.
     """
+    if uncompressed_size > 0 and src:
+        native_fn = _get_native_lz4()
+        if native_fn is not None:
+            import ctypes
+            dst = ctypes.create_string_buffer(uncompressed_size)
+            if native_fn(src, dst, len(src), uncompressed_size) == uncompressed_size:
+                return dst.raw
+
     out = bytearray()
     pos = 0
     src_len = len(src)

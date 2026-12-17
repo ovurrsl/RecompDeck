@@ -631,6 +631,8 @@ def _lift_module_slice(main_slice, base_pc: int, extra_starts_extra: Sequence[in
 def _build_union_dispatcher(pcs: Sequence[int]) -> str:
     """Regenerate the dispatch table / lookup / recomp_call_pc for the union
     of several modules' functions (sorted by guest PC for binary search)."""
+    from py_modules.a64_lifter import UNRESOLVED_PC_TRAP_C
+
     decls = "".join(
         f"uint64_t recomp_fn_{pc:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);\n"
         for pc in pcs
@@ -653,7 +655,7 @@ def _build_union_dispatcher(pcs: Sequence[int]) -> str:
         + "uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp) {\n"
         + "  if (api->snapshot_regs) api->snapshot_regs(x, sp, pc);\n"
         + "  recomp_fn_t f = recomp_lookup_fn(pc);\n"
-        + '  if (!f) { api->hle_log(2, "RECOMP", "unresolved indirect branch target"); __builtin_trap(); }\n'
+        + UNRESOLVED_PC_TRAP_C
         + "  return f(api, x, sp);\n"
         + "}\n"
     )

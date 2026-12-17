@@ -1973,21 +1973,23 @@ def _clobbers(w: int, reg: int) -> bool:
     return (w & 0x1F) == reg
 
 
-def _no_flags(w: int) -> bool:
-    """Instructions that cannot be the compare's branch and do not set NZCV."""
-    if (w & 0x3B000000) == 0x39000000:  # integer ldr/str unsigned
+def _sets_flags_or_branch(w: int) -> bool:
+    """Instructions that overwrite NZCV flags or divert control flow."""
+    if (w & 0xFC000000) in (0x14000000, 0x94000000):  # B / BL
         return True
-    if (w & 0x3E000000) in (0x28000000, 0x2C000000):  # ldp/stp int or simd
+    if (w & 0xFF000010) == 0x54000000:  # B.cond
         return True
-    if (w & 0x3F000000) == 0x3D000000:  # simd ldr/str unsigned
+    if (w & 0xFE000000) == 0xD6000000:  # BR / BLR / RET
         return True
-    if (w & 0x1F000000) == 0x10000000:  # adr/adrp
+    top8 = (w >> 24) & 0xFF
+    if top8 in (
+        0x31, 0x71, 0xB1, 0xF1,  # ADDS/SUBS imm
+        0x2B, 0x6B, 0xAB, 0xEB,  # ADDS/SUBS shifted/extended reg
+        0x72, 0xF2, 0x6A, 0xEA,  # ANDS imm / ANDS shifted reg
+        0x3A, 0x7A, 0xBA, 0xFA,  # ADCS/SBCS / CCMP
+    ):
         return True
-    if (w & 0x1F800000) == 0x12800000:  # movz/movn/movk
-        return True
-    if _mov_reg(w):
-        return True
-    if w == 0xD503201F:  # nop
+    if (w & 0xFF20FC00) == 0x1E202000:  # FCMP / FCCMP
         return True
     return False
 
@@ -2006,23 +2008,14 @@ def find_jumptable_targets(
     rodata: bytes,
     rodata_base: int,
 ) -> dict:
-    """Map each clang byte/half jump-table BR to the arm PCs it can reach.
+    """Map each byte/halfword jump-table BR to the arm PCs it can reach.
 
-    Shape (a MOV immediate may sit between the ADD and the BR)::
-
-        adrp xT, table@page
-        add  xT, xT, #lo
-        adr  xB, Larms
-        ldrb/ldrh wE, [xT, xI]
-        add  xB, xB, xE, lsl #2
-        br   xB
-
-    The table length is the preceding ``cmp xI, #n; b.hi/.b.hs``. Arms are
-    intra-function labels, not dispatch entries, so the lifter must be told
-    about them or the BR falls through to ``recomp_call_pc`` and traps.
+    Handles compiler scheduling gaps (up to 7 instructions) between ``ADD`` and
+    ``BR``, hoisted ``ADRP+ADD`` table bases, ``UBFM``/``AND`` index aliases,
+    and bitmask-bounded switches without a trailing ``CMP``.
     """
     n = len(text) // 4
-    words = [struct.unpack_from("<I", text, i * 4)[0] for i in range(n)]
+    words = struct.unpack_from(f"<{n}I", text, 0)
     out: dict = {}
 
     def pc_of(idx: int) -> int:
@@ -2033,83 +2026,104 @@ def find_jumptable_targets(
             continue
         br_reg = (w >> 5) & 0x1F
         matched = None
-        for gap in (0, 1):
-            if gap:
-                # One instruction (mov wN, #imm / mov xN, sp / ...) may sit
-                # between the scaled add and the BR. It must not be a branch
-                # and must not overwrite the branch register.
-                prev = words[i - 1]
-                if i < 6 or _clobbers(prev, br_reg):
-                    continue
-                if (prev & 0xFC000000) in (0x14000000, 0x94000000) or (prev & 0xFF000010) == 0x54000000:
-                    continue
+        for gap in range(0, 8):
+            if i - 3 - gap < 0:
+                break
+            if gap > 0:
+                prev = words[i - gap]
+                if _clobbers(prev, br_reg):
+                    break
+                if (
+                    (prev & 0xFC000000) in (0x14000000, 0x94000000)
+                    or (prev & 0xFF000010) == 0x54000000
+                    or (prev & 0x7E000000) in (0x34000000, 0x36000000)
+                ):
+                    break
             addw = _add_lsl(words[i - 1 - gap], 2)
-            loadw = _ldrb_or_ldrh_reg(words[i - 2 - gap])
-            adr = _adr_target(words[i - 3 - gap], pc_of(i - 3 - gap))
-            if not (addw and loadw and adr):
+            if not addw:
                 continue
             add_rd, add_rn, add_rm = addw
-            esize, idx_reg, tbl_reg, ldr_rt = loadw
-            adr_rd, adr_tgt = adr
-            if add_rd != br_reg or add_rn != br_reg or adr_rd != br_reg or add_rm != ldr_rt:
+            if add_rd != br_reg or add_rn != br_reg:
                 continue
-            # add xT, xT, #lo may have a few unrelated instructions between it and the ADR.
+            loadw = None
+            load_at = None
+            adr = None
+            for back in range(1, 8):
+                idx = i - 1 - gap - back
+                if idx < 0:
+                    break
+                if loadw is None:
+                    lw = _ldrb_or_ldrh_reg(words[idx])
+                    if lw and lw[3] == add_rm:
+                        loadw = lw
+                        load_at = idx
+                if adr is None:
+                    ad = _adr_target(words[idx], pc_of(idx))
+                    if ad and ad[0] == br_reg:
+                        adr = ad
+            if not (loadw and adr) or load_at is None:
+                continue
+            esize, idx_reg, tbl_reg, _ldr_rt = loadw
+            _adr_rd, adr_tgt = adr
             addi_imm = None
             add_at = None
-            k = i - 4 - gap
-            for step in range(0, 12):
-                if k - step < 0:
-                    break
-                cand = _add_imm64(words[k - step])
+            for step in range(1, min(load_at, 512) + 1):
+                w2 = words[load_at - step]
+                cand = _add_imm64(w2)
                 if cand and cand[0] == tbl_reg and cand[1] == tbl_reg:
                     addi_imm = cand[2]
-                    add_at = k - step
+                    add_at = load_at - step
                     break
-                if _clobbers(words[k - step], tbl_reg):
+                if _clobbers(w2, tbl_reg):
                     break
-            if add_at is None:
+            if add_at is None or addi_imm is None:
                 continue
             page = None
-            for back in range(1, 16):
-                if add_at - back < 0:
-                    break
-                got = _adrp_page(words[add_at - back], pc_of(add_at - back))
+            for step in range(1, min(add_at, 128) + 1):
+                w2 = words[add_at - step]
+                got = _adrp_page(w2, pc_of(add_at - step))
                 if got and got[0] == tbl_reg:
                     page = got[1]
                     break
-                if _clobbers(words[add_at - back], tbl_reg):
+                if _clobbers(w2, tbl_reg):
                     break
             if page is None:
                 continue
-            matched = (page + addi_imm, esize, idx_reg, adr_tgt)
+            matched = (page + addi_imm, esize, idx_reg, adr_tgt, load_at)
             break
         if matched is None:
             continue
-        table_va, esize, idx_reg, adr_tgt = matched
-        # The compare often checks the register copied into the index
-        # (`cmp w1, #n; b.hi; mov w8, w1`) and may be 64-bit.
+        table_va, esize, idx_reg, adr_tgt, load_at = matched
         count = None
         alias = {idx_reg}
-        followed = False
-        for back in range(4, min(i, 48) + 1):
-            mov = _mov_reg(words[i - back])
-            if mov and mov[0] == idx_reg and not followed:
+        and_mask_count = None
+        for back in range(1, min(load_at, 64) + 1):
+            w2 = words[load_at - back]
+            mov = _mov_reg(w2)
+            if mov and mov[0] in alias:
                 alias.add(mov[1])
-                followed = True
-            cmpw = _cmp_imm(words[i - back])
+            if (w2 & 0x7F800000) == 0x53000000 and (w2 & 0x1F) in alias:
+                alias.add((w2 >> 5) & 0x1F)
+            if (w2 & 0x7F800000) == 0x12000000 and (w2 & 0x1F) in alias:
+                mask = decode_bit_masks(
+                    (w2 >> 22) & 1, (w2 >> 10) & 0x3F, (w2 >> 16) & 0x3F, bool((w2 >> 31) & 1)
+                )
+                if mask and (mask & (mask + 1)) == 0 and mask + 1 <= 256 and and_mask_count is None:
+                    and_mask_count = mask + 1
+                alias.add((w2 >> 5) & 0x1F)
+            cmpw = _cmp_imm(w2)
             if cmpw is None or cmpw[0] not in alias:
                 continue
-            # clang schedules loads between the compare and its b.hi.
             cond = None
-            for fwd in range(1, 18):
-                at = i - back + fwd
-                if at >= n or at >= i:
+            for fwd in range(1, 24):
+                at = load_at - back + fwd
+                if at >= i:
                     break
                 bc = _bcond_target(words[at], pc_of(at))
                 if bc and bc[0] in (2, 8):
                     cond = bc[0]
                     break
-                if not _no_flags(words[at]):
+                if _sets_flags_or_branch(words[at]):
                     break
             if cond == 8:      # b.hi: valid indices are 0..imm
                 count = cmpw[1] + 1
@@ -2118,6 +2132,8 @@ def find_jumptable_targets(
             else:
                 continue
             break
+        if count is None and and_mask_count is not None:
+            count = and_mask_count
         if not count or count > 4096:
             continue
         off = table_va - rodata_base
@@ -2131,7 +2147,7 @@ def find_jumptable_targets(
             else:
                 entry = struct.unpack_from("<H", rodata, off + k * 2)[0]
             tgt = adr_tgt + entry * 4
-            if not (adr_tgt <= tgt <= adr_tgt + 0x8000):
+            if not (adr_tgt <= tgt <= adr_tgt + 0x10000):
                 arms = []
                 break
             if text_base <= tgt < text_end and (tgt - text_base) % 4 == 0:
@@ -2139,6 +2155,14 @@ def find_jumptable_targets(
         if arms:
             out[pc_of(i)] = arms
     return out
+
+
+UNRESOLVED_PC_TRAP_C = (
+    '  if (!f) { char _m[64] = "unresolved indirect branch target pc=0x0000000000000000"; '
+    'static const char _h[] = "0123456789abcdef"; '
+    'for (int _i = 0; _i < 16; _i++) _m[39 + _i] = _h[(pc >> ((15 - _i) * 4)) & 0xFULL]; '
+    'api->hle_log(2, "RECOMP", _m); __builtin_trap(); }\n'
+)
 
 
 def lift_arm64_text_to_c(
@@ -2356,7 +2380,7 @@ def lift_arm64_text_to_c(
         "uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp) {\n"
         "  if (api->snapshot_regs) api->snapshot_regs(x, sp, pc);\n"
         "  recomp_fn_t f = recomp_lookup_fn(pc);\n"
-        "  if (!f) { api->hle_log(2, \"RECOMP\", \"unresolved indirect branch target\"); __builtin_trap(); }\n"
+        + UNRESOLVED_PC_TRAP_C +
         "  return f(api, x, sp);\n}"
     )
     c_funcs.append(
