@@ -141,6 +141,7 @@ static EdenVkMaxwellGpu *g_guest_maxwell_gpu = NULL;
 static bool g_windowed_mode = false;
 static char g_window_title[128] = "RecompDeck";
 static volatile sig_atomic_t g_input_pump_stop = 0;
+static bool g_input_pump_running = false;
 
 static bool host_guest_range_ok_cb(uint64_t addr, uint64_t len) {
     return hle_is_guest_range_mapped(addr, len) != 0;
@@ -223,6 +224,7 @@ static void host_shutdown_guest_maxwell_gpu(void) {
     }
     g_guest_vk_init_tried = false;
     g_runner_guest_base = NULL;
+    g_input_pump_running = false;
     pthread_mutex_unlock(&g_guest_gpu_mtx);
 }
 
@@ -299,7 +301,7 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
     uint64_t btns = 0;
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
     int poll_rc = 0;
-    bool have_win = false;
+    bool poll_here = false;
 
     uint32_t vi_slot = 0u, vi_nvmap_h = 0u, vi_off = 0u;
     uint32_t vi_w = 0u, vi_h = 0u, vi_stride = 0u, vi_fmt = 0u;
@@ -313,8 +315,8 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
 
     pthread_mutex_lock(&g_guest_gpu_mtx);
     (void)host_ensure_guest_maxwell_gpu();
-    have_win = g_guest_vk_ready && g_guest_vk_ctx.sdl_window != NULL;
-    if (have_win) {
+    poll_here = g_guest_vk_ready && g_guest_vk_ctx.sdl_window != NULL && !g_input_pump_running;
+    if (poll_here) {
         poll_rc = edenvk_poll_events_and_gamepad(&g_guest_vk_ctx, &btns, &lx, &ly, &rx, &ry);
     }
     int rc = 0;
@@ -328,7 +330,7 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
     }
     pthread_mutex_unlock(&g_guest_gpu_mtx);
 
-    if (have_win) {
+    if (poll_here) {
         hle_hid_write_buttons(btns, lx, ly, rx, ry);
         if (poll_rc != 0) {
             g_should_exit = 1;
@@ -341,9 +343,12 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
 }
 
 static void enforce_radv_and_steam_env(const char *title_id) {
-    /* Force Native AMD RADV Vulkan, completely disable OpenGL */
+    /* Force Native AMD RADV Vulkan when present, completely disable OpenGL */
+    const char *radv_icd_path = "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json";
     setenv("AMD_VULKAN_ICD", "RADV", 1);
-    setenv("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json", 0);
+    if (access(radv_icd_path, R_OK) == 0) {
+        setenv("VK_ICD_FILENAMES", radv_icd_path, 0);
+    }
     setenv("LIBGL_ALWAYS_SOFTWARE", "0", 1);
     if (!getenv("STEAM_GAME") && title_id) {
         setenv("STEAM_GAME", title_id, 1);
@@ -904,13 +909,16 @@ int main(int argc, char **argv) {
         pthread_mutex_lock(&g_guest_gpu_mtx);
         (void)host_ensure_guest_maxwell_gpu();
         bool have_win = g_guest_vk_ready && g_guest_vk_ctx.sdl_window != NULL;
-        pthread_mutex_unlock(&g_guest_gpu_mtx);
         if (have_win) {
             g_input_pump_stop = 0;
+            g_input_pump_running = true;
             if (pthread_create(&input_pump_thread, NULL, input_pump_thread_main, NULL) == 0) {
                 input_pump_started = true;
+            } else {
+                g_input_pump_running = false;
             }
         }
+        pthread_mutex_unlock(&g_guest_gpu_mtx);
     }
 
     int rc;
@@ -960,6 +968,9 @@ int main(int argc, char **argv) {
     if (input_pump_started) {
         g_input_pump_stop = 1;
         pthread_join(input_pump_thread, NULL);
+        pthread_mutex_lock(&g_guest_gpu_mtx);
+        g_input_pump_running = false;
+        pthread_mutex_unlock(&g_guest_gpu_mtx);
     }
     hle_set_thread_runtime(NULL, NULL);
     hle_set_gpu_hooks(NULL, NULL);
