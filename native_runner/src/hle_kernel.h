@@ -66,7 +66,16 @@ typedef enum {
     HLE_HANDLE_ACC      = 0x100D,
     HLE_HANDLE_VI_DISPLAY = 0x100E,
     HLE_HANDLE_FS_STORAGE = 0x100F,
-    HLE_HANDLE_AUDOUT_DEV = 0x1010
+    HLE_HANDLE_AUDOUT_DEV = 0x1010,
+    HLE_HANDLE_LM         = 0x1011,
+    HLE_HANDLE_NIFM       = 0x1012,
+    HLE_HANDLE_PL         = 0x1013,
+    HLE_HANDLE_AOC        = 0x1014,
+    HLE_HANDLE_PCTL       = 0x1015,
+    HLE_HANDLE_FRIEND     = 0x1016,
+    HLE_HANDLE_BCAT       = 0x1017,
+    HLE_HANDLE_PREPO      = 0x1018,
+    HLE_HANDLE_HWOPUS     = 0x1019
 } hle_handle_t;
 
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size);

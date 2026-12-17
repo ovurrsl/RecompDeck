@@ -8,16 +8,31 @@
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 
 #define HLE_MAX_THREADS            60
+#define HLE_MAX_DOMAIN_SESSIONS    16
+#define HLE_MAX_DOMAIN_OBJECTS     32
 #define HLE_RESULT_TIMED_OUT       0xEA01ULL
 #define HLE_RESULT_INVALID_ADDR    0xF401ULL
 #define HLE_RESULT_INVALID_STATE   0xF201ULL
 #define HLE_RESULT_OUT_OF_RESOURCE 0xCE01ULL
 #define HLE_WAIT_MASK              0x40000000u
+
+typedef struct {
+    uint32_t obj_id;
+    uint32_t target_handle;
+} HleDomainObj;
+
+typedef struct {
+    int active;
+    uint32_t session_handle;
+    uint32_t next_obj_id;
+    HleDomainObj objs[HLE_MAX_DOMAIN_OBJECTS];
+} HleDomainSession;
 
 typedef struct {
     int in_use;
@@ -69,6 +84,8 @@ static const void *g_host_api = NULL;
 static hle_gpu_submit_fn_t g_gpu_submit_fn = NULL;
 static hle_gpu_present_fn_t g_gpu_present_fn = NULL;
 static int g_shutting_down = 0;
+static int g_ipc_trace = 0;
+static HleDomainSession g_domain_sessions[HLE_MAX_DOMAIN_SESSIONS];
 
 static HleWaiterNode *g_mtx_wait_head = NULL;
 static HleWaiterNode *g_mtx_wait_tail = NULL;
@@ -154,6 +171,13 @@ void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     g_fs_active_relpath[0] = '\0';
     memset(g_hid_shmem_fallback, 0, sizeof(g_hid_shmem_fallback));
     pthread_mutex_unlock(&g_sched_mtx);
+
+    /* Never nest g_sched_mtx and g_ipc_mtx to preserve lock ordering. */
+    pthread_mutex_lock(&g_ipc_mtx);
+    memset(g_domain_sessions, 0, sizeof(g_domain_sessions));
+    const char *trace_env = getenv("RECOMPDECK_IPC_TRACE");
+    g_ipc_trace = (trace_env && trace_env[0] != '\0' && strcmp(trace_env, "0") != 0) ? 1 : 0;
+    pthread_mutex_unlock(&g_ipc_mtx);
 }
 
 void hle_fs_set_romfs_root(const char *root_dir) {
@@ -276,72 +300,194 @@ uint32_t hle_service_lookup(const char *name) {
     if (strncmp(name, "vi:", 3) == 0 || strcmp(name, "nvnflinger") == 0) return HLE_HANDLE_VI;
     if (strcmp(name, "fsp-srv") == 0) return HLE_HANDLE_FSP_SRV;
     if (strcmp(name, "audout:u") == 0 || strcmp(name, "audren:u") == 0) return HLE_HANDLE_AUDOUT;
-    if (strcmp(name, "nvdrv") == 0) return HLE_HANDLE_NVDRV;
-    if (strcmp(name, "oe") == 0) return HLE_HANDLE_OE;
-    if (strcmp(name, "apm") == 0) return HLE_HANDLE_APM;
+    if (strncmp(name, "nvdrv", 5) == 0) return HLE_HANDLE_NVDRV;
+    if (strcmp(name, "oe") == 0 || strcmp(name, "appletOE") == 0 || strcmp(name, "appletAE") == 0) {
+        return HLE_HANDLE_OE;
+    }
+    if (strcmp(name, "apm") == 0 || strcmp(name, "apm:p") == 0) return HLE_HANDLE_APM;
     if (strncmp(name, "time:", 5) == 0) return HLE_HANDLE_TIME;
     if (strcmp(name, "set") == 0 || strcmp(name, "set:sys") == 0) return HLE_HANDLE_SET;
     if (strncmp(name, "acc:", 4) == 0) return HLE_HANDLE_ACC;
+    if (strcmp(name, "lm") == 0) return HLE_HANDLE_LM;
+    if (strncmp(name, "nifm:", 5) == 0) return HLE_HANDLE_NIFM;
+    if (strncmp(name, "pl:", 3) == 0) return HLE_HANDLE_PL;
+    if (strcmp(name, "aoc:u") == 0) return HLE_HANDLE_AOC;
+    if (strncmp(name, "pctl", 4) == 0) return HLE_HANDLE_PCTL;
+    if (strncmp(name, "friend:", 7) == 0) return HLE_HANDLE_FRIEND;
+    if (strncmp(name, "bcat:", 5) == 0) return HLE_HANDLE_BCAT;
+    if (strncmp(name, "prepo:", 6) == 0) return HLE_HANDLE_PREPO;
+    if (strcmp(name, "hwopus") == 0) return HLE_HANDLE_HWOPUS;
     return HLE_HANDLE_NONE;
 }
 
-int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
-    if (!tls_buf || tls_len < 32) return -1;
-    uint32_t hdr0 = 0, hdr1 = 0;
-    memcpy(&hdr0, tls_buf + 0, 4);
-    memcpy(&hdr1, tls_buf + 4, 4);
-
-    size_t off = 8;
-    if ((hdr1 >> 31) & 1u) {
-        if (off + 4 > tls_len) return -1;
-        uint32_t shdr = 0;
-        memcpy(&shdr, tls_buf + off, 4);
-        off += 4;
-        uint32_t send_pid = shdr & 1u;
-        uint32_t copy_cnt = (shdr >> 1) & 0xFu;
-        uint32_t move_cnt = (shdr >> 5) & 0xFu;
-        off += (size_t)(send_pid ? 8u : 0u) + (size_t)(copy_cnt + move_cnt) * 4u;
+static HleDomainSession *hle_domain_find(uint32_t session_handle) {
+    if (session_handle == 0u) return NULL;
+    for (size_t i = 0; i < HLE_MAX_DOMAIN_SESSIONS; i++) {
+        if (g_domain_sessions[i].active && g_domain_sessions[i].session_handle == session_handle) {
+            return &g_domain_sessions[i];
+        }
     }
-    uint32_t x_cnt = (hdr0 >> 16) & 0xFu;
-    uint32_t a_cnt = (hdr0 >> 20) & 0xFu;
-    uint32_t b_cnt = (hdr0 >> 24) & 0xFu;
-    uint32_t w_cnt = (hdr0 >> 28) & 0xFu;
-    off += (size_t)x_cnt * 8u + (size_t)a_cnt * 12u + (size_t)b_cnt * 12u + (size_t)w_cnt * 4u;
-    off = (off + 15u) & ~(size_t)15u;
-    if (off + 16u > tls_len) return -1;
+    return NULL;
+}
 
-    uint32_t magic = 0, cmd_id = 0;
-    memcpy(&magic, tls_buf + off, 4);
-    if (magic != 0x49434653u) return -1; /* "SFCI" */
-    memcpy(&cmd_id, tls_buf + off + 8u, 4);
+static uint32_t hle_domain_find_existing_id(const HleDomainSession *ds, uint32_t obj_id) {
+    for (size_t i = 0; i < HLE_MAX_DOMAIN_OBJECTS; i++) {
+        if (ds->objs[i].obj_id == obj_id) return 1u;
+    }
+    return 0u;
+}
 
-    uint32_t out_handle = 0;
-    uint8_t payload[16];
-    size_t payload_sz = 0;
-    memset(payload, 0, sizeof(payload));
+static uint32_t hle_domain_add_obj(HleDomainSession *ds, uint32_t target_handle) {
+    if (!ds || target_handle == 0u) return 0u;
+    size_t free_idx = HLE_MAX_DOMAIN_OBJECTS;
+    for (size_t i = 0; i < HLE_MAX_DOMAIN_OBJECTS; i++) {
+        if (ds->objs[i].obj_id == 0u) {
+            free_idx = i;
+            break;
+        }
+    }
+    if (free_idx == HLE_MAX_DOMAIN_OBJECTS) return 0u;
+
+    /* Avoid 0, 1 (root domain id), or any live obj_id after 32-bit wrap. */
+    for (size_t attempt = 0; attempt <= HLE_MAX_DOMAIN_OBJECTS + 2u; attempt++) {
+        if (ds->next_obj_id < 2u) ds->next_obj_id = 2u;
+        uint32_t oid = ds->next_obj_id++;
+        if (ds->next_obj_id < 2u) ds->next_obj_id = 2u;
+        if (!hle_domain_find_existing_id(ds, oid)) {
+            ds->objs[free_idx].obj_id = oid;
+            ds->objs[free_idx].target_handle = target_handle;
+            return oid;
+        }
+    }
+    return 0u;
+}
+
+static uint32_t hle_domain_convert(uint32_t session_handle) {
+    if (session_handle == 0u) return 0u;
+    HleDomainSession *ds = hle_domain_find(session_handle);
+    if (ds) {
+        if (hle_domain_find_existing_id(ds, 1u)) return 1u;
+        for (size_t i = 0; i < HLE_MAX_DOMAIN_OBJECTS; i++) {
+            if (ds->objs[i].obj_id != 0u && ds->objs[i].target_handle == session_handle) {
+                return ds->objs[i].obj_id;
+            }
+        }
+        return hle_domain_add_obj(ds, session_handle);
+    }
+    for (size_t i = 0; i < HLE_MAX_DOMAIN_SESSIONS; i++) {
+        if (!g_domain_sessions[i].active) {
+            memset(&g_domain_sessions[i], 0, sizeof(g_domain_sessions[i]));
+            g_domain_sessions[i].active = 1;
+            g_domain_sessions[i].session_handle = session_handle;
+            g_domain_sessions[i].next_obj_id = 2u;
+            g_domain_sessions[i].objs[0].obj_id = 1u;
+            g_domain_sessions[i].objs[0].target_handle = session_handle;
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+static uint32_t hle_domain_resolve(const HleDomainSession *ds, uint32_t obj_id) {
+    if (!ds || obj_id == 0u) return HLE_HANDLE_NONE;
+    for (size_t i = 0; i < HLE_MAX_DOMAIN_OBJECTS; i++) {
+        if (ds->objs[i].obj_id == obj_id) {
+            return ds->objs[i].target_handle;
+        }
+    }
+    return HLE_HANDLE_NONE;
+}
+
+static void hle_domain_remove_obj(HleDomainSession *ds, uint32_t obj_id) {
+    if (!ds || obj_id == 0u) return;
+    for (size_t i = 0; i < HLE_MAX_DOMAIN_OBJECTS; i++) {
+        if (ds->objs[i].obj_id == obj_id) {
+            ds->objs[i].obj_id = 0u;
+            ds->objs[i].target_handle = 0u;
+            return;
+        }
+    }
+}
+
+static void hle_domain_close_session(uint32_t session_handle) {
+    if (session_handle == 0u) return;
+    for (size_t i = 0; i < HLE_MAX_DOMAIN_SESSIONS; i++) {
+        if (g_domain_sessions[i].active && g_domain_sessions[i].session_handle == session_handle) {
+            memset(&g_domain_sessions[i], 0, sizeof(g_domain_sessions[i]));
+        }
+    }
+}
+
+static int hle_emit_cmif_sfco(
+    uint8_t *tls_buf,
+    size_t tls_len,
+    uint32_t out_handle,
+    const uint8_t payload[16],
+    size_t payload_sz
+) {
+    uint32_t data_words = (payload_sz > 0u) ? 12u : 8u;
+    size_t clear_sz = 16u + (size_t)data_words * 4u;
+    if (clear_sz > tls_len) return -1;
+    memset(tls_buf, 0, clear_sz);
+    uint32_t rh0 = 0u;
+    uint32_t rh1 = out_handle ? ((1u << 31) | data_words) : data_words;
+    memcpy(tls_buf + 0, &rh0, 4);
+    memcpy(tls_buf + 4, &rh1, 4);
+    if (out_handle) {
+        uint32_t shdr = (1u << 5); /* move_cnt = 1 */
+        memcpy(tls_buf + 8, &shdr, 4);
+        memcpy(tls_buf + 12, &out_handle, 4);
+    }
+    uint32_t sfco = 0x4F434653u; /* "SFCO" */
+    uint64_t res = 0ULL;
+    memcpy(tls_buf + 16, &sfco, 4);
+    memcpy(tls_buf + 24, &res, 8);
+    if (payload_sz > 0u) {
+        memcpy(tls_buf + 32, payload, payload_sz);
+    }
+    return 0;
+}
+
+static void hle_dispatch_cmif_command(
+    uint32_t handle,
+    uint32_t cmd_id,
+    const uint8_t *tls_buf,
+    size_t off,
+    size_t tls_len,
+    uint32_t *out_handle,
+    uint8_t payload[16],
+    size_t *payload_sz
+) {
+    *out_handle = 0u;
+    *payload_sz = 0u;
+    memset(payload, 0, 16);
 
     if (handle == HLE_HANDLE_SM && cmd_id == 1u && off + 24u <= tls_len) {
         char svc_name[9];
         memcpy(svc_name, tls_buf + off + 16u, 8);
         svc_name[8] = '\0';
-        out_handle = hle_service_lookup(svc_name);
-        if (out_handle == HLE_HANDLE_NONE) out_handle = HLE_HANDLE_SM;
+        uint32_t oh = hle_service_lookup(svc_name);
+        if (oh == HLE_HANDLE_NONE) oh = HLE_HANDLE_SM;
+        *out_handle = oh;
+        if (g_ipc_trace) {
+            fprintf(stderr, "[IPC] CMIF sm:GetService('%s') -> 0x%x\n", svc_name, oh);
+        }
     } else if (handle == HLE_HANDLE_HID && cmd_id == 0u) {
-        out_handle = HLE_HANDLE_HID_SHM;
+        *out_handle = HLE_HANDLE_HID_SHM;
     } else if (handle == HLE_HANDLE_VI && cmd_id == 0u) {
-        out_handle = HLE_HANDLE_VI_DISPLAY;
+        *out_handle = HLE_HANDLE_VI_DISPLAY;
     } else if (handle == HLE_HANDLE_VI_DISPLAY && (cmd_id == 1010u || cmd_id == 2020u || cmd_id == 2030u)) {
         uint64_t id_val = 1ULL; /* display_id=1 / layer_id=1 */
         memcpy(payload, &id_val, 8);
-        payload_sz = 8;
+        *payload_sz = 8u;
     } else if (handle == HLE_HANDLE_VI_DISPLAY && cmd_id == 2031u) {
         int32_t prc = g_gpu_present_fn ? g_gpu_present_fn(0u) : 0;
         memcpy(payload, &prc, 4);
-        payload_sz = 4;
+        *payload_sz = 4u;
     } else if (handle == HLE_HANDLE_NVDRV && cmd_id == 0u) {
         uint32_t fd = 1u;
         memcpy(payload, &fd, 4);
-        payload_sz = 4;
+        *payload_sz = 4u;
     } else if (handle == HLE_HANDLE_NVDRV && cmd_id == 1u && off + 32u <= tls_len) {
         uint64_t pb_va = 0, pb_sz = 0;
         memcpy(&pb_va, tls_buf + off + 16u, 8);
@@ -352,13 +498,13 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
             grc = g_gpu_submit_fn ? g_gpu_submit_fn(g_hle_guest_base + pb_va, (size_t)pb_sz) : 0;
         }
         memcpy(payload, &grc, 4);
-        payload_sz = 4;
+        *payload_sz = 4u;
     } else if (handle == HLE_HANDLE_NVDRV && cmd_id == 2u) {
         int32_t z = 0;
         memcpy(payload, &z, 4);
-        payload_sz = 4;
+        *payload_sz = 4u;
     } else if (handle == HLE_HANDLE_FSP_SRV && (cmd_id == 18u || cmd_id == 200u)) {
-        out_handle = HLE_HANDLE_FS_STORAGE;
+        *out_handle = HLE_HANDLE_FS_STORAGE;
     } else if (handle == HLE_HANDLE_FS_STORAGE && cmd_id == 1u && off + 24u <= tls_len) {
         uint64_t path_va = 0;
         memcpy(&path_va, tls_buf + off + 16u, 8);
@@ -380,15 +526,15 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
             if (r > 0) got = (uint64_t)r;
         }
         memcpy(payload, &got, 8);
-        payload_sz = 8;
+        *payload_sz = 8u;
     } else if (handle == HLE_HANDLE_AUDOUT && (cmd_id == 1u || cmd_id == 3u)) {
         uint32_t sr = 48000u, ch = 2u, fmt = 2u, st = 1u; /* 48kHz stereo PCM16 */
-        out_handle = HLE_HANDLE_AUDOUT_DEV;
+        *out_handle = HLE_HANDLE_AUDOUT_DEV;
         memcpy(payload + 0, &sr, 4);
         memcpy(payload + 4, &ch, 4);
         memcpy(payload + 8, &fmt, 4);
         memcpy(payload + 12, &st, 4);
-        payload_sz = 16;
+        *payload_sz = 16u;
     } else if (handle == HLE_HANDLE_AUDOUT_DEV && cmd_id == 3u && off + 32u <= tls_len) {
         uint64_t pcm_va = 0, frames = 0;
         memcpy(&pcm_va, tls_buf + off + 16u, 8);
@@ -398,30 +544,236 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
             accepted = (uint64_t)deck_audio_out_submit((const int16_t *)(g_hle_guest_base + pcm_va), (size_t)frames);
         }
         memcpy(payload, &accepted, 8);
-        payload_sz = 8;
+        *payload_sz = 8u;
+    }
+}
+
+int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
+    if (!tls_buf || tls_len < 16u) return -1;
+    uint32_t hdr0 = 0, hdr1 = 0;
+    memcpy(&hdr0, tls_buf + 0, 4);
+    memcpy(&hdr1, tls_buf + 4, 4);
+    uint16_t msg_type = (uint16_t)(hdr0 & 0xFFFFu);
+
+    size_t off = 8;
+    if ((hdr1 >> 31) & 1u) {
+        if (off + 4u > tls_len) return -1;
+        uint32_t shdr = 0;
+        memcpy(&shdr, tls_buf + off, 4);
+        off += 4u;
+        uint32_t send_pid = shdr & 1u;
+        uint32_t copy_cnt = (shdr >> 1) & 0xFu;
+        uint32_t move_cnt = (shdr >> 5) & 0xFu;
+        size_t extra = (size_t)(send_pid ? 8u : 0u) + (size_t)(copy_cnt + move_cnt) * 4u;
+        if (extra > tls_len - off) return -1;
+        off += extra;
+    }
+    uint32_t x_cnt = (hdr0 >> 16) & 0xFu;
+    uint32_t a_cnt = (hdr0 >> 20) & 0xFu;
+    uint32_t b_cnt = (hdr0 >> 24) & 0xFu;
+    uint32_t w_cnt = (hdr0 >> 28) & 0xFu;
+    /* HIPC ReceiveList / Exchange descriptors are 12 bytes (addr, size, flags). */
+    size_t desc_sz = (size_t)x_cnt * 8u + (size_t)a_cnt * 12u + (size_t)b_cnt * 12u + (size_t)w_cnt * 12u;
+    if (desc_sz > tls_len - off) return -1;
+    off += desc_sz;
+
+    /* Path 1: Close (CMIF type=2, TIPC type=0x0F) */
+    if (msg_type == 2u || msg_type == 0x0Fu) {
+        hle_domain_close_session(handle);
+        if (g_ipc_trace) {
+            fprintf(stderr, "[IPC] Close h=0x%x type=0x%x\n", handle, msg_type);
+        }
+        memset(tls_buf, 0, 16u);
+        uint32_t rh0 = (msg_type == 0x0Fu) ? 0x0Fu : 0u;
+        uint32_t rh1 = 0u;
+        memcpy(tls_buf + 0, &rh0, 4);
+        memcpy(tls_buf + 4, &rh1, 4);
+        return 0;
     }
 
-    uint32_t data_words = (payload_sz > 0 && tls_len >= 48u) ? 12u : 8u;
-    size_t clear_sz = 16u + (size_t)data_words * 4u;
-    if (clear_sz > tls_len) clear_sz = tls_len;
-    memset(tls_buf, 0, clear_sz);
-    uint32_t rh0 = 0;
-    uint32_t rh1 = out_handle ? ((1u << 31) | data_words) : data_words;
-    memcpy(tls_buf + 0, &rh0, 4);
-    memcpy(tls_buf + 4, &rh1, 4);
-    if (out_handle) {
-        uint32_t shdr = (1u << 5); /* move_cnt = 1 */
-        memcpy(tls_buf + 8, &shdr, 4);
-        memcpy(tls_buf + 12, &out_handle, 4);
+    /* Path 2: TIPC (msg_type >= 0x10; no 16-byte alignment, no SFCI magic) */
+    if (msg_type >= 0x10u) {
+        uint32_t tipc_cmd = (uint32_t)(msg_type - 0x10u);
+        uint32_t out_handle = 0u;
+        uint8_t payload[16];
+        size_t payload_sz = 0u;
+        memset(payload, 0, sizeof(payload));
+
+        if (handle == HLE_HANDLE_SM && tipc_cmd == 0u) {
+            /* sm::RegisterClient */
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] TIPC h=0x%x RegisterClient\n", handle);
+            }
+        } else if (handle == HLE_HANDLE_SM && tipc_cmd == 1u) {
+            /* sm::GetServiceHandle */
+            if (off + 8u <= tls_len) {
+                char svc_name[9];
+                memcpy(svc_name, tls_buf + off, 8);
+                svc_name[8] = '\0';
+                out_handle = hle_service_lookup(svc_name);
+                if (out_handle == HLE_HANDLE_NONE) out_handle = HLE_HANDLE_SM;
+                if (g_ipc_trace) {
+                    fprintf(stderr, "[IPC] TIPC h=0x%x GetServiceHandle('%s') -> 0x%x\n",
+                            handle, svc_name, out_handle);
+                }
+            }
+        } else if (g_ipc_trace) {
+            fprintf(stderr, "[IPC] TIPC h=0x%x cmd=%u\n", handle, tipc_cmd);
+        }
+
+        uint32_t res = 0u;
+        uint32_t data_words = 1u + (uint32_t)((payload_sz + 3u) / 4u);
+        if (out_handle != 0u) {
+            size_t resp_len = 20u + payload_sz;
+            if (tls_len < resp_len) return -1;
+            memset(tls_buf, 0, resp_len);
+            uint32_t rh0 = (uint32_t)msg_type;
+            uint32_t rh1 = (1u << 31) | data_words;
+            uint32_t shdr = (1u << 5); /* move_cnt = 1 */
+            memcpy(tls_buf + 0, &rh0, 4);
+            memcpy(tls_buf + 4, &rh1, 4);
+            memcpy(tls_buf + 8, &shdr, 4);
+            memcpy(tls_buf + 12, &out_handle, 4);
+            memcpy(tls_buf + 16, &res, 4);
+            if (payload_sz > 0u) memcpy(tls_buf + 20, payload, payload_sz);
+        } else {
+            size_t resp_len = 12u + payload_sz;
+            if (tls_len < resp_len) return -1;
+            memset(tls_buf, 0, resp_len);
+            uint32_t rh0 = (uint32_t)msg_type;
+            uint32_t rh1 = data_words;
+            memcpy(tls_buf + 0, &rh0, 4);
+            memcpy(tls_buf + 4, &rh1, 4);
+            memcpy(tls_buf + 8, &res, 4);
+            if (payload_sz > 0u) memcpy(tls_buf + 12, payload, payload_sz);
+        }
+        return 0;
     }
-    uint32_t sfco = 0x4F434653u; /* "SFCO" */
-    uint64_t res = 0ULL;
-    memcpy(tls_buf + 16, &sfco, 4);
-    memcpy(tls_buf + 24, &res, 8);
-    if (payload_sz > 0 && tls_len >= 48u) {
-        memcpy(tls_buf + 32, payload, payload_sz);
+
+    if (msg_type != 4u && msg_type != 5u && msg_type != 6u && msg_type != 7u && msg_type != 0u) {
+        return -1;
     }
-    return 0;
+
+    off = (off + 15u) & ~(size_t)15u;
+
+    /* Path 3: CMIF Control (msg_type == 5 or 7) */
+    if (msg_type == 5u || msg_type == 7u) {
+        if (tls_len < 32u || off + 16u > tls_len) return -1;
+        uint32_t magic = 0u, cmd_id = 0u;
+        memcpy(&magic, tls_buf + off, 4);
+        if (magic != 0x49434653u) return -1; /* "SFCI" */
+        memcpy(&cmd_id, tls_buf + off + 8u, 4);
+
+        uint32_t out_handle = 0u;
+        uint8_t payload[16];
+        size_t payload_sz = 0u;
+        memset(payload, 0, sizeof(payload));
+
+        if (cmd_id == 0u) {
+            /* ConvertCurrentObjectToDomain */
+            uint32_t oid = hle_domain_convert(handle);
+            if (oid == 0u) return -1;
+            memcpy(payload, &oid, 4);
+            payload_sz = 4u;
+        } else if (cmd_id == 1u) {
+            /* CopyFromCurrentDomain */
+            if (off + 20u > tls_len) return -1;
+            uint32_t oid = 0u;
+            memcpy(&oid, tls_buf + off + 16u, 4);
+            HleDomainSession *ds = hle_domain_find(handle);
+            uint32_t resolved = ds ? hle_domain_resolve(ds, oid) : HLE_HANDLE_NONE;
+            if (resolved == HLE_HANDLE_NONE) return -1;
+            out_handle = resolved;
+        } else if (cmd_id == 2u || cmd_id == 4u) {
+            /* CloneCurrentObject / CloneCurrentObjectEx */
+            out_handle = handle;
+        } else if (cmd_id == 3u) {
+            /* QueryPointerBufferSize */
+            uint32_t pbsz = 0x1000u;
+            memcpy(payload, &pbsz, 4);
+            payload_sz = 4u;
+        }
+
+        if (g_ipc_trace) {
+            fprintf(stderr, "[IPC] Control h=0x%x cmd=%u out_h=0x%x\n", handle, cmd_id, out_handle);
+        }
+        return hle_emit_cmif_sfco(tls_buf, tls_len, out_handle, payload, payload_sz);
+    }
+
+    /* Path 4: CMIF Request (standard or Domain session) */
+    HleDomainSession *ds = hle_domain_find(handle);
+    uint32_t eff_handle = handle;
+    if (ds != NULL) {
+        if (off + 16u > tls_len) return -1;
+        uint8_t dom_cmd = tls_buf[off + 0];
+        uint32_t dom_obj_id = 0u;
+        memcpy(&dom_obj_id, tls_buf + off + 4u, 4);
+        if (dom_cmd == 2u) {
+            /* CloseVirtualHandle: valid empty CMIF domain response (56 bytes total) */
+            if (tls_len < 56u) return -1;
+            hle_domain_remove_obj(ds, dom_obj_id);
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] Domain CloseVirtualHandle h=0x%x obj=%u\n", handle, dom_obj_id);
+            }
+            memset(tls_buf, 0, 56u);
+            uint32_t rh0 = 0u, rh1 = 12u;
+            uint32_t sfco = 0x4F434653u; /* "SFCO" */
+            memcpy(tls_buf + 0, &rh0, 4);
+            memcpy(tls_buf + 4, &rh1, 4);
+            memcpy(tls_buf + 32, &sfco, 4);
+            return 0;
+        }
+        if (dom_cmd != 1u) return -1;
+        off += 16u;
+        eff_handle = hle_domain_resolve(ds, dom_obj_id);
+        if (eff_handle == HLE_HANDLE_NONE) return -1;
+    }
+
+    if (tls_len < 32u || off + 16u > tls_len) return -1;
+    uint32_t magic = 0u, cmd_id = 0u;
+    memcpy(&magic, tls_buf + off, 4);
+    if (magic != 0x49434653u) return -1; /* "SFCI" */
+    memcpy(&cmd_id, tls_buf + off + 8u, 4);
+
+    uint32_t out_handle = 0u;
+    uint8_t payload[16];
+    size_t payload_sz = 0u;
+    hle_dispatch_cmif_command(eff_handle, cmd_id, tls_buf, off, tls_len, &out_handle, payload, &payload_sz);
+
+    if (ds != NULL) {
+        uint32_t out_obj_id = 0u;
+        uint32_t num_out_objs = 0u;
+        if (out_handle != 0u) {
+            out_obj_id = hle_domain_add_obj(ds, out_handle);
+            if (out_obj_id == 0u) return -1;
+            num_out_objs = 1u;
+        }
+        size_t pay_aligned = (payload_sz + 3u) & ~(size_t)3u;
+        size_t total_end = 48u + pay_aligned + (size_t)num_out_objs * 4u + 8u;
+        if (total_end > tls_len) return -1;
+        uint32_t data_words = (uint32_t)((total_end - 8u) / 4u);
+        memset(tls_buf, 0, total_end);
+        uint32_t rh0 = 0u, rh1 = data_words;
+        memcpy(tls_buf + 0, &rh0, 4);
+        memcpy(tls_buf + 4, &rh1, 4);
+        memcpy(tls_buf + 16, &num_out_objs, 4);
+        uint32_t sfco = 0x4F434653u; /* "SFCO" */
+        uint64_t res = 0ULL;
+        memcpy(tls_buf + 32, &sfco, 4);
+        memcpy(tls_buf + 40, &res, 8);
+        if (payload_sz > 0u) memcpy(tls_buf + 48, payload, payload_sz);
+        if (num_out_objs == 1u) memcpy(tls_buf + 48u + pay_aligned, &out_obj_id, 4);
+        if (g_ipc_trace) {
+            fprintf(stderr, "[IPC] Domain h=0x%x(0x%x) cmd=%u out_obj=%u\n",
+                    handle, eff_handle, cmd_id, out_obj_id);
+        }
+        return 0;
+    }
+
+    if (g_ipc_trace) {
+        fprintf(stderr, "[IPC] CMIF h=0x%x cmd=%u out_h=0x%x\n", eff_handle, cmd_id, out_handle);
+    }
+    return hle_emit_cmif_sfco(tls_buf, tls_len, out_handle, payload, payload_sz);
 }
 
 static void *hle_thread_trampoline(void *arg) {
@@ -937,6 +1289,11 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                 }
                 pthread_mutex_unlock(&g_sched_mtx);
             }
+            if (h != 0u) {
+                pthread_mutex_lock(&g_ipc_mtx);
+                hle_domain_close_session(h);
+                pthread_mutex_unlock(&g_ipc_mtx);
+            }
             x[0] = 0;
             return 0;
         }
@@ -1025,6 +1382,9 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                 name[i] = '\0';
                 uint32_t found = hle_service_lookup(name);
                 if (found != HLE_HANDLE_NONE) handle = found;
+                if (g_ipc_trace) {
+                    fprintf(stderr, "[IPC] ConnectToNamedPort('%s') -> 0x%x\n", name, handle);
+                }
             }
             x[0] = 0;
             x[1] = handle;
