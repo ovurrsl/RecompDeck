@@ -1,4 +1,5 @@
 ﻿# SPDX-License-Identifier: MIT
+import bisect
 import re
 import struct
 from dataclasses import dataclass
@@ -140,7 +141,7 @@ def decode_bit_masks(n: int, imms: int, immr: int, is64: bool) -> Optional[int]:
 def decode_a64_instruction(
     insn: int,
     pc: int,
-    known_fn_pcs: Sequence[int],
+    known_fn_pcs: Iterable[int],
     valid_labels: Optional[Iterable[int]] = None,
 ) -> str:
     """
@@ -2157,6 +2158,29 @@ def find_jumptable_targets(
     return out
 
 
+def find_tpidr_functions(
+    text: bytes,
+    text_base: int,
+    fn_starts: Sequence[int],
+) -> List[int]:
+    """Return sorted function start VAs within [text_base, text_base + len(text)) that access TPIDRRO_EL0 or TPIDR_EL0."""
+    text_end = text_base + len(text)
+    sorted_starts = sorted({pc for pc in fn_starts if text_base <= pc < text_end})
+    if not sorted_starts:
+        return []
+    hits: Set[int] = set()
+    limit = len(text) - (len(text) % 4)
+    for off in range(0, limit, 4):
+        w = struct.unpack_from("<I", text, off)[0]
+        # MRS Rt, TPIDRRO_EL0 (0xD53BD060..0xD53BD07F) or MRS/MSR TPIDR_EL0 (0xD51BD040/0xD53BD040..+0x1F)
+        if (w & 0xFFFFFFE0) == 0xD53BD060 or (w & 0xFFDFFFE0) == 0xD51BD040:
+            pc = text_base + off
+            idx = bisect.bisect_right(sorted_starts, pc) - 1
+            if idx >= 0:
+                hits.add(sorted_starts[idx])
+    return sorted(hits)
+
+
 UNRESOLVED_PC_TRAP_C = (
     '  if (!f) { char _m[64] = "unresolved indirect branch target pc=0x0000000000000000"; '
     'static const char _h[] = "0123456789abcdef"; '
@@ -2172,6 +2196,7 @@ def lift_arm64_text_to_c(
     extra_labels: Sequence[int] = (),
     jump_tables: Optional[dict] = None,
     progress_cb: Optional[Callable[[int, int], None]] = None,
+    external_fn_pcs: Optional[Iterable[int]] = None,
 ) -> LiftedProgram:
     """
     Partition an ARM64 .text section into lifted C99 functions on RET boundaries,
@@ -2234,6 +2259,7 @@ def lift_arm64_text_to_c(
             max_tgt = 0
 
     fn_pcs = [base_pc + (s * 4) for s, _ in fn_ranges]
+    call_known_pcs = set(fn_pcs) if external_fn_pcs is None else (set(fn_pcs) | set(external_fn_pcs))
     decls = "\n".join(
         f"uint64_t recomp_fn_{fpc:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);"
         for fpc in fn_pcs
@@ -2271,7 +2297,7 @@ def lift_arm64_text_to_c(
             cur_pc = base_pc + (i * 4)
             if cur_pc in fn_labels:
                 body_lines.append(f"L_{cur_pc:010X}: ;")
-            stmt = decode_a64_instruction(insns[i], cur_pc, fn_pcs, valid_labels=fn_labels)
+            stmt = decode_a64_instruction(insns[i], cur_pc, call_known_pcs, valid_labels=fn_labels)
             if not reads_flags and "fl_" in stmt:
                 stmt = re.sub(r"fl_[nzcv] = [^;]+;\s*", "", stmt)
             body_lines.append(f"  {stmt}")
