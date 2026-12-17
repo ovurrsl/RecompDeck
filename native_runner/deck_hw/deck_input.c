@@ -85,12 +85,17 @@ bool deck_audio_out_probe(void) {
     return sym != NULL;
 }
 
+__attribute__((weak)) extern size_t deck_audio_backend_submit(const int16_t *pcm, size_t frames);
+
 size_t deck_audio_out_submit(const int16_t *pcm, size_t frames) {
-    /* 48000 Hz stereo PCM16 safe stub: ring counter only (no PipeWire stream yet) */
+    /* Fallback ring counter when linked standalone without deck_audio_out.c */
     static int16_t ring_pcm[1024];
     static size_t write_pos;
 
     if (!pcm || frames == 0) return 0;
+    if (deck_audio_backend_submit != NULL) {
+        return deck_audio_backend_submit(pcm, frames);
+    }
 
     for (size_t f = 0; f < frames; f++) {
         /* Interleaved L/R int16 per frame */
