@@ -7,7 +7,10 @@ of 24-byte entries ``{u32 a0, u32 a1, u32 slot, u32 a3, u32 type, u32 aux}``
 where ``slot`` is the module-relative offset of a GOT/data slot the loader
 patches at load time:
 
-* ``type == 0x101`` (RELATIVE): ``*(u64 *)(base + slot) += base``
+* ``type == 0x101`` (RELATIVE): ``*(u64 *)(base + slot) = base + syms[aux].value + a0``.
+  The file qword is 0; ``a0`` is a small extra addend (0, or 16 for an
+  Itanium vtable pointer that skips the offset-to-top/typeinfo header).
+  ``aux`` indexes the module dynsym, same as imports.
 * ``type == 0x401`` (import, data): slot is filled with the address of the
   imported symbol ``syms[aux]`` (object/data imports bound at load)
 * ``type == 0x402`` (import, func): slot behind a PLT stub is filled with the
@@ -43,7 +46,8 @@ class DynamicEntry:
 
     slot: int  # module-relative offset of the slot to patch
     type: int  # DYN_RELATIVE / DYN_IMPORT_DATA / DYN_IMPORT_FUNC
-    aux: int  # symbol index for imports
+    aux: int  # dynsym index (addend symbol for RELATIVE, target for imports)
+    addend: int = 0  # extra byte addend from the entry's a0 field (RELATIVE)
 
 
 @dataclass
@@ -262,10 +266,10 @@ def parse_dynamic_entries(
         out: List[DynamicEntry] = []
         at = start
         while at + _DYNAMIC_ENTRY.size <= len(rodata):
-            _a0, _a1, slot, _a3, typ, aux = _DYNAMIC_ENTRY.unpack_from(rodata, at)
+            a0, _a1, slot, _a3, typ, aux = _DYNAMIC_ENTRY.unpack_from(rodata, at)
             if typ not in DYN_TYPES or not (data_lo <= slot < data_hi):
                 break
-            out.append(DynamicEntry(slot=slot, type=typ, aux=aux))
+            out.append(DynamicEntry(slot=slot, type=typ, aux=aux, addend=a0))
             at += _DYNAMIC_ENTRY.size
         return out
 

@@ -60,6 +60,11 @@ void deck_imu_integrate_sixaxis(
 void deck_audio_in_init(PipewireAudioInState *audio_in, uint32_t sample_rate_hz, uint16_t channels);
 size_t deck_audio_in_push_pcm(PipewireAudioInState *audio_in, const int16_t *samples, size_t count);
 
+/* PipeWire AudioOut bridge for audout:u (dlopen libpipewire-0.3.so.0; no system headers) */
+bool deck_audio_out_probe(void);
+/* 48000 Hz stereo PCM16 safe stub/ring counter; returns frames accepted */
+size_t deck_audio_out_submit(const int16_t *pcm, size_t frames);
+
 #ifdef __cplusplus
 }
 #endif

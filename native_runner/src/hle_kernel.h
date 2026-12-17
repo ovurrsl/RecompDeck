@@ -14,6 +14,7 @@ extern "C" {
    runner actually mprotect()s PROT_READ|PROT_WRITE for the guest heap. */
 #define HLE_GUEST_HEAP_BASE 0x1000000000ULL
 #define HLE_GUEST_HID_BASE  0x50000000ULL
+#define HLE_GUEST_TLS_BASE  0x6FFE0000ULL
 
 typedef enum {
     HLE_SVC_SET_HEAP_SIZE        = 0x01,
@@ -28,11 +29,18 @@ typedef enum {
     HLE_SVC_UNMAP_MEMORY                   = 0x05,
     HLE_SVC_QUERY_MEMORY                   = 0x06,
     HLE_SVC_EXIT_PROCESS         = 0x07,
+    HLE_SVC_CREATE_THREAD        = 0x08,
+    HLE_SVC_START_THREAD         = 0x09,
     HLE_SVC_EXIT_THREAD          = 0x0A,
     HLE_SVC_SLEEP_THREAD         = 0x0B,
     HLE_SVC_GET_CUR_PROC         = 0x13,
+    HLE_SVC_MAP_SHARED_MEMORY    = 0x15,
     HLE_SVC_CLOSE_HANDLE         = 0x16,
     HLE_SVC_WAIT_SYNC            = 0x18,
+    HLE_SVC_ARBITRATE_LOCK       = 0x1A,
+    HLE_SVC_ARBITRATE_UNLOCK     = 0x1B,
+    HLE_SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC = 0x1C,
+    HLE_SVC_SIGNAL_PROCESS_WIDE_KEY      = 0x1D,
     HLE_SVC_CONNECT_NAMED_PORT   = 0x1F,
     HLE_SVC_SEND_SYNC_REQUEST    = 0x21,
     HLE_SVC_BREAK                = 0x26,
@@ -48,13 +56,32 @@ typedef enum {
     HLE_HANDLE_VI       = 0x1004,
     HLE_HANDLE_FSP_SRV  = 0x1005,
     HLE_HANDLE_AUDOUT   = 0x1006,
-    HLE_HANDLE_PROCESS  = 0x1007
+    HLE_HANDLE_PROCESS  = 0x1007,
+    HLE_HANDLE_NVDRV    = 0x1008,
+    HLE_HANDLE_OE       = 0x1009,
+    HLE_HANDLE_APM      = 0x100A,
+    HLE_HANDLE_TIME     = 0x100B,
+    HLE_HANDLE_SET      = 0x100C,
+    HLE_HANDLE_ACC      = 0x100D,
+    HLE_HANDLE_VI_DISPLAY = 0x100E,
+    HLE_HANDLE_FS_STORAGE = 0x100F,
+    HLE_HANDLE_AUDOUT_DEV = 0x1010
 } hle_handle_t;
 
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size);
 uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *regs_x0_x7);
 uint32_t hle_service_lookup(const char *name);
 uint8_t *hle_get_hid_shared_mem(void);
+
+/* Minimal HidSharedMemory (0x40000) writer: npad[0] FullKey common state. */
+void hle_hid_write_buttons(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);
+
+/* Parse a Horizon CMIF SFCI request in tls_buf and serialize an SFCO response. */
+int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len);
+
+/* RomFS host file bridge (rejects '..' traversal). */
+void hle_fs_set_romfs_root(const char *root_dir);
+int64_t hle_fs_read_file(const char *rel_path, void *dst, uint64_t offset, size_t size);
 
 #ifdef __cplusplus
 }

@@ -3,6 +3,7 @@
 #include "gpu_edenvk.h"
 
 #include <dlfcn.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -88,4 +89,343 @@ bool edenvk_trigger_renderdoc_capture(void) {
     if (!rdoc) return false;
     dlclose(rdoc);
     return true;
+}
+
+bool edenvk_probe_vulkan_loader(void) {
+    void *vk = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!vk) return false;
+    void *sym = dlsym(vk, "vkGetInstanceProcAddr");
+    dlclose(vk);
+    return sym != NULL;
+}
+
+typedef void *(*pfn_vkGetInstanceProcAddr)(void *instance, const char *pName);
+typedef int (*pfn_vkCreateInstance)(const void *pCreateInfo, const void *pAllocator, void **pInstance);
+typedef void (*pfn_vkDestroyInstance)(void *instance, const void *pAllocator);
+typedef int (*pfn_vkEnumeratePhysicalDevices)(void *instance, uint32_t *pPhysicalDeviceCount, void **pPhysicalDevices);
+typedef void (*pfn_vkGetPhysicalDeviceProperties)(void *physicalDevice, void *pProperties);
+typedef const char * const *(*pfn_SDL_Vulkan_GetInstanceExtensions)(uint32_t *count);
+
+typedef struct EdenVkAppInfo {
+    uint32_t sType; /* VK_STRUCTURE_TYPE_APPLICATION_INFO = 0 */
+    const void *pNext;
+    const char *pApplicationName;
+    uint32_t applicationVersion;
+    const char *pEngineName;
+    uint32_t engineVersion;
+    uint32_t apiVersion;
+} EdenVkAppInfo;
+
+typedef struct EdenVkInstanceCreateInfo {
+    uint32_t sType; /* VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1 */
+    const void *pNext;
+    uint32_t flags;
+    const EdenVkAppInfo *pApplicationInfo;
+    uint32_t enabledLayerCount;
+    const char * const *ppEnabledLayerNames;
+    uint32_t enabledExtensionCount;
+    const char * const *ppEnabledExtensionNames;
+} EdenVkInstanceCreateInfo;
+
+int edenvk_enumerate_vulkan_devices(char *out_first_gpu_name, size_t out_cap) {
+    if (out_first_gpu_name && out_cap > 0) out_first_gpu_name[0] = '\0';
+    void *vk = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!vk) return -1;
+
+    pfn_vkGetInstanceProcAddr get_proc = NULL;
+    void *sym = dlsym(vk, "vkGetInstanceProcAddr");
+    memcpy(&get_proc, &sym, sizeof(get_proc));
+    if (!get_proc) { dlclose(vk); return -1; }
+
+    pfn_vkCreateInstance create_inst = NULL;
+    void *s_ci = get_proc(NULL, "vkCreateInstance");
+    memcpy(&create_inst, &s_ci, sizeof(create_inst));
+    if (!create_inst) { dlclose(vk); return -1; }
+
+    EdenVkAppInfo app = {0};
+    app.sType = 0;
+    app.pApplicationName = "RecompDeck";
+    app.apiVersion = (1U << 22); /* VK_API_VERSION_1_0 */
+
+    EdenVkInstanceCreateInfo ici = {0};
+    ici.sType = 1;
+    ici.pApplicationInfo = &app;
+
+    void *inst = NULL;
+    if (create_inst(&ici, NULL, &inst) != 0 || !inst) {
+        dlclose(vk);
+        return -1;
+    }
+
+    pfn_vkDestroyInstance destroy_inst = NULL;
+    pfn_vkEnumeratePhysicalDevices enum_devs = NULL;
+    pfn_vkGetPhysicalDeviceProperties get_props = NULL;
+    void *s_di = get_proc(inst, "vkDestroyInstance");
+    void *s_ed = get_proc(inst, "vkEnumeratePhysicalDevices");
+    void *s_gp = get_proc(inst, "vkGetPhysicalDeviceProperties");
+    memcpy(&destroy_inst, &s_di, sizeof(destroy_inst));
+    memcpy(&enum_devs, &s_ed, sizeof(enum_devs));
+    memcpy(&get_props, &s_gp, sizeof(get_props));
+
+    int result = -1;
+    if (enum_devs && get_props) {
+        uint32_t count = 0;
+        if (enum_devs(inst, &count, NULL) == 0) {
+            result = (int)count;
+            if (count > 0 && out_first_gpu_name && out_cap > 0) {
+                void *devs[16];
+                uint32_t cap = count > 16U ? 16U : count;
+                if (enum_devs(inst, &cap, devs) >= 0 && cap > 0) {
+                    uint8_t props[2048];
+                    memset(props, 0, sizeof(props));
+                    get_props(devs[0], props);
+                    /* VkPhysicalDeviceProperties: 5x uint32_t (20 bytes) before char deviceName[256] */
+                    size_t copy_len = out_cap - 1;
+                    if (copy_len > 255) copy_len = 255;
+                    memcpy(out_first_gpu_name, props + 20, copy_len);
+                    out_first_gpu_name[copy_len] = '\0';
+                }
+            }
+        }
+    }
+
+    if (destroy_inst) destroy_inst(inst, NULL);
+    dlclose(vk);
+    return result;
+}
+
+typedef int (*pfn_SDL_GetVersion)(void);
+typedef bool (*pfn_SDL_Init)(uint32_t flags);
+typedef void (*pfn_SDL_Quit)(void);
+typedef void *(*pfn_SDL_CreateWindow)(const char *title, int w, int h, uint64_t flags);
+typedef void (*pfn_SDL_DestroyWindow)(void *window);
+typedef bool (*pfn_SDL_Vulkan_CreateSurface)(void *window, void *instance, const void *allocator, void **surface);
+typedef void (*pfn_vkDestroySurfaceKHR)(void *instance, void *surface, const void *pAllocator);
+typedef int (*pfn_vkCreateDevice)(void *physicalDevice, const void *pCreateInfo, const void *pAllocator, void **pDevice);
+typedef void (*pfn_vkDestroyDevice)(void *device, const void *pAllocator);
+typedef void (*pfn_vkGetDeviceQueue)(void *device, uint32_t queueFamilyIndex, uint32_t queueIndex, void **pQueue);
+
+typedef struct EdenVkDeviceQueueCreateInfo {
+    uint32_t sType; /* VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO = 2 */
+    const void *pNext;
+    uint32_t flags;
+    uint32_t queueFamilyIndex;
+    uint32_t queueCount;
+    const float *pQueuePriorities;
+} EdenVkDeviceQueueCreateInfo;
+
+typedef struct EdenVkDeviceCreateInfo {
+    uint32_t sType; /* VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO = 3 */
+    const void *pNext;
+    uint32_t flags;
+    uint32_t queueCreateInfoCount;
+    const EdenVkDeviceQueueCreateInfo *pQueueCreateInfos;
+    uint32_t enabledLayerCount;
+    const char * const *ppEnabledLayerNames;
+    uint32_t enabledExtensionCount;
+    const char * const *ppEnabledExtensionNames;
+    const void *pEnabledFeatures;
+} EdenVkDeviceCreateInfo;
+
+bool edenvk_probe_sdl3(char *out_ver, size_t out_cap) {
+    if (out_ver && out_cap > 0) out_ver[0] = '\0';
+    void *sdl = dlopen("libSDL3.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!sdl) return false;
+    pfn_SDL_GetVersion get_ver = NULL;
+    void *s_ver = dlsym(sdl, "SDL_GetVersion");
+    void *s_vkext = dlsym(sdl, "SDL_Vulkan_GetInstanceExtensions");
+    memcpy(&get_ver, &s_ver, sizeof(get_ver));
+    bool ok = (get_ver != NULL && s_vkext != NULL);
+    if (ok && out_ver && out_cap > 0) {
+        int v = get_ver();
+        snprintf(out_ver, out_cap, "%d.%d.%d", v / 1000000, (v / 1000) % 1000, v % 1000);
+    }
+    dlclose(sdl);
+    return ok;
+}
+
+int edenvk_init_device(EdenVkContext *ctx) {
+    if (!ctx) return -1;
+    memset(ctx, 0, sizeof(*ctx));
+    void *vk = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!vk) return -1;
+
+    pfn_vkGetInstanceProcAddr get_proc = NULL;
+    void *sym = dlsym(vk, "vkGetInstanceProcAddr");
+    memcpy(&get_proc, &sym, sizeof(get_proc));
+    if (!get_proc) { dlclose(vk); return -1; }
+
+    pfn_vkCreateInstance create_inst = NULL;
+    void *s_ci = get_proc(NULL, "vkCreateInstance");
+    memcpy(&create_inst, &s_ci, sizeof(create_inst));
+    if (!create_inst) { dlclose(vk); return -1; }
+
+    EdenVkAppInfo app = {0};
+    app.sType = 0;
+    app.pApplicationName = "RecompDeck";
+    app.apiVersion = (1U << 22);
+
+    EdenVkInstanceCreateInfo ici = {0};
+    ici.sType = 1;
+    ici.pApplicationInfo = &app;
+
+    void *inst = NULL;
+    if (create_inst(&ici, NULL, &inst) != 0 || !inst) {
+        dlclose(vk);
+        return -1;
+    }
+
+    ctx->vk_lib = vk;
+    ctx->instance = inst;
+
+    pfn_vkEnumeratePhysicalDevices enum_devs = NULL;
+    pfn_vkGetPhysicalDeviceProperties get_props = NULL;
+    pfn_vkCreateDevice create_dev = NULL;
+    pfn_vkGetDeviceQueue get_queue = NULL;
+    void *s_ed = get_proc(inst, "vkEnumeratePhysicalDevices");
+    void *s_gp = get_proc(inst, "vkGetPhysicalDeviceProperties");
+    void *s_cd = get_proc(inst, "vkCreateDevice");
+    void *s_gq = get_proc(inst, "vkGetDeviceQueue");
+    memcpy(&enum_devs, &s_ed, sizeof(enum_devs));
+    memcpy(&get_props, &s_gp, sizeof(get_props));
+    memcpy(&create_dev, &s_cd, sizeof(create_dev));
+    memcpy(&get_queue, &s_gq, sizeof(get_queue));
+
+    uint32_t total_devs = 0;
+    void *devs[16] = {0};
+    if (!enum_devs || !get_props || !create_dev || !get_queue ||
+        enum_devs(inst, &total_devs, NULL) != 0 || total_devs == 0) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
+    uint32_t cap = total_devs > 16U ? 16U : total_devs;
+    if (enum_devs(inst, &cap, devs) < 0 || cap == 0 || !devs[0]) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
+    void *phys = devs[0];
+    ctx->phys_dev = phys;
+    uint8_t props[2048];
+    memset(props, 0, sizeof(props));
+    get_props(phys, props);
+    memcpy(ctx->gpu_name, props + 20, 255);
+    ctx->gpu_name[255] = '\0';
+
+    float prio = 1.0f;
+    EdenVkDeviceQueueCreateInfo qci = {0};
+    qci.sType = 2;
+    qci.queueFamilyIndex = 0;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+
+    EdenVkDeviceCreateInfo dci = {0};
+    dci.sType = 3;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+
+    void *dev = NULL;
+    if (create_dev(phys, &dci, NULL, &dev) != 0 || !dev) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
+    ctx->device = dev;
+    ctx->graphics_queue_family = 0;
+    get_queue(dev, 0, 0, &ctx->graphics_queue);
+    if (!ctx->graphics_queue) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
+    return 0;
+}
+
+int edenvk_create_window_surface(EdenVkContext *ctx, const char *title, int width, int height) {
+    if (!ctx || !ctx->instance || width <= 0 || height <= 0) return -1;
+    void *sdl = dlopen("libSDL3.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!sdl) return -1;
+
+    pfn_SDL_Init sdl_init = NULL;
+    pfn_SDL_CreateWindow sdl_create_win = NULL;
+    pfn_SDL_Vulkan_CreateSurface sdl_vk_surf = NULL;
+    void *s_in = dlsym(sdl, "SDL_Init");
+    void *s_cw = dlsym(sdl, "SDL_CreateWindow");
+    void *s_vs = dlsym(sdl, "SDL_Vulkan_CreateSurface");
+    memcpy(&sdl_init, &s_in, sizeof(sdl_init));
+    memcpy(&sdl_create_win, &s_cw, sizeof(sdl_create_win));
+    memcpy(&sdl_vk_surf, &s_vs, sizeof(sdl_vk_surf));
+
+    if (!sdl_init || !sdl_create_win || !sdl_vk_surf || !sdl_init(0x00000020u)) {
+        dlclose(sdl);
+        return -1;
+    }
+
+    void *win = sdl_create_win(title ? title : "RecompDeck", width, height, 0x10000000ULL);
+    if (!win) {
+        pfn_SDL_Quit sdl_quit = NULL;
+        void *s_q = dlsym(sdl, "SDL_Quit");
+        memcpy(&sdl_quit, &s_q, sizeof(sdl_quit));
+        if (sdl_quit) sdl_quit();
+        dlclose(sdl);
+        return -1;
+    }
+
+    void *surf = NULL;
+    if (!sdl_vk_surf(win, ctx->instance, NULL, &surf) || !surf) {
+        pfn_SDL_DestroyWindow sdl_dw = NULL;
+        pfn_SDL_Quit sdl_quit = NULL;
+        void *s_dw = dlsym(sdl, "SDL_DestroyWindow");
+        void *s_q = dlsym(sdl, "SDL_Quit");
+        memcpy(&sdl_dw, &s_dw, sizeof(sdl_dw));
+        memcpy(&sdl_quit, &s_q, sizeof(sdl_quit));
+        if (sdl_dw) sdl_dw(win);
+        if (sdl_quit) sdl_quit();
+        dlclose(sdl);
+        return -1;
+    }
+
+    ctx->sdl_lib = sdl;
+    ctx->sdl_window = win;
+    ctx->vk_surface = surf;
+    return 0;
+}
+
+void edenvk_destroy_device(EdenVkContext *ctx) {
+    if (!ctx) return;
+    if (ctx->vk_lib && ctx->instance) {
+        pfn_vkGetInstanceProcAddr get_proc = NULL;
+        void *sym = dlsym(ctx->vk_lib, "vkGetInstanceProcAddr");
+        memcpy(&get_proc, &sym, sizeof(get_proc));
+        if (get_proc) {
+            if (ctx->vk_surface) {
+                pfn_vkDestroySurfaceKHR destroy_surf = NULL;
+                void *s_ds = get_proc(ctx->instance, "vkDestroySurfaceKHR");
+                memcpy(&destroy_surf, &s_ds, sizeof(destroy_surf));
+                if (destroy_surf) destroy_surf(ctx->instance, ctx->vk_surface, NULL);
+            }
+            if (ctx->device) {
+                pfn_vkDestroyDevice destroy_dev = NULL;
+                void *s_dd = get_proc(ctx->instance, "vkDestroyDevice");
+                memcpy(&destroy_dev, &s_dd, sizeof(destroy_dev));
+                if (destroy_dev) destroy_dev(ctx->device, NULL);
+            }
+            pfn_vkDestroyInstance destroy_inst = NULL;
+            void *s_di = get_proc(ctx->instance, "vkDestroyInstance");
+            memcpy(&destroy_inst, &s_di, sizeof(destroy_inst));
+            if (destroy_inst) destroy_inst(ctx->instance, NULL);
+        }
+    }
+    if (ctx->sdl_lib) {
+        if (ctx->sdl_window) {
+            pfn_SDL_DestroyWindow sdl_dw = NULL;
+            void *s_dw = dlsym(ctx->sdl_lib, "SDL_DestroyWindow");
+            memcpy(&sdl_dw, &s_dw, sizeof(sdl_dw));
+            if (sdl_dw) sdl_dw(ctx->sdl_window);
+        }
+        pfn_SDL_Quit sdl_quit = NULL;
+        void *s_q = dlsym(ctx->sdl_lib, "SDL_Quit");
+        memcpy(&sdl_quit, &s_q, sizeof(sdl_quit));
+        if (sdl_quit) sdl_quit();
+        dlclose(ctx->sdl_lib);
+    }
+    if (ctx->vk_lib) dlclose(ctx->vk_lib);
+    memset(ctx, 0, sizeof(*ctx));
 }

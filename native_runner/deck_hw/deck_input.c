@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "deck_input.h"
 
+#include <dlfcn.h>
 #include <string.h>
 
 TouchPoint16x10 deck_calibrate_touch_16x10(uint16_t deck_x, uint16_t deck_y, bool pressed) {
@@ -74,4 +75,29 @@ size_t deck_audio_in_push_pcm(PipewireAudioInState *audio_in, const int16_t *sam
         audio_in->write_pos++;
     }
     return count;
+}
+
+bool deck_audio_out_probe(void) {
+    void *pw = dlopen("libpipewire-0.3.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!pw) return false;
+    void *sym = dlsym(pw, "pw_init");
+    dlclose(pw);
+    return sym != NULL;
+}
+
+size_t deck_audio_out_submit(const int16_t *pcm, size_t frames) {
+    /* 48000 Hz stereo PCM16 safe stub: ring counter only (no PipeWire stream yet) */
+    static int16_t ring_pcm[1024];
+    static size_t write_pos;
+
+    if (!pcm || frames == 0) return 0;
+
+    for (size_t f = 0; f < frames; f++) {
+        /* Interleaved L/R int16 per frame */
+        ring_pcm[write_pos % 1024u] = pcm[f * 2u];
+        write_pos++;
+        ring_pcm[write_pos % 1024u] = pcm[f * 2u + 1u];
+        write_pos++;
+    }
+    return frames;
 }
