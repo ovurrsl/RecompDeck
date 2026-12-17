@@ -675,6 +675,156 @@ int _start(void) {
 """
         self.assertEqual(self._run_aarch64_nro(src), 77)
 
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck E2E only")
+    def test_guest_nro_nvdrv_maxwell_draw_e2e(self):
+        src = r"""
+typedef unsigned char u8;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+
+static inline u64 svc_connect_port(const char *name, u32 *out_handle) {
+    register u64 x0 __asm__("x0") = (u64)name;
+    register u64 x1 __asm__("x1");
+    __asm__ volatile("svc #0x1F" : "+r"(x0), "=r"(x1) : : "memory");
+    *out_handle = (u32)x1;
+    return x0;
+}
+
+static inline u64 svc_send_sync(u32 handle) {
+    register u64 x0 __asm__("x0") = (u64)handle;
+    __asm__ volatile("svc #0x21" : "+r"(x0) : : "memory");
+    return x0;
+}
+
+static inline u32 pb_inc(u32 method, u32 count) {
+    return (1u << 29) | ((count & 0x1FFFu) << 16) | (method & 0x1FFFu);
+}
+
+static inline u32 pb_imm(u32 method, u32 val) {
+    return (4u << 29) | ((val & 0x1FFFu) << 16) | (method & 0x1FFFu);
+}
+
+static inline int abs_diff(int a, int b) {
+    return a > b ? (a - b) : (b - a);
+}
+
+__attribute__((section(".text.start")))
+int _start(void) {
+    volatile u32 *tls = (volatile u32 *)0x6FFE0000ULL;
+    u64 heap = 0x1000000000ULL;
+
+    /* Connect sm: -> nvdrv */
+    u32 sm_h = 0;
+    if (svc_connect_port("sm:", &sm_h) != 0 || sm_h == 0) return 1;
+
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 4u;
+    tls[1] = 8u;
+    tls[4] = 0x49434653u;
+    tls[6] = 1u;
+    tls[8] = 0x7264766Eu; /* "nvdr" */
+    tls[9] = 0x00000076u; /* "v\0\0\0" */
+    if (svc_send_sync(sm_h) != 0 || tls[4] != 0x4F434653u) return 2;
+    u32 nvdrv_h = tls[3];
+    if (nvdrv_h == 0) return 3;
+
+    /* Zero shader + vertex + pushbuffer region (0x4000 bytes) */
+    volatile u32 *zptr = (volatile u32 *)heap;
+    for (u32 i = 0; i < 0x1000u; i++) zptr[i] = 0u;
+
+    /* VertexB SPH at heap + 0x0000: common0 = (1<<10)|(3<<5)|1 = 0x461 */
+    volatile u32 *vs_sph = (volatile u32 *)(heap + 0x0000ULL);
+    vs_sph[0] = 0x461u;
+    volatile u64 *vs_code = (volatile u64 *)(heap + 0x0050ULL);
+    u64 ctrl = 0x001FC000FC0007E0ULL;
+    u64 pred = 7ULL << 16;
+    u64 regz = 255ULL;
+    vs_code[0] = ctrl;
+    vs_code[1] = (0xEFD8ULL << 48) | (3ULL << 47) | (regz << 39) | (0x80ULL << 20) | pred | (regz << 8) | 0ULL;
+    vs_code[2] = (0xEFD8ULL << 48) | (3ULL << 47) | (regz << 39) | (0x90ULL << 20) | pred | (regz << 8) | 4ULL;
+    vs_code[3] = (0xEFF0ULL << 48) | (3ULL << 47) | (regz << 39) | (0x70ULL << 20) | pred | (regz << 8) | 0ULL;
+    vs_code[4] = ctrl;
+    vs_code[5] = (0xEFF0ULL << 48) | (3ULL << 47) | (regz << 39) | (0x80ULL << 20) | pred | (regz << 8) | 4ULL;
+    vs_code[6] = (0xE300ULL << 48) | pred | 15ULL;
+    vs_code[7] = 0ULL;
+
+    /* Fragment SPH at heap + 0x1000: common0 = (5<<10)|(3<<5)|1 = 0x1461 */
+    volatile u32 *fs_sph = (volatile u32 *)(heap + 0x1000ULL);
+    fs_sph[0] = 0x1461u;
+    /* SPH ps.imap_generic_vector[0] lives at offset 0x18, omap.target at 0x48 */
+    volatile u8 *fs_sph_bytes = (volatile u8 *)(heap + 0x1000ULL);
+    fs_sph_bytes[0x18] = 0xFFu;
+    fs_sph[0x48 / 4] = 0xFu;
+    volatile u64 *fs_code = (volatile u64 *)(heap + 0x1050ULL);
+    fs_code[0] = ctrl;
+    fs_code[1] = (0xE0ULL << 56) | (32ULL << 30) | pred | (regz << 8) | 0ULL;
+    fs_code[2] = (0xE0ULL << 56) | (33ULL << 30) | pred | (regz << 8) | 1ULL;
+    fs_code[3] = (0xE0ULL << 56) | (34ULL << 30) | pred | (regz << 8) | 2ULL;
+    fs_code[4] = ctrl;
+    fs_code[5] = (0xE0ULL << 56) | (35ULL << 30) | pred | (regz << 8) | 3ULL;
+    fs_code[6] = (0xE300ULL << 48) | pred | 15ULL;
+    fs_code[7] = 0ULL;
+
+    /* Vertex buffer at heap + 0x2000: 3 vertices x 8 floats */
+    volatile u32 *vb = (volatile u32 *)(heap + 0x2000ULL);
+    u32 f_neg_half = 0xBF000000u, f_half = 0x3F000000u, f_zero = 0x00000000u, f_one = 0x3F800000u, f_qtr = 0x3E800000u;
+    vb[0]  = f_neg_half; vb[1]  = f_neg_half; vb[2]  = f_zero; vb[3]  = f_one;
+    vb[4]  = f_one;      vb[5]  = f_qtr;      vb[6]  = f_zero; vb[7]  = f_one;
+    vb[8]  = f_half;     vb[9]  = f_neg_half; vb[10] = f_zero; vb[11] = f_one;
+    vb[12] = f_one;      vb[13] = f_qtr;      vb[14] = f_zero; vb[15] = f_one;
+    vb[16] = f_zero;     vb[17] = f_half;     vb[18] = f_zero; vb[19] = f_one;
+    vb[20] = f_one;      vb[21] = f_qtr;      vb[22] = f_zero; vb[23] = f_one;
+
+    /* Pushbuffer at heap + 0x3000 */
+    volatile u32 *pb = (volatile u32 *)(heap + 0x3000ULL);
+    u32 n = 0;
+    pb[n++] = pb_inc(0x0200u, 5u);
+    pb[n++] = 0x10u; pb[n++] = 0x10000u; pb[n++] = 64u; pb[n++] = 64u; pb[n++] = 0xC7u;
+    pb[n++] = pb_inc(0x0360u, 4u);
+    pb[n++] = 0x3DCCCCCDu; pb[n++] = 0x3E4CCCCDu; pb[n++] = 0x3F4CCCCDu; pb[n++] = 0x3F800000u;
+    pb[n++] = pb_imm(0x0674u, 0x3Fu);
+    pb[n++] = pb_inc(0x0582u, 2u);
+    pb[n++] = 0x10u; pb[n++] = 0u;
+    pb[n++] = pb_inc(0x0810u, 2u);
+    pb[n++] = 0x11u; pb[n++] = 0x0000u;
+    pb[n++] = pb_inc(0x0850u, 2u);
+    pb[n++] = 0x51u; pb[n++] = 0x1000u;
+    pb[n++] = pb_inc(0x0700u, 4u);
+    pb[n++] = 32u; pb[n++] = 0x10u; pb[n++] = 0x2000u; pb[n++] = 96u;
+    pb[n++] = pb_imm(0x0585u, 4u);
+    pb[n++] = pb_inc(0x035Du, 2u);
+    pb[n++] = 0u; pb[n++] = 3u;
+    pb[n++] = pb_imm(0x0586u, 0u);
+
+    /* Submit via nvdrv cmd_id=1 (submit pushbuffer) */
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 4u;
+    tls[1] = 12u;
+    tls[4] = 0x49434653u;
+    tls[6] = 1u;
+    volatile u64 *args = (volatile u64 *)&tls[8];
+    args[0] = heap + 0x3000ULL;
+    args[1] = (u64)(n * 4u);
+    if (svc_send_sync(nvdrv_h) != 0 || tls[4] != 0x4F434653u) return 4;
+    if ((int)tls[8] != 0) return 5;
+
+    /* Check rendered pixels in guest RT0 (heap + 0x10000) */
+    volatile u8 *rt = (volatile u8 *)(heap + 0x10000ULL);
+    u32 bg_off = (2u * 64u + 2u) * 4u;
+    u32 tri_off = (32u * 64u + 32u) * 4u;
+    if (abs_diff(rt[bg_off + 0], 26) > 3 || abs_diff(rt[bg_off + 1], 51) > 3 ||
+        abs_diff(rt[bg_off + 2], 204) > 3 || abs_diff(rt[bg_off + 3], 255) > 3) {
+        return 6;
+    }
+    if (abs_diff(rt[tri_off + 0], 255) > 3 || abs_diff(rt[tri_off + 1], 64) > 3 ||
+        abs_diff(rt[tri_off + 2], 0) > 3 || abs_diff(rt[tri_off + 3], 255) > 3) {
+        return 7;
+    }
+    return 82;
+}
+"""
+        self.assertEqual(self._run_aarch64_nro(src), 82)
+
 
 if __name__ == "__main__":
     unittest.main()

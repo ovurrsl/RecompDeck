@@ -90,6 +90,12 @@ typedef hle_guest_fn_t (*hle_lookup_fn_t)(uint64_t pc);
 void hle_set_thread_runtime(hle_lookup_fn_t lookup_fn, const void *host_api);
 void hle_threads_shutdown(void);
 
+/* Host GPU command/present hooks for nvdrv/vi CMIF IPC + guest range check. */
+int hle_is_guest_range_mapped(uint64_t addr, uint64_t len);
+typedef int (*hle_gpu_submit_fn_t)(const void *cmd_buf, size_t cmd_size);
+typedef int (*hle_gpu_present_fn_t)(uint32_t swapchain_idx);
+void hle_set_gpu_hooks(hle_gpu_submit_fn_t submit_fn, hle_gpu_present_fn_t present_fn);
+
 #ifdef __cplusplus
 }
 #endif

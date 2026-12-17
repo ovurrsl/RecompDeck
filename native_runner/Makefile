@@ -28,7 +28,8 @@ THIRD_PARTY_CSRCS := \
 
 CXXSRCS := \
 	gpu_edenvk/edenvk_vma_sirit.cpp \
-	gpu_edenvk/edenvk_maxwell_recomp.cpp
+	gpu_edenvk/edenvk_maxwell_recomp.cpp \
+	gpu_edenvk/edenvk_maxwell_gpu.cpp
 
 THIRD_PARTY_CXXSRCS := \
 	third_party/sirit/src/sirit.cpp \
@@ -65,6 +66,7 @@ HDRS := \
 	gpu_edenvk/gpu_edenvk.h \
 	gpu_edenvk/edenvk_vma_sirit.h \
 	gpu_edenvk/edenvk_maxwell_recomp.h \
+	gpu_edenvk/edenvk_maxwell_gpu.h \
 	deck_hw/lra_haptics.h \
 	deck_hw/dock_monitor.h \
 	deck_hw/deck_input.h \
