@@ -175,6 +175,31 @@ int main(void) {
     put_f32(tls + 44, 0.3f); put_f32(tls + 48, 240.0f);
     if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0) return 26;
 
+    /* SevenSixAxisSensor cmds 304..310 */
+    prep_cmif(tls, sizeof(tls), 309u, 10u); /* GetSevenSixAxisSensorFusionStrength -> 0.04f */
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0) return 27;
+    float fstr0 = get_f32(tls + 32);
+    if (fstr0 < 0.039f || fstr0 > 0.041f) return 28;
+
+    uint32_t ssa_cmds[5] = { 304u, 305u, 306u, 307u, 310u };
+    for (size_t i = 0; i < 5u; i++) {
+        prep_cmif(tls, sizeof(tls), ssa_cmds[i], 10u);
+        if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 29;
+    }
+
+    prep_cmif(tls, sizeof(tls), 308u, 12u); /* SetSevenSixAxisSensorFusionStrength(0.125f) */
+    put_f32(tls + 32, 0.125f);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 120;
+
+    prep_cmif(tls, sizeof(tls), 309u, 10u); /* GetSevenSixAxisSensorFusionStrength -> 0.125f */
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0) return 121;
+    float fstr1 = get_f32(tls + 32);
+    if (fstr1 < 0.124f || fstr1 > 0.126f) return 122;
+
+    prep_cmif(tls, sizeof(tls), 308u, 12u);
+    put_f32(tls + 32, 0.04f);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0) return 123;
+
     /* 2. audout:u ListAudioOuts, Open, Start, Append (real AudioOutBuffer), Contains, Flush, GetReleased, Vol */
     memset(out_p, 0, 512);
     memset(tls, 0, sizeof(tls));
@@ -285,14 +310,14 @@ int main(void) {
     prep_cmif(tls, sizeof(tls), 7u, 8u); /* QuerySystemEvent */
     if (hle_ipc_handle_cmif(audren_h, tls, sizeof(tls)) != 0 || get_u32(tls + 12) == 0u) return 61;
 
-    /* RequestUpdate with 1 MemoryPool (RequestAttach=1) and 1 Voice (PCM16 240 samples) */
-    memset(in_p, 0, 0x1000u);
-    memset(out_p, 0, 0x1000u);
-    put_u32(in_p + 0x00u, 0x41445245u);
+    /* RequestUpdate with 1 MemoryPool (RequestAttach=4 -> Attached=5) and 1 Voice (PCM16 240 samples) */
+    memset(in_p, 0, 0x2000u);
+    memset(out_p, 0, 0x2000u);
+    put_u32(in_p + 0x00u, 0x34564552u); /* 'REV4' */
     put_u32(in_p + 0x04u, 0xB0u);
     put_u32(in_p + 0x08u, 0x20u);  /* 1 mempool */
     put_u32(in_p + 0x0Cu, 0x170u); /* 1 voice */
-    put_u32(in_p + 0x40u + 0xB0u + 0x10u, 1u); /* MemoryPool RequestAttach */
+    put_u32(in_p + 0x40u + 0xB0u + 0x10u, 4u); /* MemoryPool RequestAttach = 4 */
 
     uint8_t *v0 = in_p + 0x40u + 0xB0u + 0x20u;
     v0[0x09] = 1u; /* in_use */
@@ -307,26 +332,65 @@ int main(void) {
     put_u32(v0 + 0x50u + 0x10u, 0u);
     put_u32(v0 + 0x50u + 0x14u, 240u);
 
+    /* Exact output size = 0x40 + 0x10(Pool) + 0x10(Voice) + 0(Eff) + 0(Sink) + 0x10(Perf) + 0xB0(Behav) + 0x10(RenderInfo) = 0x130 */
     memset(tls, 0, sizeof(tls));
     put_u32(tls + 0, 4u | (1u << 20) | (1u << 24));
     put_u32(tls + 4, 8u);
     encode_ab(tls + 8, in_va, 0x40ULL + 0xB0ULL + 0x20ULL + 0x170ULL);
-    encode_ab(tls + 20, out_va, 0x1000ULL);
+    encode_ab(tls + 20, out_va, 0x130ULL);
     put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 4u); /* RequestUpdate */
     if (hle_ipc_handle_cmif(audren_h, tls, sizeof(tls)) != 0) return 62;
-    if (get_u32(out_p + 0x08u) != 0x10u || get_u32(out_p + 0x40u + 0xB0u) != 2u) return 63; /* Attached */
-    if (get_u64(out_p + 0x40u + 0xB0u + 0x10u) != 240ULL) return 64; /* played_samples == 240 */
-    if (get_u32(out_p + 0x40u + 0xB0u + 0x10u + 0x08u) != 0u) return 65;
+    if (get_u32(out_p + 0x04u) != 0xB0u || get_u32(out_p + 0x08u) != 0x10u ||
+        get_u32(out_p + 0x0Cu) != 0x10u || get_u32(out_p + 0x20u) != 0x10u ||
+        get_u32(out_p + 0x28u) != 0x10u || get_u32(out_p + 0x3Cu) != 0x130u) return 63;
+    if (get_u32(out_p + 0x40u) != 5u) return 64; /* MemoryPool FIRST -> Attached (5) */
+    if (get_u64(out_p + 0x50u) != 240ULL || get_u32(out_p + 0x58u) != 0u) return 65; /* Voice second */
+    if (get_u32(out_p + 0x70u + 0xA0u) != 0u) return 68; /* Behavior error_count == 0 */
+    if (get_u64(out_p + 0x120u) != 1ULL) return 69; /* RenderInfo.elapsed_frame_count == 1 */
 
-    /* Second RequestUpdate hits end_offset=240 -> played_wave_buffers becomes 1 */
+    /* Second RequestUpdate: MemoryPool RequestDetach=2 -> Detached=3, played_wave_buffers=1, elapsed=2 */
+    put_u32(in_p + 0x40u + 0xB0u + 0x10u, 2u); /* RequestDetach */
+    memset(out_p, 0, 0x130u);
     memset(tls, 0, sizeof(tls));
     put_u32(tls + 0, 4u | (1u << 20) | (1u << 24));
     put_u32(tls + 4, 8u);
     encode_ab(tls + 8, in_va, 0x40ULL + 0xB0ULL + 0x20ULL + 0x170ULL);
-    encode_ab(tls + 20, out_va, 0x1000ULL);
+    encode_ab(tls + 20, out_va, 0x130ULL);
     put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 4u); /* RequestUpdate */
     if (hle_ipc_handle_cmif(audren_h, tls, sizeof(tls)) != 0) return 66;
-    if (get_u32(out_p + 0x40u + 0xB0u + 0x10u + 0x08u) != 1u) return 67;
+    if (get_u32(out_p + 0x40u) != 3u) return 124; /* Detached (3) */
+    if (get_u32(out_p + 0x50u + 0x08u) != 1u) return 67;
+    if (get_u64(out_p + 0x120u) != 2ULL) return 125;
+
+    /* Third RequestUpdate: REV4 Effect (2 * 0x90) + Sink (1 * 0x20) -> exact 0x270 */
+    put_u32(in_p + 0x00u, 0x34564552u); /* 'REV4' */
+    put_u32(in_p + 0x14u, 2u * 0xC0u);  /* 2 effects */
+    put_u32(in_p + 0x1Cu, 1u * 0x140u); /* 1 sink */
+    memset(out_p, 0, 0x400u);
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24));
+    put_u32(tls + 4, 8u);
+    encode_ab(tls + 8, in_va, 0x40ULL + 0xB0ULL + 0x20ULL + 0x170ULL + 2ULL * 0xC0ULL + 0x140ULL);
+    encode_ab(tls + 20, out_va, 0x270ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 4u);
+    if (hle_ipc_handle_cmif(audren_h, tls, sizeof(tls)) != 0) return 126;
+    if (get_u32(out_p + 0x14u) != 2u * 0x90u || get_u32(out_p + 0x1Cu) != 0x20u ||
+        get_u32(out_p + 0x28u) != 0x10u || get_u32(out_p + 0x3Cu) != 0x270u) return 127;
+    if (get_u64(out_p + 0x260u) != 3ULL) return 128;
+
+    /* Fourth RequestUpdate: REV1 compact Effect (2 * 0x10) + Sink (1 * 0x20) -> exact 0x170 */
+    put_u32(in_p + 0x00u, 0x31564552u); /* 'REV1' */
+    memset(out_p, 0, 0x400u);
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24));
+    put_u32(tls + 4, 8u);
+    encode_ab(tls + 8, in_va, 0x40ULL + 0xB0ULL + 0x20ULL + 0x170ULL + 2ULL * 0xC0ULL + 0x140ULL);
+    encode_ab(tls + 20, out_va, 0x170ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 4u);
+    if (hle_ipc_handle_cmif(audren_h, tls, sizeof(tls)) != 0) return 129;
+    if (get_u32(out_p + 0x14u) != 2u * 0x10u || get_u32(out_p + 0x1Cu) != 0x20u ||
+        get_u32(out_p + 0x28u) != 0x10u || get_u32(out_p + 0x3Cu) != 0x170u) return 130;
+    if (get_u64(out_p + 0x160u) != 4ULL) return 131;
 
     /* 4. hwopus manager & decoder */
     prep_cmif(tls, sizeof(tls), 1u, 10u); /* GetWorkBufferSize */
