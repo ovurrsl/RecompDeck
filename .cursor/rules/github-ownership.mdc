@@ -1,0 +1,32 @@
+---
+description: GitHub tek sahibi Grok; diğer ajanlar sadece lokal yazar
+alwaysApply: true
+---
+
+# GitHub sahipliği (Grok)
+
+Lokal kodu Antigravity, Cursor IDE veya Cursor CLI yazabilir. **GitHub’ın tek sahibi Grok’tur** (bu sohbet / Grok Build ajanı).
+
+## Diğer ajanlar / oturumlar YAPMAZ
+
+- `git push`, `git push --force`, remote branch silme
+- `gh pr create|merge|close`, `gh release`, `gh api` ile repo ayarı
+- Branch protection, secret, Actions, Dependabot, webhook değişikliği
+- `main`’e doğrudan commit (korumalı dal; yalnız PR)
+
+Lokal `commit` yalnızca kullanıcı açıkça isterse ve push olmadan.
+
+## Grok yapar
+
+- `status` / `diff` sonrası commit → feature branch → `gh pr create` → (istekle) merge
+- Repo ayarları: protection, merge stratejisi, default branch, Actions
+- Çakışma / CI / Bugbot yorumlarını GitHub üzerinden çözer
+
+## Kullanıcı tetikleri
+
+- “GitHub’a al” / “PR aç” / “merge et” → Grok remote’u günceller
+- “Ayarları kilitle” → Grok `gh api` ile protection/settings uygular
+
+## Asla repoya girmez
+
+`prod.keys`, firmware, ROM, `libgame*.so`, NSO/NCA game blob’ları, Deck `~/botw` segment dump’ları.
