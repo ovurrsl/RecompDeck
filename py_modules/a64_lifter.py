@@ -3752,6 +3752,11 @@ def lift_arm64_text_to_c(
             *(["  int fl_n = 0, fl_z = 0, fl_c = 0, fl_v = 0;",
                "  (void)fl_n; (void)fl_z; (void)fl_c; (void)fl_v;"] if reads_flags else []),
         ]
+        body_text = "\n".join(body_lines)
+        needs_crypto_helpers = any(
+            tok in body_text
+            for tok in ("recomp_aes_", "recomp_pmull", "recomp_sha", "recomp_f16_to_f32")
+        )
         lines.insert(0, "extern __thread recomp_vreg_t recomp_v[32];")
         lines.insert(0, "extern __thread uint64_t recomp_xaddr, recomp_xval, recomp_tpidr_el0;")
         lines.insert(0, (
@@ -3765,8 +3770,8 @@ def lift_arm64_text_to_c(
             "  int8_t sb[16]; int16_t sh[8]; int32_t sw[4]; int64_t sd[2];\n"
             "  float f[4]; double df[2];\n"
             "} recomp_vreg_t;\n"
-            "#endif\n"
-            + RECOMP_CRYPTO_HELPERS_C
+            "#endif"
+            + ("\n" + RECOMP_CRYPTO_HELPERS_C if needs_crypto_helpers else "")
         ))
         lines.insert(0, "uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp);")
         # NOTE: sibling declarations are NOT emitted per function — that made

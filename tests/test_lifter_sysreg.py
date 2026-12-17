@@ -249,7 +249,7 @@ def _compile_and_run_lifted_c(c_src: str) -> subprocess.CompletedProcess:
     """Compile and execute a standalone C test harness using gcc/clang/zig or MSVC cl.exe."""
     repo_root = Path(__file__).resolve().parent.parent
     include_dir = repo_root / "native_runner" / "include"
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         td_path = Path(td)
         src_path = td_path / "test_harness.c"
         exe_path = td_path / ("test_harness.exe" if os.name == "nt" else "test_harness")
