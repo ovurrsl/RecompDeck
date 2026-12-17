@@ -35,6 +35,17 @@ void hle_internal_oe_push_msg(uint32_t msg);
 int hle_internal_gpu_submit(const void *buf, size_t sz);
 int hle_internal_gpu_present(uint32_t idx);
 const uint8_t *hle_internal_time_source_uuid(void);
+int hle_internal_is_static_window(uint64_t addr, uint64_t len);
+
+/* Dynamic guest ASLR/shared/physical memory tracker (hle_mem.c). */
+void hle_mem_reset(uint8_t *guest_base, uint64_t arena_size);
+int hle_mem_is_mapped(uint64_t addr, uint64_t len);
+int hle_mem_query(uint64_t addr, uint64_t *out_size, uint32_t *out_state, uint32_t *out_perm, uint64_t *next_base_out);
+uint64_t hle_mem_map_shared(uint32_t shm_h, uint64_t dst_va, uint64_t size, uint32_t perm);
+uint64_t hle_mem_unmap_shared(uint32_t shm_h, uint64_t dst_va, uint64_t size);
+uint64_t hle_mem_map_physical(uint64_t dst_va, uint64_t size);
+uint64_t hle_mem_unmap_physical(uint64_t dst_va, uint64_t size);
+uint64_t hle_mem_get_hid_mapped_va(void);
 
 /* Modular service-family dispatchers (return 1 if handle matched, 0 otherwise). */
 int hle_svc_am_dispatch(HleCmifCtx *ctx);

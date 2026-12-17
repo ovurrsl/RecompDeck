@@ -21,6 +21,7 @@ RUNNER = RUNNER_DIR / "deck-recomp-runner"
 INC = RUNNER_DIR / "include"
 HLE_SRCS = [
     str(RUNNER_DIR / "src" / "hle_kernel.c"),
+    str(RUNNER_DIR / "src" / "hle" / "hle_mem.c"),
     str(RUNNER_DIR / "src" / "hle" / "hle_svc_am.c"),
     str(RUNNER_DIR / "src" / "hle" / "hle_svc_fs.c"),
     str(RUNNER_DIR / "src" / "hle" / "hle_svc_sys.c"),
@@ -1506,3 +1507,152 @@ int main(void) {
             subprocess.check_call(cmd)
             out = subprocess.check_output([str(bin_file)], text=True).strip()
             self.assertIn("MODULAR_HLE_TLS_OK", out)
+
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck runtime test only")
+    def test_dynamic_aslr_memory_and_horizon_svcs_unit(self):
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+int main(void) {
+    uint64_t arena_sz = HLE_GUEST_STACK_BASE + HLE_GUEST_STACK_REGION_SIZE + 0x10000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (arena == MAP_FAILED) return 90;
+    if (mprotect(arena + HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE,
+                 PROT_READ | PROT_WRITE) != 0) return 91;
+    hle_kernel_init(arena, arena_sz);
+
+    uint64_t aslr_va = 0x10000000ULL; /* inside PROT_NONE ASLR window, outside GUEST_WINDOWS */
+    uint64_t qinfo = HLE_GUEST_STACK_BASE + 0x4000ULL;
+    uint64_t r[8];
+
+    /* 1. MapSharedMemory TimeSharedMemory into dynamic ASLR page & verify slot 0 + slot 1 */
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_HANDLE_TIME_SHM; r[1] = aslr_va; r[2] = 0x1000ULL; r[3] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_SHARED_MEMORY, r) != 0ULL) return 1;
+
+    uint64_t steady0 = 0, steady1 = 0;
+    int64_t mult = 0;
+    memcpy(&steady0, arena + aslr_va + 0x008u, 8);
+    memcpy(&steady1, arena + aslr_va + 0x020u, 8);
+    memcpy(&mult, arena + aslr_va + 0x0E0u, 8);
+    if (steady0 != 3600ULL * 1000000000ULL || steady1 != steady0 || mult != 1LL) return 2;
+
+    uint32_t st = 0; uint64_t qsz = 0;
+    memset(r, 0, sizeof(r));
+    r[0] = qinfo; r[2] = aslr_va;
+    if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL) return 3;
+    memcpy(&qsz, arena + qinfo + 8, 8);
+    memcpy(&st, arena + qinfo + 16, 4);
+    if (st != 6u || qsz != 0x1000ULL) return 4;
+
+    /* UnmapSharedMemory restores Free state */
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_HANDLE_TIME_SHM; r[1] = aslr_va; r[2] = 0x1000ULL;
+    if (hle_svc_dispatch(HLE_SVC_UNMAP_SHARED_MEMORY, r) != 0ULL) return 5;
+    memset(r, 0, sizeof(r));
+    r[0] = qinfo; r[2] = aslr_va;
+    if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL) return 6;
+    memcpy(&st, arena + qinfo + 16, 4);
+    if (st != 0u) return 7;
+
+    /* 2. MapPhysicalMemory & UnmapPhysicalMemory */
+    uint64_t phys_va = 0x12000000ULL;
+    memset(r, 0, sizeof(r));
+    r[0] = phys_va; r[1] = 0x2000ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_PHYSICAL_MEMORY, r) != 0ULL) return 8;
+    volatile uint32_t *p = (volatile uint32_t *)(arena + phys_va);
+    *p = 0xDEADBEEFu;
+    if (*p != 0xDEADBEEFu) return 9;
+    memset(r, 0, sizeof(r));
+    r[0] = phys_va; r[1] = 0x2000ULL;
+    if (hle_svc_dispatch(HLE_SVC_UNMAP_PHYSICAL_MEMORY, r) != 0ULL) return 10;
+
+    /* 3. CreateTransferMemory, GetSystemTick, GetProcessId */
+    memset(r, 0, sizeof(r));
+    r[1] = HLE_GUEST_STACK_BASE + 0x10000ULL; r[2] = 0x10000ULL; r[3] = 3ULL;
+    if (hle_svc_dispatch(HLE_SVC_CREATE_TRANSFER_MEMORY, r) != 0ULL || r[1] < 0x3001ULL) return 11;
+
+    memset(r, 0, sizeof(r));
+    uint64_t tick1 = hle_svc_dispatch(HLE_SVC_GET_SYSTEM_TICK, r);
+    if (tick1 == 0ULL) return 12;
+
+    memset(r, 0, sizeof(r));
+    r[1] = HLE_HANDLE_PROCESS;
+    if (hle_svc_dispatch(HLE_SVC_GET_PROCESS_ID, r) != 0ULL || r[1] != 0x50ULL) return 13;
+
+    /* 4. SendSyncRequestWithUserBuffer */
+    uint64_t ubuf_va = HLE_GUEST_STACK_BASE + 0x20000ULL;
+    uint8_t *ubuf = arena + ubuf_va;
+    memset(ubuf, 0, 0x100u);
+    uint32_t h0 = 4u, h1 = 8u, sfci = 0x49434653u, cmd0 = 0u;
+    memcpy(ubuf + 0, &h0, 4); memcpy(ubuf + 4, &h1, 4);
+    memcpy(ubuf + 16, &sfci, 4); memcpy(ubuf + 24, &cmd0, 4);
+    memset(r, 0, sizeof(r));
+    r[0] = ubuf_va; r[1] = 0x100ULL; r[2] = HLE_HANDLE_ACC;
+    if (hle_svc_dispatch(HLE_SVC_SEND_SYNC_REQUEST_USER_BUF, r) != 0ULL) return 14;
+    uint32_t sfco = 0; int32_t ucnt = 0;
+    memcpy(&sfco, ubuf + 16, 4); memcpy(&ucnt, ubuf + 32, 4);
+    if (sfco != 0x4F434653u || ucnt != 1) return 15;
+
+    /* 5. CreateEvent paired write/read handles + WaitSync + ResetSignal + CloseHandle */
+    memset(r, 0, sizeof(r));
+    if (hle_svc_dispatch(HLE_SVC_CREATE_EVENT, r) != 0ULL) return 16;
+    uint32_t wh = (uint32_t)r[1], rh = (uint32_t)r[2];
+    if (wh < 0x4001u || rh == wh) return 17;
+
+    uint64_t hlist_va = HLE_GUEST_STACK_BASE + 0x5000ULL;
+    memcpy(arena + hlist_va, &rh, 4);
+    memset(r, 0, sizeof(r)); r[1] = hlist_va; r[2] = 1ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, r) != 0xEA01ULL) return 18;
+
+    memset(r, 0, sizeof(r)); r[0] = wh;
+    if (hle_svc_dispatch(HLE_SVC_SIGNAL_EVENT, r) != 0ULL) return 19;
+    memset(r, 0, sizeof(r)); r[1] = hlist_va; r[2] = 1ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, r) != 0ULL) return 20;
+
+    memset(r, 0, sizeof(r)); r[0] = rh;
+    if (hle_svc_dispatch(HLE_SVC_RESET_SIGNAL, r) != 0ULL) return 21;
+    memset(r, 0, sizeof(r)); r[1] = hlist_va; r[2] = 1ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, r) != 0xEA01ULL) return 22;
+
+    memset(r, 0, sizeof(r)); r[0] = wh; (void)hle_svc_dispatch(HLE_SVC_CLOSE_HANDLE, r);
+    memset(r, 0, sizeof(r)); r[0] = rh; (void)hle_svc_dispatch(HLE_SVC_CLOSE_HANDLE, r);
+
+    munmap(arena, arena_sz);
+    printf("DYNAMIC_ASLR_SVC_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_aslr.c"
+            bin_file = tdp / "test_aslr"
+            c_file.write_text(harness, encoding="utf-8")
+            cmd = [
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                f"-I{RUNNER_DIR / 'include'}",
+                f"-I{RUNNER_DIR / 'deck_hw'}",
+                f"-I{RUNNER_DIR / 'src'}",
+                str(c_file),
+                str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+                *HLE_SRCS,
+                "-o", str(bin_file),
+            ]
+            subprocess.check_call(cmd)
+            out = subprocess.check_output([str(bin_file)], text=True).strip()
+            self.assertIn("DYNAMIC_ASLR_SVC_OK", out)
