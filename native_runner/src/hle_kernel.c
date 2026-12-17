@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #define _POSIX_C_SOURCE 200809L
+#define _FILE_OFFSET_BITS 64
 #include "hle_kernel.h"
 
 #include <stdio.h>
@@ -40,7 +41,7 @@ int64_t hle_fs_read_file(const char *rel_path, void *dst, uint64_t offset, size_
     if (n <= 0 || (size_t)n >= sizeof(full_path)) return -1;
     FILE *fp = fopen(full_path, "rb");
     if (!fp) return -1;
-    if (fseek(fp, (long)offset, SEEK_SET) != 0) {
+    if (fseeko(fp, (off_t)offset, SEEK_SET) != 0) {
         fclose(fp);
         return -1;
     }
@@ -373,13 +374,14 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             x[1] = 0;
             return 0;
         case HLE_SVC_CONNECT_NAMED_PORT: {
-            /* x0 is a guest pointer to the NUL-terminated service name. */
+            /* Real Horizon ABI passes name pointer in x1 (out_handle in x0); fall back to x0 for legacy tests. */
             uint32_t handle = HLE_HANDLE_SM; /* fallback: service manager itself */
-            if (x[0] && hle_guest_range_ok(x[0], 1)) {
+            uint64_t name_va = (x[1] && hle_guest_range_ok(x[1], 1)) ? x[1] : x[0];
+            if (name_va && hle_guest_range_ok(name_va, 1)) {
                 char name[64];
                 size_t i = 0;
-                while (i < sizeof(name) - 1 && hle_guest_range_ok(x[0] + i, 1)) {
-                    char c = (char)g_hle_guest_base[x[0] + i];
+                while (i < sizeof(name) - 1 && hle_guest_range_ok(name_va + i, 1)) {
+                    char c = (char)g_hle_guest_base[name_va + i];
                     name[i++] = c;
                     if (c == '\0') break;
                 }
