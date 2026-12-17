@@ -1,32 +1,41 @@
 ---
-description: GitHub tek sahibi Grok; diğer ajanlar sadece lokal yazar
+description: Kod Antigravity; GitHub tek sahibi Grok
 alwaysApply: true
 ---
 
-# GitHub sahipliği (Grok)
+# Rol ayrımı
 
-Lokal kodu Antigravity, Cursor IDE veya Cursor CLI yazabilir. **GitHub’ın tek sahibi Grok’tur** (bu sohbet / Grok Build ajanı).
+| Rol | Sorumluluk |
+|-----|------------|
+| **Google Antigravity** | **Kod tarafı** — özellik, bugfix, refaktör, test, lokal derleme |
+| **Grok** (bu sohbet) | **Yalnızca GitHub** — push, PR, merge, repo ayarları, CI/Bugbot remote |
+| Cursor IDE / CLI | Antigravity’ye yardımcı lokal düzenleme olabilir; **push / gh yok** |
 
-## Diğer ajanlar / oturumlar YAPMAZ
+## Grok YAPMAZ (kod)
 
-- `git push`, `git push --force`, remote branch silme
-- `gh pr create|merge|close`, `gh release`, `gh api` ile repo ayarı
-- Branch protection, secret, Actions, Dependabot, webhook değişikliği
-- `main`’e doğrudan commit (korumalı dal; yalnız PR)
+- Yeni özellik / bugfix / refaktör / test yazmak
+- `native_runner/`, `py_modules/`, `build/` uygulama koduna dokunmak
+- Kullanıcı açıkça “şu dosyayı düzelt” demedikçe kod PR’si üretmek
 
-Lokal `commit` yalnızca kullanıcı açıkça isterse ve push olmadan.
+İstisna: bu kural / `PLAN.md` / saf GitHub meta dosyaları.
 
-## Grok yapar
+## Grok yapar (GitHub)
 
-- `status` / `diff` sonrası commit → feature branch → `gh pr create` → (istekle) merge
-- Repo ayarları: protection, merge stratejisi, default branch, Actions
-- Çakışma / CI / Bugbot yorumlarını GitHub üzerinden çözer
+- Lokal veya Antigravity çıktısını: branch → commit (istenirse) → `gh pr create` → merge
+- Branch protection, merge stratejisi, Actions, Dependabot, secret varlık kontrolü
+- PR çakışması / CI / Bugbot yorumlarını **remote üzerinden** yönetmek
+
+## Diğer ajanlar YAPMAZ
+
+- `git push` / force-push / remote branch silme
+- `gh pr|release|api` ile repo ayarı
+- `main`’e doğrudan commit
 
 ## Kullanıcı tetikleri
 
-- “GitHub’a al” / “PR aç” / “merge et” → Grok remote’u günceller
-- “Ayarları kilitle” → Grok `gh api` ile protection/settings uygular
+- “GitHub’a al” / “PR aç” / “merge et” → Grok
+- Kod işi → Antigravity
 
 ## Asla repoya girmez
 
-`prod.keys`, firmware, ROM, `libgame*.so`, NSO/NCA game blob’ları, Deck `~/botw` segment dump’ları.
+`prod.keys`, firmware, ROM, `libgame*.so`, NSO/NCA blob, Deck `~/botw` dump’ları.

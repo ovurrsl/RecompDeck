@@ -6,9 +6,10 @@ Son güncelleme: 17 Aralık 2026 (Europe/Istanbul)
 
 | Rol | Ne yapar |
 |-----|----------|
-| Antigravity / Cursor / CLI | Lokal dosya yazar; **push / gh ayar yok** |
-| **Grok** | Tek GitHub sahibi: push, PR, merge, repo ayarları |
-| Sen | “GitHub’a al”, “PR aç”, “merge et”, “ayarları kilitle” dersin |
+| **Google Antigravity** | **Kod** — özellik, fix, test, lokal derleme |
+| Cursor IDE / CLI | İsteğe bağlı lokal yardım; **push / gh yok** |
+| **Grok** | **Yalnızca GitHub** — push, PR, merge, repo ayarları |
+| Sen | Kodu Antigravity’ye; “GitHub’a al / PR / merge” Grok’a |
 
 Depo: https://github.com/ovurrsl/RecompDeck (özel, `main` korumalı)
 
