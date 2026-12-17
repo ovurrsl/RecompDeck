@@ -357,6 +357,23 @@ int hle_svc_sys_dispatch(HleCmifCtx *ctx) {
         return 1;
     }
 
+    if (handle == HLE_HANDLE_MM) {
+        if (cmd_id == 0u || cmd_id == 4u) {
+            uint32_t req_id = 1u;
+            memcpy(payload, &req_id, 4);
+            *ctx->payload_sz = 4u;
+        } else if (cmd_id == 3u || cmd_id == 7u) {
+            uint32_t clk = 0u;
+            memcpy(payload, &clk, 4);
+            *ctx->payload_sz = 4u;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_STUB_SVC) {
+        return 1;
+    }
+
     if (handle == HLE_HANDLE_PSC) {
         return 1;
     }

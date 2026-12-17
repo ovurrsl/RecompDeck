@@ -87,6 +87,8 @@ int main(void) {
         { {'h','i','d',0,0,0,0,0},           HLE_HANDLE_HID },
         { {'p','l',':','u',0,0,0,0},         HLE_HANDLE_PL },
         { {'n','f','p',':','u','s','e','r'}, HLE_HANDLE_NFP },
+        { {'m','m',':','u',0,0,0,0},         HLE_HANDLE_MM },
+        { {'u','n','k',':','s','v','c',0},   HLE_HANDLE_STUB_SVC },
     };
     for (size_t i = 0; i < sizeof(svc_cases) / sizeof(svc_cases[0]); i++) {
         memset(tls, 0, sizeof(tls));
@@ -257,6 +259,46 @@ int main(void) {
     write_u32(tls + 24, 0u);
     if (hle_ipc_handle_cmif(HLE_HANDLE_VI, tls, sizeof(tls)) != 0) return 100;
     if (read_u32(tls + 12) != HLE_HANDLE_VI_DISPLAY) return 101;
+
+    /* 13. mm:u commands (0/4 -> id=1, 3/7 -> clk=0) and HLE_HANDLE_STUB_SVC cmd=1 */
+    memset(tls, 0, sizeof(tls));
+    write_u32(tls + 0, 4u); write_u32(tls + 4, 8u);
+    write_u32(tls + 16, 0x49434653u); write_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_MM, tls, sizeof(tls)) != 0) return 109;
+    if (read_u64(tls + 24) != 0ULL || read_u32(tls + 32) != 1u) return 110;
+
+    memset(tls, 0, sizeof(tls));
+    write_u32(tls + 0, 4u); write_u32(tls + 4, 8u);
+    write_u32(tls + 16, 0x49434653u); write_u32(tls + 24, 4u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_MM, tls, sizeof(tls)) != 0) return 111;
+    if (read_u64(tls + 24) != 0ULL || read_u32(tls + 32) != 1u) return 112;
+
+    memset(tls, 0, sizeof(tls));
+    write_u32(tls + 0, 4u); write_u32(tls + 4, 8u);
+    write_u32(tls + 16, 0x49434653u); write_u32(tls + 24, 3u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_MM, tls, sizeof(tls)) != 0) return 113;
+    if (read_u64(tls + 24) != 0ULL || read_u32(tls + 32) != 0u) return 114;
+
+    memset(tls, 0, sizeof(tls));
+    write_u32(tls + 0, 4u); write_u32(tls + 4, 8u);
+    write_u32(tls + 16, 0x49434653u); write_u32(tls + 24, 7u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_MM, tls, sizeof(tls)) != 0) return 115;
+    if (read_u64(tls + 24) != 0ULL || read_u32(tls + 32) != 0u) return 116;
+
+    /* Unknown CMIF sm:GetService -> HLE_HANDLE_STUB_SVC (not HLE_HANDLE_SM) */
+    memset(tls, 0, sizeof(tls));
+    write_u32(tls + 0, 4u); write_u32(tls + 4, 10u);
+    write_u32(tls + 16, 0x49434653u); write_u32(tls + 24, 1u);
+    memcpy(tls + 32, "unk:cmif", 8);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_SM, tls, sizeof(tls)) != 0) return 117;
+    if (read_u32(tls + 12) != HLE_HANDLE_STUB_SVC) return 118;
+
+    memset(tls, 0, sizeof(tls));
+    write_u32(tls + 0, 4u); write_u32(tls + 4, 10u);
+    write_u32(tls + 16, 0x49434653u); write_u32(tls + 24, 1u);
+    memcpy(tls + 32, "hid\0\0\0\0\0", 8);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_STUB_SVC, tls, sizeof(tls)) != 0) return 119;
+    if (read_u32(tls + 12) != 0u || read_u64(tls + 24) != 0ULL) return 120;
 
     printf("TIPC_CMIF_UNIT_OK\n");
     return 0;
@@ -495,6 +537,17 @@ int main(void) {
     prep_domain(tls, sizeof(tls), proxy_obj, 20u);
     if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 16) != 1u) return 9;
     uint32_t appf_obj = read_u32(tls + 48);
+
+    prep_domain(tls, sizeof(tls), proxy_obj, 3u); /* GetAudioController */
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 16) != 1u) return 161;
+    uint32_t aud_ctrl_obj = read_u32(tls + 48);
+    for (uint32_t acmd = 1u; acmd <= 2u; acmd++) {
+        float vol = 0.0f;
+        prep_domain(tls, sizeof(tls), aud_ctrl_obj, acmd);
+        if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u64(tls + 40) != 0ULL) return 162;
+        memcpy(&vol, tls + 48, 4);
+        if (vol != 1.0f) return 163;
+    }
 
     /* 4. CommonStateGetter: GetEventHandle (0) copy handle + ReceiveMessage (1) pops FocusStateChanged(15), PerformanceModeChanged(31), then 0x680 */
     prep_domain(tls, sizeof(tls), csg_obj, 0u);
@@ -1519,11 +1572,26 @@ int main(void) {
 
         harness = r"""
 #define _DEFAULT_SOURCE
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include "hle_kernel.h"
+
+typedef struct {
+    uint64_t addr_va;
+    volatile int entering;
+    uint64_t out_rc;
+} WaitAddrArg;
+
+static void *wait_addr_thread(void *p) {
+    WaitAddrArg *a = (WaitAddrArg *)p;
+    __atomic_store_n(&a->entering, 1, __ATOMIC_RELEASE);
+    uint64_t r[8] = { a->addr_va, 2ULL, 1ULL, (uint64_t)-1LL };
+    a->out_rc = hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r);
+    return NULL;
+}
 
 const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
     { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
@@ -1585,10 +1653,43 @@ int main(void) {
     r[0] = phys_va; r[1] = 0x2000ULL;
     if (hle_svc_dispatch(HLE_SVC_UNMAP_PHYSICAL_MEMORY, r) != 0ULL) return 10;
 
-    /* 3. CreateTransferMemory, GetSystemTick, GetProcessId */
+    /* 3. CreateTransferMemory, MapTransferMemory, UnmapTransferMemory, GetSystemTick, GetProcessId */
+    uint64_t tmem_src_va = HLE_GUEST_STACK_BASE + 0x10000ULL;
+    uint64_t tmem_dst_va = 0x14000000ULL;
+    uint64_t tmem_sz = 0x10000ULL;
+    uint32_t tmem_magic = 0x544D454Du;
+    memcpy(arena + tmem_src_va, &tmem_magic, 4);
     memset(r, 0, sizeof(r));
-    r[1] = HLE_GUEST_STACK_BASE + 0x10000ULL; r[2] = 0x10000ULL; r[3] = 3ULL;
+    r[1] = tmem_src_va; r[2] = tmem_sz; r[3] = 3ULL;
     if (hle_svc_dispatch(HLE_SVC_CREATE_TRANSFER_MEMORY, r) != 0ULL || r[1] < 0x3001ULL) return 11;
+    uint32_t tmem_h = (uint32_t)r[1];
+
+    memset(r, 0, sizeof(r));
+    r[0] = tmem_h; r[1] = tmem_dst_va; r[2] = tmem_sz; r[3] = 3ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_TRANSFER_MEMORY, r) != 0ULL) return 23;
+    uint32_t tmem_got = 0;
+    memcpy(&tmem_got, arena + tmem_dst_va, 4);
+    if (tmem_got != tmem_magic) return 24;
+    uint32_t tmem_w = 0xCAFEBABEu;
+    memcpy(arena + tmem_dst_va + 4, &tmem_w, 4);
+    memset(r, 0, sizeof(r));
+    r[0] = qinfo; r[2] = tmem_dst_va;
+    if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL) return 25;
+    memcpy(&st, arena + qinfo + 16, 4);
+    if (st != 6u) return 26;
+    memset(r, 0, sizeof(r));
+    r[0] = tmem_h; r[1] = tmem_dst_va; r[2] = tmem_sz;
+    if (hle_svc_dispatch(HLE_SVC_UNMAP_TRANSFER_MEMORY, r) != 0ULL) return 27;
+    uint32_t tmem_back = 0;
+    memcpy(&tmem_back, arena + tmem_src_va + 4, 4);
+    if (tmem_back != tmem_w) return 28;
+    memset(r, 0, sizeof(r));
+    r[0] = qinfo; r[2] = tmem_dst_va;
+    if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL) return 29;
+    memcpy(&st, arena + qinfo + 16, 4);
+    if (st != 0u) return 30;
+    memset(r, 0, sizeof(r)); r[0] = tmem_h;
+    (void)hle_svc_dispatch(HLE_SVC_CLOSE_HANDLE, r);
 
     memset(r, 0, sizeof(r));
     uint64_t tick1 = hle_svc_dispatch(HLE_SVC_GET_SYSTEM_TICK, r);
@@ -1635,6 +1736,59 @@ int main(void) {
 
     memset(r, 0, sizeof(r)); r[0] = wh; (void)hle_svc_dispatch(HLE_SVC_CLOSE_HANDLE, r);
     memset(r, 0, sizeof(r)); r[0] = rh; (void)hle_svc_dispatch(HLE_SVC_CLOSE_HANDLE, r);
+
+    /* 6. HID SHM map self-copy fix + single style bit on slot 0 */
+    uint64_t hid_va = 0x15000000ULL;
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_HANDLE_HID_SHM; r[1] = hid_va; r[2] = HLE_HID_SHMEM_SIZE; r[3] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_SHARED_MEMORY, r) != 0ULL) return 31;
+    uint32_t style0 = 0, style8 = 0;
+    memcpy(&style0, arena + hid_va + 0x9A00u, 4);
+    memcpy(&style8, arena + hid_va + 0x9A00u + 8u * 0x5000u, 4);
+    if (style0 != 1u || style8 != 2u) return 32;
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_HANDLE_HID_SHM; r[1] = hid_va; r[2] = HLE_HID_SHMEM_SIZE;
+    if (hle_svc_dispatch(HLE_SVC_UNMAP_SHARED_MEMORY, r) != 0ULL) return 33;
+
+    /* 7. WaitForAddress (0x34) & SignalToAddress (0x35) */
+    uint64_t arb_va = HLE_GUEST_STACK_BASE + 0x6000ULL;
+    int32_t *arb_p = (int32_t *)(arena + arb_va);
+    *arb_p = 5;
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 0ULL; r[2] = 5ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xFA01ULL) return 34;
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 1ULL; r[2] = 5ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xFA01ULL || *arb_p != 5) return 35;
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 1ULL; r[2] = 10ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xEA01ULL || *arb_p != 4) return 36;
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 2ULL; r[2] = 3ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xFA01ULL) return 37;
+    memset(r, 0, sizeof(r)); r[0] = arb_va + 2ULL; r[1] = 2ULL; r[2] = 4ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xE601ULL) return 38;
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 9ULL; r[2] = 4ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xE401ULL) return 39;
+
+    /* Timed wait returns 0xEA01 */
+    *arb_p = 0;
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 0ULL; r[2] = 1ULL; r[3] = 2000000ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xEA01ULL) return 40;
+
+    *arb_p = 1;
+    WaitAddrArg wa = { arb_va, 0, 999ULL };
+    pthread_t wt;
+    if (pthread_create(&wt, NULL, wait_addr_thread, &wa) != 0) return 41;
+    while (!__atomic_load_n(&wa.entering, __ATOMIC_ACQUIRE)) {
+        uint64_t sr[8] = { 1000000ULL };
+        (void)hle_svc_dispatch(HLE_SVC_SLEEP_THREAD, sr);
+    }
+    {
+        uint64_t sr[8] = { 10000000ULL };
+        (void)hle_svc_dispatch(HLE_SVC_SLEEP_THREAD, sr);
+    }
+    memset(r, 0, sizeof(r));
+    r[0] = arb_va; r[1] = 2ULL; r[2] = 1ULL; r[3] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_SIGNAL_TO_ADDRESS, r) != 0ULL || *arb_p != 0) return 42;
+    pthread_join(wt, NULL);
+    if (wa.out_rc != 0ULL) return 43;
 
     munmap(arena, arena_sz);
     printf("DYNAMIC_ASLR_SVC_OK\n");

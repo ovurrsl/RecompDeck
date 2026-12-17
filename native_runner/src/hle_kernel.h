@@ -71,8 +71,12 @@ typedef enum {
     HLE_SVC_FLUSH_DATA_CACHE     = 0x2B,
     HLE_SVC_MAP_PHYSICAL_MEMORY  = 0x2C,
     HLE_SVC_UNMAP_PHYSICAL_MEMORY = 0x2D,
+    HLE_SVC_WAIT_FOR_ADDRESS     = 0x34,
+    HLE_SVC_SIGNAL_TO_ADDRESS    = 0x35,
     HLE_SVC_SYNCHRONIZE_PREEMPTION_STATE = 0x36,
-    HLE_SVC_CREATE_EVENT         = 0x45
+    HLE_SVC_CREATE_EVENT         = 0x45,
+    HLE_SVC_MAP_TRANSFER_MEMORY  = 0x51,
+    HLE_SVC_UNMAP_TRANSFER_MEMORY = 0x52
 } hle_svc_id_t;
 
 typedef enum {
@@ -146,7 +150,9 @@ typedef enum {
     HLE_HANDLE_PL_SHM           = 0x1049,
     HLE_HANDLE_NFP              = 0x104A,
     HLE_HANDLE_NFP_USER         = 0x104B,
-    HLE_HANDLE_NFP_EVENT        = 0x104C
+    HLE_HANDLE_NFP_EVENT        = 0x104C,
+    HLE_HANDLE_MM               = 0x104D,
+    HLE_HANDLE_STUB_SVC         = 0x104E
 } hle_handle_t;
 
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size);
