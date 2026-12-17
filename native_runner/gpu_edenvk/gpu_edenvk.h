@@ -75,6 +75,7 @@ typedef struct EdenVkContext {
 int edenvk_init_device(EdenVkContext *ctx);
 int edenvk_create_window_surface(EdenVkContext *ctx, const char *title, int width, int height);
 int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int width, int height);
+int edenvk_present_solid_color(EdenVkContext *ctx, float r, float g, float b);
 void edenvk_destroy_device(EdenVkContext *ctx);
 
 #ifdef __cplusplus

@@ -579,8 +579,136 @@ int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int wi
         edenvk_destroy_device(ctx);
         return -1;
     }
-    get_sc_imgs(ctx->device, ctx->vk_swapchain, &ctx->swapchain_image_count, NULL);
+    if (get_sc_imgs(ctx->device, ctx->vk_swapchain, &ctx->swapchain_image_count, NULL) != 0 ||
+        ctx->swapchain_image_count == 0) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
     return 0;
+}
+
+typedef int (*pfn_vkDeviceWaitIdle)(void *device);
+typedef int (*pfn_vkCreateCommandPool)(void *device, const void *ci, const void *alloc, void **pool);
+typedef void (*pfn_vkDestroyCommandPool)(void *device, void *pool, const void *alloc);
+typedef int (*pfn_vkAllocateCommandBuffers)(void *device, const void *ai, void **cbs);
+typedef int (*pfn_vkBeginCommandBuffer)(void *cb, const void *bi);
+typedef int (*pfn_vkEndCommandBuffer)(void *cb);
+typedef void (*pfn_vkCmdPipelineBarrier)(void *cb, uint32_t srcStage, uint32_t dstStage, uint32_t depFlags, uint32_t memCnt, const void *mems, uint32_t bufCnt, const void *bufs, uint32_t imgCnt, const void *imgs);
+typedef void (*pfn_vkCmdClearColorImage)(void *cb, void *image, uint32_t layout, const void *color, uint32_t rangeCnt, const void *ranges);
+typedef int (*pfn_vkCreateSemaphore)(void *device, const void *ci, const void *alloc, uint64_t *sem);
+typedef void (*pfn_vkDestroySemaphore)(void *device, uint64_t sem, const void *alloc);
+typedef int (*pfn_vkCreateFence)(void *device, const void *ci, const void *alloc, uint64_t *fence);
+typedef void (*pfn_vkDestroyFence)(void *device, uint64_t fence, const void *alloc);
+typedef int (*pfn_vkWaitForFences)(void *device, uint32_t cnt, const uint64_t *fences, uint32_t waitAll, uint64_t timeout);
+typedef int (*pfn_vkAcquireNextImageKHR)(void *device, void *sc, uint64_t timeout, uint64_t sem, uint64_t fence, uint32_t *idx);
+typedef int (*pfn_vkQueueSubmit)(void *queue, uint32_t cnt, const void *submits, uint64_t fence);
+typedef int (*pfn_vkQueuePresentKHR)(void *queue, const void *presentInfo);
+
+typedef struct EdenVkCmdPoolCI { uint32_t sType; const void *pNext; uint32_t flags; uint32_t queueFamilyIndex; } EdenVkCmdPoolCI;
+typedef struct EdenVkCmdBufAI { uint32_t sType; const void *pNext; void *commandPool; uint32_t level; uint32_t commandBufferCount; } EdenVkCmdBufAI;
+typedef struct EdenVkCmdBufBI { uint32_t sType; const void *pNext; uint32_t flags; const void *pInheritanceInfo; } EdenVkCmdBufBI;
+typedef struct EdenVkSemCI { uint32_t sType; const void *pNext; uint32_t flags; } EdenVkSemCI;
+typedef struct EdenVkFenceCI { uint32_t sType; const void *pNext; uint32_t flags; } EdenVkFenceCI;
+typedef struct EdenVkSubRange { uint32_t aspectMask; uint32_t baseMipLevel; uint32_t levelCount; uint32_t baseArrayLayer; uint32_t layerCount; } EdenVkSubRange;
+typedef struct EdenVkImgBarrier {
+    uint32_t sType; const void *pNext; uint32_t srcAccessMask; uint32_t dstAccessMask;
+    uint32_t oldLayout; uint32_t newLayout; uint32_t srcQueueFamilyIndex; uint32_t dstQueueFamilyIndex;
+    void *image; EdenVkSubRange subresourceRange;
+} EdenVkImgBarrier;
+typedef struct EdenVkSubmitInfo {
+    uint32_t sType; const void *pNext; uint32_t waitSemaphoreCount; const uint64_t *pWaitSemaphores;
+    const uint32_t *pWaitDstStageMask; uint32_t commandBufferCount; void * const *pCommandBuffers;
+    uint32_t signalSemaphoreCount; const uint64_t *pSignalSemaphores;
+} EdenVkSubmitInfo;
+typedef struct EdenVkPresentInfoKHR {
+    uint32_t sType; const void *pNext; uint32_t waitSemaphoreCount; const uint64_t *pWaitSemaphores;
+    uint32_t swapchainCount; void * const *pSwapchains; const uint32_t *pImageIndices; int *pResults;
+} EdenVkPresentInfoKHR;
+
+int edenvk_present_solid_color(EdenVkContext *ctx, float r, float g, float b) {
+    if (!ctx || !ctx->vk_lib || !ctx->instance || !ctx->device || !ctx->graphics_queue || !ctx->vk_swapchain) return -1;
+
+    pfn_vkGetInstanceProcAddr get_proc = NULL;
+    void *sym = dlsym(ctx->vk_lib, "vkGetInstanceProcAddr");
+    memcpy(&get_proc, &sym, sizeof(get_proc));
+    if (!get_proc) return -1;
+
+    pfn_vkGetDeviceProcAddr get_dp = NULL;
+    void *s_dp = get_proc(ctx->instance, "vkGetDeviceProcAddr");
+    memcpy(&get_dp, &s_dp, sizeof(get_dp));
+    if (!get_dp) return -1;
+
+    #define LOAD_DP(fn, name) fn = NULL; do { void *_s = get_dp(ctx->device, name); memcpy(&fn, &_s, sizeof(fn)); if (!fn) return -1; } while (0)
+    pfn_vkGetSwapchainImagesKHR get_sc_imgs; LOAD_DP(get_sc_imgs, "vkGetSwapchainImagesKHR");
+    pfn_vkCreateCommandPool create_pool;    LOAD_DP(create_pool, "vkCreateCommandPool");
+    pfn_vkDestroyCommandPool destroy_pool;  LOAD_DP(destroy_pool, "vkDestroyCommandPool");
+    pfn_vkAllocateCommandBuffers alloc_cbs; LOAD_DP(alloc_cbs, "vkAllocateCommandBuffers");
+    pfn_vkBeginCommandBuffer begin_cb;      LOAD_DP(begin_cb, "vkBeginCommandBuffer");
+    pfn_vkEndCommandBuffer end_cb;          LOAD_DP(end_cb, "vkEndCommandBuffer");
+    pfn_vkCmdPipelineBarrier cmd_bar;       LOAD_DP(cmd_bar, "vkCmdPipelineBarrier");
+    pfn_vkCmdClearColorImage cmd_clr;       LOAD_DP(cmd_clr, "vkCmdClearColorImage");
+    pfn_vkCreateSemaphore create_sem;       LOAD_DP(create_sem, "vkCreateSemaphore");
+    pfn_vkDestroySemaphore destroy_sem;     LOAD_DP(destroy_sem, "vkDestroySemaphore");
+    pfn_vkCreateFence create_fen;           LOAD_DP(create_fen, "vkCreateFence");
+    pfn_vkDestroyFence destroy_fen;         LOAD_DP(destroy_fen, "vkDestroyFence");
+    pfn_vkWaitForFences wait_fen;           LOAD_DP(wait_fen, "vkWaitForFences");
+    pfn_vkAcquireNextImageKHR acq_img;      LOAD_DP(acq_img, "vkAcquireNextImageKHR");
+    pfn_vkQueueSubmit q_submit;             LOAD_DP(q_submit, "vkQueueSubmit");
+    pfn_vkQueuePresentKHR q_present;        LOAD_DP(q_present, "vkQueuePresentKHR");
+    #undef LOAD_DP
+
+    void *imgs[8] = {0};
+    uint32_t img_cnt = ctx->swapchain_image_count > 8U ? 8U : ctx->swapchain_image_count;
+    if (img_cnt == 0 || get_sc_imgs(ctx->device, ctx->vk_swapchain, &img_cnt, imgs) < 0 || img_cnt == 0) return -1;
+
+    void *pool = NULL, *cb = NULL;
+    uint64_t sem_avail = 0, sem_done = 0, fence = 0;
+    EdenVkCmdPoolCI pci = {39u, NULL, 0u, ctx->graphics_queue_family};
+    if (create_pool(ctx->device, &pci, NULL, &pool) != 0) return -1;
+
+    int rc = -1;
+    EdenVkCmdBufAI cbai = {40u, NULL, pool, 0u, 1u};
+    EdenVkSemCI sci_s = {9u, NULL, 0u};
+    EdenVkFenceCI fci = {8u, NULL, 0u};
+    if (alloc_cbs(ctx->device, &cbai, &cb) != 0) goto cleanup;
+    if (create_sem(ctx->device, &sci_s, NULL, &sem_avail) != 0) goto cleanup;
+    if (create_sem(ctx->device, &sci_s, NULL, &sem_done) != 0) goto cleanup;
+    if (create_fen(ctx->device, &fci, NULL, &fence) != 0) goto cleanup;
+
+    uint32_t idx = 0;
+    if (acq_img(ctx->device, ctx->vk_swapchain, UINT64_MAX, sem_avail, 0ULL, &idx) < 0 || idx >= img_cnt) goto cleanup;
+
+    EdenVkCmdBufBI bi = {42u, NULL, 4u /* ONE_TIME_SUBMIT */, NULL};
+    if (begin_cb(cb, &bi) != 0) goto cleanup;
+
+    EdenVkSubRange rng = {1u /* COLOR */, 0u, 1u, 0u, 1u};
+    EdenVkImgBarrier b1 = {45u, NULL, 0u, 0x1000u /* TRANSFER_WRITE */, 0u /* UNDEFINED */, 7u /* TRANSFER_DST */, ~0u, ~0u, imgs[idx], rng};
+    cmd_bar(cb, 0x1u /* TOP_OF_PIPE */, 0x1000u /* TRANSFER */, 0u, 0u, NULL, 0u, NULL, 1u, &b1);
+
+    float rgba[4] = {r, g, b, 1.0f};
+    cmd_clr(cb, imgs[idx], 7u, rgba, 1u, &rng);
+
+    EdenVkImgBarrier b2 = {45u, NULL, 0x1000u, 0u, 7u, 1000001002u /* PRESENT_SRC_KHR */, ~0u, ~0u, imgs[idx], rng};
+    cmd_bar(cb, 0x1000u, 0x2000u /* BOTTOM_OF_PIPE */, 0u, 0u, NULL, 0u, NULL, 1u, &b2);
+
+    if (end_cb(cb) != 0) goto cleanup;
+
+    uint32_t wait_stage = 0x1000u; /* TRANSFER */
+    EdenVkSubmitInfo si = {4u, NULL, 1u, &sem_avail, &wait_stage, 1u, &cb, 1u, &sem_done};
+    if (q_submit(ctx->graphics_queue, 1u, &si, fence) != 0) goto cleanup;
+
+    EdenVkPresentInfoKHR pi = {1000001001u, NULL, 1u, &sem_done, 1u, &ctx->vk_swapchain, &idx, NULL};
+    if (q_present(ctx->graphics_queue, &pi) < 0) goto cleanup;
+
+    (void)wait_fen(ctx->device, 1u, &fence, 1u, UINT64_MAX);
+    rc = 0;
+
+cleanup:
+    if (fence) destroy_fen(ctx->device, fence, NULL);
+    if (sem_done) destroy_sem(ctx->device, sem_done, NULL);
+    if (sem_avail) destroy_sem(ctx->device, sem_avail, NULL);
+    if (pool) destroy_pool(ctx->device, pool, NULL);
+    return rc;
 }
 
 void edenvk_destroy_device(EdenVkContext *ctx) {
@@ -590,15 +718,21 @@ void edenvk_destroy_device(EdenVkContext *ctx) {
         void *sym = dlsym(ctx->vk_lib, "vkGetInstanceProcAddr");
         memcpy(&get_proc, &sym, sizeof(get_proc));
         if (get_proc) {
-            if (ctx->device && ctx->vk_swapchain) {
+            if (ctx->device) {
                 pfn_vkGetDeviceProcAddr get_dev_proc = NULL;
                 void *s_gdp = get_proc(ctx->instance, "vkGetDeviceProcAddr");
                 memcpy(&get_dev_proc, &s_gdp, sizeof(get_dev_proc));
                 if (get_dev_proc) {
-                    pfn_vkDestroySwapchainKHR destroy_sc = NULL;
-                    void *s_dsc = get_dev_proc(ctx->device, "vkDestroySwapchainKHR");
-                    memcpy(&destroy_sc, &s_dsc, sizeof(destroy_sc));
-                    if (destroy_sc) destroy_sc(ctx->device, ctx->vk_swapchain, NULL);
+                    pfn_vkDeviceWaitIdle wait_idle = NULL;
+                    void *s_wi = get_dev_proc(ctx->device, "vkDeviceWaitIdle");
+                    memcpy(&wait_idle, &s_wi, sizeof(wait_idle));
+                    if (wait_idle) (void)wait_idle(ctx->device);
+                    if (ctx->vk_swapchain) {
+                        pfn_vkDestroySwapchainKHR destroy_sc = NULL;
+                        void *s_dsc = get_dev_proc(ctx->device, "vkDestroySwapchainKHR");
+                        memcpy(&destroy_sc, &s_dsc, sizeof(destroy_sc));
+                        if (destroy_sc) destroy_sc(ctx->device, ctx->vk_swapchain, NULL);
+                    }
                 }
             }
             if (ctx->device) {
