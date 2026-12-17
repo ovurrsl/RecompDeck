@@ -1,31 +1,33 @@
 # RecompDeck — Plan ve Yapılacak İşler
 
-Son güncelleme: 16 Aralık 2026 (Europe/Istanbul)
+Son güncelleme: 17 Aralık 2026 (Europe/Istanbul)
 
-Bu dosya, projede tanımlı plan ve işlerin kalıcı takibi için kullanılır.
-Yeni bir iş tanımlandığında önce buraya işlenir; uygun işler için ayrıca
-GitHub'da issue açılır ve linki ilgili maddenin yanına eklenir.
+## GitHub sahipliği
+
+| Rol | Ne yapar |
+|-----|----------|
+| Antigravity / Cursor / CLI | Lokal dosya yazar; **push / gh ayar yok** |
+| **Grok** | Tek GitHub sahibi: push, PR, merge, repo ayarları |
+| Sen | “GitHub’a al”, “PR aç”, “merge et”, “ayarları kilitle” dersin |
+
+Depo: https://github.com/ovurrsl/RecompDeck (özel, `main` korumalı)
+
+Kurallar: `.cursor/rules/github-ownership.mdc` (alwaysApply)
 
 ## Tamamlananlar
 
-- [x] GitHub deposu `ovurrsl/RecompDeck` oluşturuldu (14 Aralık 2026, 18:29 Europe/Istanbul)
-- [x] İlk commit alındı: `e1a8f83` — "Initial commit" (16 Aralık 2026, 07:06 Europe/Istanbul); yalnızca `README.md` içerir
+- [x] GitHub deposu `ovurrsl/RecompDeck` (14 Aralık 2026)
+- [x] Bugbot + multi-model review düzeltmeleri (`3f4f621`)
+- [x] SDL3 / HID, HLE multithread, Vulkan–Maxwell GPU hattı, miniaudio (#6–#21)
+- [x] Deck canlı boot: `nninitStartup` → sdk/subsdk0/main `_init` (1040 ctor) → `nnMain` girişi
+- [x] Grok GitHub sahiplik modeli + `main` protection kilidi (17 Aralık 2026)
 
 ## Yapılacaklar
 
-> Bu bölümde henüz tanımlanmış bir iş yok. 16 Aralık 2026 itibarıyla repoda
-> (README dışında) bir plan, TODO veya roadmap dosyası bulunmuyor; GitHub'da
-> açık veya kapalı issue/PR da yok. İşler tanımlandıkça aşağıya, başlığı ve
-> mümkünse GitHub issue linkiyle birlikte eklenir.
+- [ ] `nnMain` sonrası Horizon servis / FS / GPU / input yolu (HLE boşlukları)
+- [ ] zig `-O0` UBSan: kalıcı `-fno-sanitize=undefined` (pipeline’da var; Deck `.so` yaması geçiciydi)
+- [ ] Tipc / CMIF / domain IPC tamamlanınca Grok ile PR
 
-_(Yeni işler tanımlandıkça bu liste doldurulacak.)_
+## Yeni iş ekleme
 
-## GitHub durumu (16 Aralık 2026'da kontrol edildi)
-
-- Depo: https://github.com/ovurrsl/RecompDeck (özel, varsayılan dal: `main`, Issues açık)
-- Açık/kapalı issue: yok · Açık/kapalı pull request: yok
-- Bu takip dosyası (`PLAN.md`) dalı: `cursor/github-takip-b216`
-
-## Yeni iş ekleme biçimi
-
-- [ ] <İş başlığı> — <kısa açıklama> (varsa GitHub issue linki)
+- [ ] \<İş başlığı\> — \<kısa açıklama\> (varsa issue/PR linki)
