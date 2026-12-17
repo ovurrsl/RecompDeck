@@ -661,3 +661,301 @@ int _start(void) {
 }
 """
         self.assertEqual(self._compile_and_run_nro(src), 0)
+
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck runtime test only")
+    def test_kernel_events_wait_signal_clear_and_oe_gpu_err_event_unit(self):
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _POSIX_C_SOURCE 200809L
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "hle_kernel.h"
+
+static uint8_t g_arena[0x2000];
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { 0x100ULL, 0x1800ULL },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+static uint32_t read_u32(const uint8_t *p) {
+    uint32_t v = 0; memcpy(&v, p, 4); return v;
+}
+static uint64_t read_u64(const uint8_t *p) {
+    uint64_t v = 0; memcpy(&v, p, 8); return v;
+}
+static void write_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void write_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+
+static void prep_cmif(uint8_t *tls, size_t sz, uint32_t cmd_id) {
+    memset(tls, 0, sz);
+    write_u32(tls + 0, 4u);
+    write_u32(tls + 4, 8u);
+    write_u32(tls + 16, 0x49434653u);
+    write_u32(tls + 24, cmd_id);
+}
+
+static void prep_domain(uint8_t *tls, size_t sz, uint32_t obj_id, uint32_t cmd_id) {
+    memset(tls, 0, sz);
+    write_u32(tls + 0, 4u);
+    write_u32(tls + 4, 12u);
+    tls[16] = 1u;
+    write_u32(tls + 20, obj_id);
+    write_u32(tls + 32, 0x49434653u);
+    write_u32(tls + 40, cmd_id);
+}
+
+static void *signal_later_thread(void *arg) {
+    uint32_t ev_handle = *(uint32_t *)arg;
+    struct timespec ts = { 0, 5000000L }; /* 5 ms */
+    nanosleep(&ts, NULL);
+    uint64_t regs[8] = { (uint64_t)ev_handle };
+    hle_svc_dispatch(HLE_SVC_SIGNAL_EVENT, regs);
+    return NULL;
+}
+
+static void *cancel_later_thread(void *arg) {
+    (void)arg;
+    struct timespec ts = { 0, 5000000L }; /* 5 ms */
+    nanosleep(&ts, NULL);
+    uint64_t regs[8] = { 0ULL };
+    hle_svc_dispatch(HLE_SVC_CANCEL_SYNC, regs);
+    return NULL;
+}
+
+int main(void) {
+    memset(g_arena, 0, sizeof(g_arena));
+    hle_kernel_init(g_arena, sizeof(g_arena));
+    uint8_t tls[256];
+
+    /* 1. appletOE domain -> GetApplicationFunctions::GetGpuErrorDetectedSystemEvent (130) & cmd 91 */
+    memset(tls, 0, sizeof(tls));
+    write_u32(tls + 0, 5u); write_u32(tls + 4, 8u);
+    write_u32(tls + 16, 0x49434653u); write_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0) return 1;
+
+    prep_domain(tls, sizeof(tls), 1u, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0) return 2;
+    uint32_t proxy_obj = read_u32(tls + 48);
+
+    prep_domain(tls, sizeof(tls), proxy_obj, 1u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0) return 3;
+    uint32_t self_obj = read_u32(tls + 48);
+
+    prep_domain(tls, sizeof(tls), proxy_obj, 20u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0) return 4;
+    uint32_t appf_obj = read_u32(tls + 48);
+
+    prep_domain(tls, sizeof(tls), self_obj, 91u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0) return 5;
+    if (read_u32(tls + 12) != HLE_HANDLE_OE_SUSPEND_EVENT) return 6;
+
+    prep_domain(tls, sizeof(tls), appf_obj, 130u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0) return 7;
+    uint32_t gpu_err_ev = read_u32(tls + 12);
+    if (gpu_err_ev != HLE_HANDLE_OE_GPU_ERR_EVENT) return 8;
+
+    /* 2. VI GetDisplayVsyncEvent (5202), AUDOUT RegisterBufferEvent (4), and FS_STORAGE GetSize (4) */
+    prep_cmif(tls, sizeof(tls), 5202u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_DISPLAY, tls, sizeof(tls)) != 0 ||
+        read_u32(tls + 12) != HLE_HANDLE_VI_VSYNC_EVENT) return 9;
+
+    prep_cmif(tls, sizeof(tls), 4u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_AUDOUT_DEV, tls, sizeof(tls)) != 0 ||
+        read_u32(tls + 12) != HLE_HANDLE_AUDOUT_EVENT) return 10;
+
+    const char *rom_root = getenv("RECOMP_TEST_ROMFS");
+    if (!rom_root) return 11;
+    hle_fs_set_romfs_root(rom_root);
+    memcpy(g_arena + 0x200u, "sample.bin\0", 11u);
+    prep_cmif(tls, sizeof(tls), 1u); /* SetPath */
+    write_u64(tls + 32, 0x200ULL);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_FS_STORAGE, tls, sizeof(tls)) != 0) return 12;
+    prep_cmif(tls, sizeof(tls), 4u); /* GetSize */
+    if (hle_ipc_handle_cmif(HLE_HANDLE_FS_STORAGE, tls, sizeof(tls)) != 0 ||
+        read_u64(tls + 32) != 19ULL) return 13;
+
+    /* 3. svcWaitSynchronization on unsignaled gpu_err_ev (timeout 0 and 2ms -> 0xEA01) */
+    write_u32(g_arena + 0x100u, gpu_err_ev);
+    uint64_t wregs[8];
+    memset(wregs, 0, sizeof(wregs));
+    wregs[1] = 0x100ULL; wregs[2] = 1ULL; wregs[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, wregs) != 0xEA01ULL || wregs[0] != 0xEA01ULL) return 14;
+
+    memset(wregs, 0, sizeof(wregs));
+    wregs[1] = 0x100ULL; wregs[2] = 1ULL; wregs[3] = 2000000ULL; /* 2ms */
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, wregs) != 0xEA01ULL || wregs[0] != 0xEA01ULL) return 15;
+
+    /* 4. SignalEvent wakes WaitSync (res=0, idx=0), ClearEvent/ResetSignal clears back to 0xEA01 */
+    uint64_t eregs[8] = { (uint64_t)gpu_err_ev };
+    hle_svc_dispatch(HLE_SVC_SIGNAL_EVENT, eregs);
+    memset(wregs, 0, sizeof(wregs));
+    wregs[1] = 0x100ULL; wregs[2] = 1ULL; wregs[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, wregs) != 0 || wregs[0] != 0 || wregs[1] != 0) return 16;
+
+    eregs[0] = (uint64_t)gpu_err_ev;
+    hle_svc_dispatch(HLE_SVC_CLEAR_EVENT, eregs);
+    memset(wregs, 0, sizeof(wregs));
+    wregs[1] = 0x100ULL; wregs[2] = 1ULL; wregs[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, wregs) != 0xEA01ULL) return 17;
+
+    /* 5. Multi-handle WaitSync [unsignaled, signaled_vsync_event] -> idx 1 */
+    write_u32(g_arena + 0x100u, gpu_err_ev);
+    write_u32(g_arena + 0x104u, HLE_HANDLE_VI_VSYNC_EVENT);
+    memset(wregs, 0, sizeof(wregs));
+    wregs[1] = 0x100ULL; wregs[2] = 2ULL; wregs[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, wregs) != 0 || wregs[0] != 0 || wregs[1] != 1ULL) return 18;
+
+    /* 6. Cross-thread infinite WaitSync (-1) woken by SignalEvent from worker thread */
+    pthread_t th;
+    if (pthread_create(&th, NULL, signal_later_thread, &gpu_err_ev) != 0) return 19;
+    memset(wregs, 0, sizeof(wregs));
+    wregs[1] = 0x100ULL; wregs[2] = 1ULL; wregs[3] = (uint64_t)(-1LL);
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, wregs) != 0 || wregs[0] != 0 || wregs[1] != 0) return 20;
+    pthread_join(th, NULL);
+
+    eregs[0] = (uint64_t)gpu_err_ev;
+    hle_svc_dispatch(HLE_SVC_RESET_SIGNAL, eregs);
+    memset(wregs, 0, sizeof(wregs));
+    wregs[1] = 0x100ULL; wregs[2] = 1ULL; wregs[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, wregs) != 0xEA01ULL) return 21;
+
+    /* 7. svcCancelSynchronization wakes infinite WaitSync (-1) with 0xEC01 */
+    pthread_t cth;
+    if (pthread_create(&cth, NULL, cancel_later_thread, NULL) != 0) return 22;
+    memset(wregs, 0, sizeof(wregs));
+    wregs[1] = 0x100ULL; wregs[2] = 1ULL; wregs[3] = (uint64_t)(-1LL);
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, wregs) != 0xEC01ULL || wregs[0] != 0xEC01ULL) return 23;
+    pthread_join(cth, NULL);
+
+    printf("KERNEL_EVENTS_UNIT_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            rom_dir = tdp / "romfs"
+            rom_dir.mkdir()
+            (rom_dir / "sample.bin").write_bytes(b"1234567890abcdef123")
+            c_file = tdp / "test_ev.c"
+            bin_file = tdp / "test_ev"
+            c_file.write_text(harness, encoding="utf-8")
+            cmd = [
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                f"-I{RUNNER_DIR / 'deck_hw'}",
+                f"-I{RUNNER_DIR / 'src'}",
+                str(c_file),
+                str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+                str(RUNNER_DIR / "src" / "hle_kernel.c"),
+                "-o", str(bin_file),
+            ]
+            subprocess.check_call(cmd)
+            env = dict(os.environ, RECOMP_TEST_ROMFS=str(rom_dir))
+            out = subprocess.check_output([str(bin_file)], env=env, text=True).strip()
+            self.assertIn("KERNEL_EVENTS_UNIT_OK", out)
+
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck E2E only")
+    def test_guest_nro_kernel_event_sync_and_gpu_err_event_e2e(self):
+        src = r"""
+typedef unsigned int u32;
+typedef unsigned long long u64;
+typedef long long s64;
+
+static inline u64 svc_connect_port(const char *name, u32 *out_handle) {
+    register u64 x0 __asm__("x0") = (u64)name;
+    register u64 x1 __asm__("x1");
+    __asm__ volatile("svc #0x1F" : "+r"(x0), "=r"(x1) : : "memory");
+    *out_handle = (u32)x1;
+    return x0;
+}
+
+static inline u64 svc_send_sync(u32 handle) {
+    register u64 x0 __asm__("x0") = (u64)handle;
+    __asm__ volatile("svc #0x21" : "+r"(x0) : : "memory");
+    return x0;
+}
+
+static inline u64 svc_wait_sync(u32 *out_idx, const u32 *handles, u32 count, s64 timeout_ns) {
+    register u64 x0 __asm__("x0") = 0;
+    register u64 x1 __asm__("x1") = (u64)handles;
+    register u64 x2 __asm__("x2") = (u64)count;
+    register u64 x3 __asm__("x3") = (u64)timeout_ns;
+    __asm__ volatile("svc #0x18" : "+r"(x0), "+r"(x1) : "r"(x2), "r"(x3) : "memory");
+    *out_idx = (u32)x1;
+    return x0;
+}
+
+static inline u64 svc_signal_event(u32 handle) {
+    register u64 x0 __asm__("x0") = (u64)handle;
+    __asm__ volatile("svc #0x11" : "+r"(x0) : : "memory");
+    return x0;
+}
+
+static inline u64 svc_reset_signal(u32 handle) {
+    register u64 x0 __asm__("x0") = (u64)handle;
+    __asm__ volatile("svc #0x17" : "+r"(x0) : : "memory");
+    return x0;
+}
+
+static void domain_req(volatile u32 *tls, u32 obj_id, u32 cmd_id) {
+    for (int i = 0; i < 20; i++) tls[i] = 0;
+    tls[0] = 4u;
+    tls[1] = 12u;
+    tls[4] = 1u;
+    tls[5] = obj_id;
+    tls[8] = 0x49434653u;
+    tls[10] = cmd_id;
+}
+
+int _start(void) {
+    volatile u32 *tls = (volatile u32 *)0x6FFE0000ULL;
+    u32 sm_h = 0;
+    if (svc_connect_port("sm:", &sm_h) != 0 || sm_h == 0) return 1;
+
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 0x10u; tls[1] = (1u << 31); tls[2] = 1u;
+    if (svc_send_sync(sm_h) != 0 || tls[2] != 0u) return 2;
+
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 0x11u; tls[1] = 2u;
+    const char oe[8] = {'a','p','p','l','e','t','O','E'};
+    volatile char *dst = (volatile char *)&tls[2];
+    for (int i = 0; i < 8; i++) dst[i] = oe[i];
+    if (svc_send_sync(sm_h) != 0 || tls[4] != 0u) return 3;
+    u32 oe_h = tls[3];
+
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 5u; tls[1] = 8u; tls[4] = 0x49434653u; tls[6] = 0u;
+    if (svc_send_sync(oe_h) != 0 || tls[8] != 1u) return 4;
+
+    domain_req(tls, 1u, 0u);
+    if (svc_send_sync(oe_h) != 0 || tls[4] != 1u) return 5;
+    u32 proxy_obj = tls[12];
+
+    domain_req(tls, proxy_obj, 20u);
+    if (svc_send_sync(oe_h) != 0 || tls[4] != 1u) return 6;
+    u32 appf_obj = tls[12];
+
+    domain_req(tls, appf_obj, 130u);
+    if (svc_send_sync(oe_h) != 0 || tls[8] != 0x4F434653u) return 7;
+    u32 ev = tls[3];
+    if (ev == 0u) return 8;
+
+    volatile u32 *handles = (volatile u32 *)0x1000000000ULL;
+    handles[0] = ev;
+    u32 idx = 99u;
+    if (svc_wait_sync(&idx, (const u32 *)handles, 1u, 0) != 0xEA01ULL) return 9;
+    if (svc_signal_event(ev) != 0) return 10;
+    if (svc_wait_sync(&idx, (const u32 *)handles, 1u, 0) != 0 || idx != 0u) return 11;
+    if (svc_reset_signal(ev) != 0) return 12;
+    if (svc_wait_sync(&idx, (const u32 *)handles, 1u, 0) != 0xEA01ULL) return 13;
+    return 0;
+}
+"""
+        self.assertEqual(self._compile_and_run_nro(src), 0)

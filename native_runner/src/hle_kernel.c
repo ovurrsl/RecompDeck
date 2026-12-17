@@ -14,13 +14,21 @@
 #include <unistd.h>
 
 #define HLE_MAX_THREADS            60
+#define HLE_MAX_EVENTS             32
 #define HLE_MAX_DOMAIN_SESSIONS    32
 #define HLE_MAX_DOMAIN_OBJECTS     128
 #define HLE_RESULT_TIMED_OUT       0xEA01ULL
+#define HLE_RESULT_CANCELLED       0xEC01ULL
 #define HLE_RESULT_INVALID_ADDR    0xF401ULL
 #define HLE_RESULT_INVALID_STATE   0xF201ULL
 #define HLE_RESULT_OUT_OF_RESOURCE 0xCE01ULL
 #define HLE_WAIT_MASK              0x40000000u
+
+typedef struct {
+    int active;
+    uint32_t handle;
+    int signaled;
+} HleEventSlot;
 
 typedef struct {
     uint32_t obj_id;
@@ -41,6 +49,7 @@ typedef struct {
     int joined;
     int closed;
     int has_pthread;
+    int sync_cancelled;
     uint32_t handle;
     uint32_t thread_id;
     uint64_t entry_pc;
@@ -78,12 +87,14 @@ static pthread_cond_t g_wait_cv;
 static pthread_cond_t g_arb_cv;
 
 static HleThreadSlot g_threads[HLE_MAX_THREADS];
+static HleEventSlot g_events[HLE_MAX_EVENTS];
 static __thread HleThreadSlot *g_cur_thread_slot = NULL;
 static hle_lookup_fn_t g_lookup_fn = NULL;
 static const void *g_host_api = NULL;
 static hle_gpu_submit_fn_t g_gpu_submit_fn = NULL;
 static hle_gpu_present_fn_t g_gpu_present_fn = NULL;
 static int g_shutting_down = 0;
+static int g_main_sync_cancelled = 0;
 static int g_ipc_trace = 0;
 static HleDomainSession g_domain_sessions[HLE_MAX_DOMAIN_SESSIONS];
 
@@ -152,6 +163,25 @@ void hle_threads_shutdown(void) {
     pthread_mutex_unlock(&g_arb_mtx);
 }
 
+static void hle_event_register_locked(uint32_t handle, int initial_signaled) {
+    if (handle == 0u) return;
+    HleEventSlot *free_slot = NULL;
+    for (size_t i = 0; i < HLE_MAX_EVENTS; i++) {
+        if (g_events[i].active && g_events[i].handle == handle) {
+            g_events[i].signaled = initial_signaled ? 1 : 0;
+            return;
+        }
+        if (!g_events[i].active && !free_slot) {
+            free_slot = &g_events[i];
+        }
+    }
+    if (free_slot) {
+        free_slot->active = 1;
+        free_slot->handle = handle;
+        free_slot->signaled = initial_signaled ? 1 : 0;
+    }
+}
+
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     pthread_once(&g_sync_once, hle_sync_init_once);
     hle_threads_shutdown();
@@ -169,7 +199,15 @@ void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     g_heap_size = 0;
     g_next_thread_handle = 0x2001u;
     g_fs_active_relpath[0] = '\0';
+    g_main_sync_cancelled = 0;
     memset(g_hid_shmem_fallback, 0, sizeof(g_hid_shmem_fallback));
+    memset(g_events, 0, sizeof(g_events));
+    hle_event_register_locked(HLE_HANDLE_OE_EVENT, 0);
+    hle_event_register_locked(HLE_HANDLE_OE_SUSPEND_EVENT, 0);
+    hle_event_register_locked(HLE_HANDLE_OE_GPU_ERR_EVENT, 0);
+    hle_event_register_locked(HLE_HANDLE_OE_LAUNCH_EVENT, 0);
+    hle_event_register_locked(HLE_HANDLE_VI_VSYNC_EVENT, 1);
+    hle_event_register_locked(HLE_HANDLE_AUDOUT_EVENT, 1);
     pthread_mutex_unlock(&g_sched_mtx);
 
     /* Never nest g_sched_mtx and g_ipc_mtx to preserve lock ordering. */
@@ -188,12 +226,32 @@ void hle_fs_set_romfs_root(const char *root_dir) {
     snprintf(g_romfs_root, sizeof(g_romfs_root), "%s", root_dir);
 }
 
-int64_t hle_fs_read_file(const char *rel_path, void *dst, uint64_t offset, size_t size) {
-    if (!g_romfs_root[0] || !rel_path || !dst || size == 0) return -1;
-    if (rel_path[0] == '/' || strstr(rel_path, "..") != NULL) return -1;
+static int hle_fs_build_path(const char *rel_path, char *full_path, size_t cap) {
+    if (!g_romfs_root[0] || !rel_path || !full_path || cap == 0u) return -1;
+    if (rel_path[0] == '/' || rel_path[0] == '\\' || strstr(rel_path, "..") != NULL) return -1;
+    int n = snprintf(full_path, cap, "%s/%s", g_romfs_root, rel_path);
+    if (n <= 0 || (size_t)n >= cap) return -1;
+    return 0;
+}
+
+static int64_t hle_fs_file_size(const char *rel_path) {
     char full_path[1024];
-    int n = snprintf(full_path, sizeof(full_path), "%s/%s", g_romfs_root, rel_path);
-    if (n <= 0 || (size_t)n >= sizeof(full_path)) return -1;
+    if (hle_fs_build_path(rel_path, full_path, sizeof(full_path)) != 0) return 0;
+    FILE *fp = fopen(full_path, "rb");
+    if (!fp) return 0;
+    int64_t sz = 0;
+    if (fseeko(fp, 0, SEEK_END) == 0) {
+        off_t pos = ftello(fp);
+        if (pos > 0) sz = (int64_t)pos;
+    }
+    fclose(fp);
+    return sz;
+}
+
+int64_t hle_fs_read_file(const char *rel_path, void *dst, uint64_t offset, size_t size) {
+    if (!dst || size == 0) return -1;
+    char full_path[1024];
+    if (hle_fs_build_path(rel_path, full_path, sizeof(full_path)) != 0) return -1;
     FILE *fp = fopen(full_path, "rb");
     if (!fp) return -1;
     if (fseeko(fp, (off_t)offset, SEEK_SET) != 0) {
@@ -520,12 +578,18 @@ static void hle_dispatch_cmif_command(
             *payload_sz = 8u;
         }
     } else if (handle == HLE_HANDLE_OE_SELF_CTRL) {
-        if (cmd_id == 9u || cmd_id == 91u) {
-            *out_copy_handle = HLE_HANDLE_OE_EVENT;
+        if (cmd_id == 9u) {
+            *out_copy_handle = HLE_HANDLE_OE_LAUNCH_EVENT;
+        } else if (cmd_id == 91u) {
+            *out_copy_handle = HLE_HANDLE_OE_SUSPEND_EVENT;
         } else if (cmd_id == 40u) {
             uint64_t layer_id = 1ULL;
             memcpy(payload, &layer_id, 8);
             *payload_sz = 8u;
+        } else if (cmd_id == 41u) {
+            uint64_t ids[2] = { 1ULL, 2ULL };
+            memcpy(payload, ids, 16);
+            *payload_sz = 16u;
         }
     } else if (handle == HLE_HANDLE_OE_WINDOW_CTRL && cmd_id == 1u) {
         uint64_t aruid = 1ULL;
@@ -552,6 +616,10 @@ static void hle_dispatch_cmif_command(
             };
             memcpy(payload, pseudo_id, 16);
             *payload_sz = 16u;
+        } else if (cmd_id == 130u) {
+            *out_copy_handle = HLE_HANDLE_OE_GPU_ERR_EVENT;
+        } else if (cmd_id == 131u || cmd_id == 140u) {
+            *out_copy_handle = HLE_HANDLE_OE_EVENT;
         }
     } else if (handle == HLE_HANDLE_APM && cmd_id == 0u) {
         *out_handle = HLE_HANDLE_APM_SESSION;
@@ -589,6 +657,8 @@ static void hle_dispatch_cmif_command(
         *out_handle = HLE_HANDLE_NIFM_REQ;
     } else if (handle == HLE_HANDLE_VI && cmd_id == 0u) {
         *out_handle = HLE_HANDLE_VI_DISPLAY;
+    } else if (handle == HLE_HANDLE_VI_DISPLAY && (cmd_id >= 100u && cmd_id <= 103u)) {
+        *out_handle = HLE_HANDLE_VI_DISPLAY;
     } else if (handle == HLE_HANDLE_VI_DISPLAY && (cmd_id == 1010u || cmd_id == 2020u || cmd_id == 2030u)) {
         uint64_t id_val = 1ULL; /* display_id=1 / layer_id=1 */
         memcpy(payload, &id_val, 8);
@@ -597,6 +667,8 @@ static void hle_dispatch_cmif_command(
         int32_t prc = g_gpu_present_fn ? g_gpu_present_fn(0u) : 0;
         memcpy(payload, &prc, 4);
         *payload_sz = 4u;
+    } else if (handle == HLE_HANDLE_VI_DISPLAY && cmd_id == 5202u) {
+        *out_copy_handle = HLE_HANDLE_VI_VSYNC_EVENT;
     } else if (handle == HLE_HANDLE_NVDRV && cmd_id == 0u) {
         uint32_t fd = 1u;
         memcpy(payload, &fd, 4);
@@ -616,7 +688,7 @@ static void hle_dispatch_cmif_command(
         int32_t z = 0;
         memcpy(payload, &z, 4);
         *payload_sz = 4u;
-    } else if (handle == HLE_HANDLE_FSP_SRV && (cmd_id == 18u || cmd_id == 200u)) {
+    } else if (handle == HLE_HANDLE_FSP_SRV && (cmd_id == 18u || cmd_id == 51u || cmd_id == 200u || cmd_id == 202u)) {
         *out_handle = HLE_HANDLE_FS_STORAGE;
     } else if (handle == HLE_HANDLE_FS_STORAGE && cmd_id == 1u && off + 24u <= tls_len) {
         uint64_t path_va = 0;
@@ -640,6 +712,11 @@ static void hle_dispatch_cmif_command(
         }
         memcpy(payload, &got, 8);
         *payload_sz = 8u;
+    } else if (handle == HLE_HANDLE_FS_STORAGE && cmd_id == 4u) {
+        int64_t fsz = hle_fs_file_size(g_fs_active_relpath);
+        uint64_t sz_val = (fsz > 0) ? (uint64_t)fsz : 0ULL;
+        memcpy(payload, &sz_val, 8);
+        *payload_sz = 8u;
     } else if (handle == HLE_HANDLE_AUDOUT && (cmd_id == 1u || cmd_id == 3u)) {
         uint32_t sr = 48000u, ch = 2u, fmt = 2u, st = 1u; /* 48kHz stereo PCM16 */
         *out_handle = HLE_HANDLE_AUDOUT_DEV;
@@ -648,6 +725,8 @@ static void hle_dispatch_cmif_command(
         memcpy(payload + 8, &fmt, 4);
         memcpy(payload + 12, &st, 4);
         *payload_sz = 16u;
+    } else if (handle == HLE_HANDLE_AUDOUT_DEV && cmd_id == 4u) {
+        *out_copy_handle = HLE_HANDLE_AUDOUT_EVENT;
     } else if (handle == HLE_HANDLE_AUDOUT_DEV && cmd_id == 3u && off + 32u <= tls_len) {
         uint64_t pcm_va = 0, frames = 0;
         memcpy(&pcm_va, tls_buf + off + 16u, 8);
@@ -1012,6 +1091,45 @@ static HleThreadSlot *hle_find_thread_slot_locked(uint32_t handle) {
         }
     }
     return NULL;
+}
+
+/* Caller must hold g_sched_mtx. */
+static HleEventSlot *hle_find_event_slot_locked(uint32_t handle) {
+    if (handle == 0u) return NULL;
+    for (size_t i = 0; i < HLE_MAX_EVENTS; i++) {
+        if (g_events[i].active && g_events[i].handle == handle) {
+            return &g_events[i];
+        }
+    }
+    return NULL;
+}
+
+/* Caller must hold g_sched_mtx. */
+static int hle_handle_is_ready_locked(uint32_t handle) {
+    HleThreadSlot *slot = hle_find_thread_slot_locked(handle);
+    if (slot) return slot->exited != 0;
+    HleEventSlot *ev = hle_find_event_slot_locked(handle);
+    if (ev) return ev->signaled != 0;
+    return 1;
+}
+
+static void hle_event_signal(uint32_t handle) {
+    pthread_mutex_lock(&g_sched_mtx);
+    HleEventSlot *ev = hle_find_event_slot_locked(handle);
+    if (ev) {
+        ev->signaled = 1;
+        pthread_cond_broadcast(&g_wait_cv);
+    }
+    pthread_mutex_unlock(&g_sched_mtx);
+}
+
+static void hle_event_clear(uint32_t handle) {
+    pthread_mutex_lock(&g_sched_mtx);
+    HleEventSlot *ev = hle_find_event_slot_locked(handle);
+    if (ev) {
+        ev->signaled = 0;
+    }
+    pthread_mutex_unlock(&g_sched_mtx);
 }
 
 uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
@@ -1380,6 +1498,15 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             }
             x[0] = 0;
             return 0;
+        case HLE_SVC_SIGNAL_EVENT:
+            hle_event_signal((uint32_t)x[0]);
+            x[0] = 0;
+            return 0;
+        case HLE_SVC_CLEAR_EVENT:
+        case HLE_SVC_RESET_SIGNAL:
+            hle_event_clear((uint32_t)x[0]);
+            x[0] = 0;
+            return 0;
         case HLE_SVC_GET_CUR_PROC:
             x[0] = 0;
             x[1] = HLE_HANDLE_PROCESS;
@@ -1444,8 +1571,7 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             for (;;) {
                 int32_t ready_idx = -1;
                 for (int32_t i = 0; i < count; i++) {
-                    HleThreadSlot *slot = hle_find_thread_slot_locked(handles[i]);
-                    if (!slot || slot->exited) {
+                    if (hle_handle_is_ready_locked(handles[i])) {
                         ready_idx = i;
                         break;
                     }
@@ -1455,6 +1581,14 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                     x[0] = 0;
                     x[1] = (uint64_t)ready_idx;
                     return 0;
+                }
+                if ((g_cur_thread_slot && g_cur_thread_slot->sync_cancelled) ||
+                    (!g_cur_thread_slot && g_main_sync_cancelled)) {
+                    if (g_cur_thread_slot) g_cur_thread_slot->sync_cancelled = 0;
+                    else g_main_sync_cancelled = 0;
+                    pthread_mutex_unlock(&g_sched_mtx);
+                    x[0] = HLE_RESULT_CANCELLED;
+                    return HLE_RESULT_CANCELLED;
                 }
                 if (timeout == 0 || __atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
                     int shutting = __atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE);
@@ -1469,14 +1603,19 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                     pthread_cond_wait(&g_wait_cv, &g_sched_mtx);
                 } else {
                     int rc = pthread_cond_timedwait(&g_wait_cv, &g_sched_mtx, &abs_ts);
-                    if (rc == ETIMEDOUT) {
+                    if (rc != 0) {
                         int32_t final_idx = -1;
                         for (int32_t i = 0; i < count; i++) {
-                            HleThreadSlot *slot = hle_find_thread_slot_locked(handles[i]);
-                            if (!slot || slot->exited) {
+                            if (hle_handle_is_ready_locked(handles[i])) {
                                 final_idx = i;
                                 break;
                             }
+                        }
+                        int cancelled = (g_cur_thread_slot && g_cur_thread_slot->sync_cancelled) ||
+                                        (!g_cur_thread_slot && g_main_sync_cancelled);
+                        if (cancelled) {
+                            if (g_cur_thread_slot) g_cur_thread_slot->sync_cancelled = 0;
+                            else g_main_sync_cancelled = 0;
                         }
                         int shutting = __atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE);
                         pthread_mutex_unlock(&g_sched_mtx);
@@ -1488,11 +1627,34 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                         if (shutting && g_cur_thread_slot != NULL) {
                             longjmp(g_cur_thread_slot->exit_jmp, 1);
                         }
+                        if (cancelled) {
+                            x[0] = HLE_RESULT_CANCELLED;
+                            return HLE_RESULT_CANCELLED;
+                        }
                         x[0] = HLE_RESULT_TIMED_OUT;
                         return HLE_RESULT_TIMED_OUT;
                     }
                 }
             }
+        }
+        case HLE_SVC_CANCEL_SYNC: {
+            uint32_t target_h = (uint32_t)x[0];
+            pthread_mutex_lock(&g_sched_mtx);
+            HleThreadSlot *ts = hle_find_thread_slot_locked(target_h);
+            if (ts) {
+                ts->sync_cancelled = 1;
+            } else {
+                g_main_sync_cancelled = 1;
+                if (target_h == 0u) {
+                    for (size_t i = 0; i < HLE_MAX_THREADS; i++) {
+                        if (g_threads[i].in_use) g_threads[i].sync_cancelled = 1;
+                    }
+                }
+            }
+            pthread_cond_broadcast(&g_wait_cv);
+            pthread_mutex_unlock(&g_sched_mtx);
+            x[0] = 0;
+            return 0;
         }
         case HLE_SVC_CONNECT_NAMED_PORT: {
             /* Real Horizon ABI passes name pointer in x1 (out_handle in x0); fall back to x0 for legacy tests. */
