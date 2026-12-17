@@ -8,6 +8,7 @@
 #include "../gpu_edenvk/gpu_edenvk.h"
 #include "../gpu_edenvk/edenvk_vma_sirit.h"
 #include "../gpu_edenvk/edenvk_maxwell_recomp.h"
+#include "../gpu_edenvk/edenvk_maxwell_gpu.h"
 #include "atomic_save.h"
 #include "blackbox_shm.h"
 #include "dual_unwinder.h"
@@ -148,14 +149,70 @@ static void host_hle_log(int level, const char *tag, const char *msg) {
     fprintf(stderr, "[HLE:%d][%s] %s\n", level, tag ? tag : "CORE", msg ? msg : "");
 }
 
+static uint8_t *g_runner_guest_base = NULL;
+static pthread_mutex_t g_guest_gpu_mtx = PTHREAD_MUTEX_INITIALIZER;
+static EdenVkContext g_guest_vk_ctx;
+static bool g_guest_vk_init_tried = false;
+static bool g_guest_vk_ready = false;
+static EdenVkMaxwellGpu *g_guest_maxwell_gpu = NULL;
+
+static bool host_guest_range_ok_cb(uint64_t addr, uint64_t len) {
+    return hle_is_guest_range_mapped(addr, len) != 0;
+}
+
+static EdenVkMaxwellGpu *host_ensure_guest_maxwell_gpu(void) {
+    if (g_guest_maxwell_gpu) {
+        return g_guest_maxwell_gpu;
+    }
+    if (g_guest_vk_init_tried || !g_runner_guest_base) {
+        return NULL;
+    }
+    g_guest_vk_init_tried = true;
+    if (edenvk_init_device(&g_guest_vk_ctx) == 0) {
+        g_guest_vk_ready = true;
+        g_guest_maxwell_gpu = edenvk_maxwell_gpu_create(
+            &g_guest_vk_ctx,
+            g_runner_guest_base,
+            GUEST_ARENA_SIZE,
+            host_guest_range_ok_cb
+        );
+    }
+    return g_guest_maxwell_gpu;
+}
+
+static void host_shutdown_guest_maxwell_gpu(void) {
+    pthread_mutex_lock(&g_guest_gpu_mtx);
+    if (g_guest_maxwell_gpu) {
+        edenvk_maxwell_gpu_destroy(g_guest_maxwell_gpu);
+        g_guest_maxwell_gpu = NULL;
+    }
+    if (g_guest_vk_ready) {
+        edenvk_destroy_device(&g_guest_vk_ctx);
+        g_guest_vk_ready = false;
+    }
+    g_guest_vk_init_tried = false;
+    g_runner_guest_base = NULL;
+    pthread_mutex_unlock(&g_guest_gpu_mtx);
+}
+
 static int host_nvn_submit_commands(const void *cmd_buf, size_t cmd_size) {
-    (void)cmd_buf;
-    (void)cmd_size;
-    return 0;
+    if (!cmd_buf || cmd_size == 0) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_guest_gpu_mtx);
+    EdenVkMaxwellGpu *gpu = host_ensure_guest_maxwell_gpu();
+    int rc = gpu ? edenvk_maxwell_gpu_submit(gpu, cmd_buf, cmd_size) : -1;
+    pthread_mutex_unlock(&g_guest_gpu_mtx);
+    return rc;
 }
 
 static int host_nvn_present_frame(uint32_t swapchain_idx) {
-    (void)swapchain_idx;
+    pthread_mutex_lock(&g_guest_gpu_mtx);
+    int rc = g_guest_maxwell_gpu ? edenvk_maxwell_gpu_present(g_guest_maxwell_gpu, swapchain_idx) : 0;
+    pthread_mutex_unlock(&g_guest_gpu_mtx);
+    if (rc != 0) {
+        return rc;
+    }
     return g_should_exit ? 1 : 0;
 }
 
@@ -325,6 +382,7 @@ int main(int argc, char **argv) {
     int present_test = 0;
     int gpu_compute_test = 0;
     int gpu_maxwell_test = 0;
+    int gpu_draw_test = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--run") == 0 && i + 1 < argc) {
@@ -339,16 +397,19 @@ int main(int argc, char **argv) {
             gpu_compute_test = 1;
         } else if (strcmp(argv[i], "--gpu-maxwell-test") == 0) {
             gpu_maxwell_test = 1;
+        } else if (strcmp(argv[i], "--gpu-draw-test") == 0) {
+            gpu_draw_test = 1;
         }
     }
 
-    if (gpu_compute_test || gpu_maxwell_test) {
+    if (gpu_compute_test || gpu_maxwell_test || gpu_draw_test) {
         EdenVkContext vctx;
         if (edenvk_init_device(&vctx) != 0) {
             return 1;
         }
-        int grc = gpu_maxwell_test ? edenvk_run_maxwell_recomp_selftest(&vctx)
-                                   : edenvk_run_vma_sirit_compute_selftest(&vctx);
+        int grc = gpu_draw_test ? edenvk_run_maxwell_draw_selftest(&vctx)
+                                : (gpu_maxwell_test ? edenvk_run_maxwell_recomp_selftest(&vctx)
+                                                    : edenvk_run_vma_sirit_compute_selftest(&vctx));
         edenvk_destroy_device(&vctx);
         return grc == 0 ? 0 : 1;
     }
@@ -592,6 +653,8 @@ int main(int argc, char **argv) {
         .snapshot_regs = dual_unwinder_snapshot_regs,
     };
     hle_set_thread_runtime((hle_lookup_fn_t)dlsym(handle, "recomp_lookup_fn"), &api);
+    g_runner_guest_base = guest_base;
+    hle_set_gpu_hooks(host_nvn_submit_commands, host_nvn_present_frame);
 
     dual_unwinder_install_handlers();
     blackbox_shm_init(getenv("RECOMPDECK_BLACKBOX_PATH"));
@@ -678,6 +741,8 @@ int main(int argc, char **argv) {
     }
     hle_threads_shutdown();
     hle_set_thread_runtime(NULL, NULL);
+    hle_set_gpu_hooks(NULL, NULL);
+    host_shutdown_guest_maxwell_gpu();
 
     if (ipc_thread_started) {
         uint64_t one = 1ULL;

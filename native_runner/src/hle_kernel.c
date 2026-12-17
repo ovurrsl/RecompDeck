@@ -66,6 +66,8 @@ static HleThreadSlot g_threads[HLE_MAX_THREADS];
 static __thread HleThreadSlot *g_cur_thread_slot = NULL;
 static hle_lookup_fn_t g_lookup_fn = NULL;
 static const void *g_host_api = NULL;
+static hle_gpu_submit_fn_t g_gpu_submit_fn = NULL;
+static hle_gpu_present_fn_t g_gpu_present_fn = NULL;
 static int g_shutting_down = 0;
 
 static HleWaiterNode *g_mtx_wait_head = NULL;
@@ -88,6 +90,13 @@ void hle_set_thread_runtime(hle_lookup_fn_t lookup_fn, const void *host_api) {
     g_lookup_fn = lookup_fn;
     g_host_api = host_api;
     pthread_mutex_unlock(&g_sched_mtx);
+}
+
+void hle_set_gpu_hooks(hle_gpu_submit_fn_t submit_fn, hle_gpu_present_fn_t present_fn) {
+    pthread_mutex_lock(&g_ipc_mtx);
+    g_gpu_submit_fn = submit_fn;
+    g_gpu_present_fn = present_fn;
+    pthread_mutex_unlock(&g_ipc_mtx);
 }
 
 void hle_threads_shutdown(void) {
@@ -197,6 +206,10 @@ static int hle_guest_range_ok(uint64_t addr, uint64_t len) {
         return 0;
     }
     return 0; /* fail closed: no window table linked — never deref PROT_NONE arena */
+}
+
+int hle_is_guest_range_mapped(uint64_t addr, uint64_t len) {
+    return hle_guest_range_ok(addr, len);
 }
 
 uint8_t *hle_get_hid_shared_mem(void) {
@@ -321,6 +334,29 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
         uint64_t id_val = 1ULL; /* display_id=1 / layer_id=1 */
         memcpy(payload, &id_val, 8);
         payload_sz = 8;
+    } else if (handle == HLE_HANDLE_VI_DISPLAY && cmd_id == 2031u) {
+        int32_t prc = g_gpu_present_fn ? g_gpu_present_fn(0u) : 0;
+        memcpy(payload, &prc, 4);
+        payload_sz = 4;
+    } else if (handle == HLE_HANDLE_NVDRV && cmd_id == 0u) {
+        uint32_t fd = 1u;
+        memcpy(payload, &fd, 4);
+        payload_sz = 4;
+    } else if (handle == HLE_HANDLE_NVDRV && cmd_id == 1u && off + 32u <= tls_len) {
+        uint64_t pb_va = 0, pb_sz = 0;
+        memcpy(&pb_va, tls_buf + off + 16u, 8);
+        memcpy(&pb_sz, tls_buf + off + 24u, 8);
+        int32_t grc = -1;
+        if (pb_sz > 0 && pb_sz <= (1ULL << 20) && (pb_sz & 3ULL) == 0 &&
+            hle_guest_range_ok(pb_va, pb_sz)) {
+            grc = g_gpu_submit_fn ? g_gpu_submit_fn(g_hle_guest_base + pb_va, (size_t)pb_sz) : 0;
+        }
+        memcpy(payload, &grc, 4);
+        payload_sz = 4;
+    } else if (handle == HLE_HANDLE_NVDRV && cmd_id == 2u) {
+        int32_t z = 0;
+        memcpy(payload, &z, 4);
+        payload_sz = 4;
     } else if (handle == HLE_HANDLE_FSP_SRV && (cmd_id == 18u || cmd_id == 200u)) {
         out_handle = HLE_HANDLE_FS_STORAGE;
     } else if (handle == HLE_HANDLE_FS_STORAGE && cmd_id == 1u && off + 24u <= tls_len) {

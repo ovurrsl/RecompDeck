@@ -201,6 +201,21 @@ int main(void) {
         self.assertEqual(res.returncode, 0, f"--gpu-maxwell-test failed: {combined}")
         self.assertIn("MAXWELL_SPIRV_RADV_OK", combined)
 
+    @unittest.skipIf(sys.platform == "win32", "Linux/SteamOS runtime probe only")
+    def test_maxwell_graphics_draw_radv_selftest(self):
+        runner = RUNNER_DIR / "deck-recomp-runner"
+        if not runner.is_file():
+            self.skipTest("deck-recomp-runner not built yet")
+        res = subprocess.run(
+            [str(runner), "--gpu-draw-test"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        combined = (res.stdout or "") + (res.stderr or "")
+        self.assertEqual(res.returncode, 0, f"--gpu-draw-test failed: {combined}")
+        self.assertIn("MAXWELL_DRAW_RADV_OK", combined)
+
 
 if __name__ == "__main__":
     unittest.main()
