@@ -126,6 +126,12 @@ void hle_nvdrv_reset(void) {
     pthread_mutex_unlock(&g_nv_mtx);
 }
 
+static uint16_t rd16(const uint8_t *p, size_t n, size_t off) {
+    uint16_t v = 0u;
+    if (off <= n && n - off >= 2u) memcpy(&v, p + off, 2);
+    return v;
+}
+
 static uint32_t rd32(const uint8_t *p, size_t n, size_t off) {
     uint32_t v = 0u;
     if (off <= n && n - off >= 4u) memcpy(&v, p + off, 4);
@@ -699,6 +705,39 @@ static uint32_t nv_ioctl_ctrl_gpu(uint32_t nr, uint8_t *buf, size_t sz, const Hl
         }
         return HLE_NV_OK;
     }
+    case 0x13u: { /* VSMS_MAPPING */
+        uint64_t gaddr = rd64(buf, sz, 0u);
+        size_t n = 0u;
+        if (xout_buf && xout_buf->size > 0ULL) {
+            n = (xout_buf->size > 65536ULL) ? 65536u : (size_t)xout_buf->size;
+        }
+        size_t fill_n = (n > 0u) ? n : 4u;
+        uint8_t stack_tbl[256];
+        uint8_t *heap_tbl = NULL;
+        uint8_t *tbl = stack_tbl;
+        if (fill_n > sizeof(stack_tbl)) {
+            heap_tbl = (uint8_t *)calloc(1u, fill_n);
+            if (!heap_tbl) return HLE_NV_ENOMEM;
+            tbl = heap_tbl;
+        } else {
+            memset(tbl, 0, fill_n);
+        }
+        size_t count = fill_n / 2u;
+        for (size_t i = 0; i < count; i++) {
+            tbl[i * 2u + 0u] = 0u;
+            tbl[i * 2u + 1u] = (uint8_t)i;
+        }
+        if (xout_buf && n > 0u) (void)hle_ipc_buf_write(xout_buf, tbl, n);
+        if (gaddr != 0ULL && hle_internal_guest_range_ok(gaddr, (uint64_t)fill_n)) {
+            memcpy(hle_internal_guest_base() + gaddr, tbl, fill_n);
+        }
+        free(heap_tbl);
+        return HLE_NV_OK;
+    }
+    case 0x14u: /* ZBC_GET_ACTIVE_SLOT_MASK */
+        wr32(buf, sz, 0u, 7u);
+        wr32(buf, sz, 4u, 1u);
+        return HLE_NV_OK;
     case 0x1Cu: {
         struct timespec ts;
         uint64_t ns = 0ULL;
@@ -816,8 +855,9 @@ static uint32_t nv_ioctl_as_gpu_locked(
         uint64_t gaddr = rd64(buf, sz, 0u);
         uint32_t req_sz = rd32(buf, sz, 8u);
         uint32_t entries = req_sz / 24u;
-        if (entries == 0u && xout_buf && xout_buf->size >= 24u) {
-            entries = (uint32_t)(xout_buf->size / 24u);
+        if (xout_buf) {
+            uint32_t xcap = (uint32_t)(xout_buf->size / 24u);
+            if (entries == 0u || xcap < entries) entries = xcap;
         }
         if (entries > 2u) entries = 2u;
 
@@ -839,7 +879,7 @@ static uint32_t nv_ioctl_as_gpu_locked(
                 memcpy(hle_internal_guest_base() + gaddr, out_regs, write_sz);
             }
         }
-        wr32(buf, sz, 8u, (uint32_t)write_sz);
+        wr32(buf, sz, 8u, 48u);
         return HLE_NV_OK;
     }
     case 0x09u: { /* INITIALIZE_EX */
@@ -856,10 +896,18 @@ static uint32_t nv_ioctl_as_gpu_locked(
         return HLE_NV_OK;
     }
     case 0x14u: { /* REMAP */
-        uint64_t pg = f->big_page ? f->big_page : HLE_NV_DEFAULT_BIG_PAGE;
+        uint64_t default_pg = f->big_page ? f->big_page : HLE_NV_DEFAULT_BIG_PAGE;
         size_t count = sz / 20u;
         for (size_t i = 0; i < count; i++) {
             size_t off = i * 20u;
+            uint16_t flags = rd16(buf, sz, off + 0u);
+            uint64_t pg = default_pg;
+            switch (flags & 0x7000u) {
+            case 0x1000u: pg = 0x1000ULL; break;
+            case 0x2000u: pg = 0x10000ULL; break;
+            case 0x4000u: pg = 0x20000ULL; break;
+            default: break;
+            }
             uint32_t mem_handle = rd32(buf, sz, off + 4u);
             uint64_t mem_off_pages = rd32(buf, sz, off + 8u);
             uint64_t as_off_pages = rd32(buf, sz, off + 12u);
@@ -975,6 +1023,7 @@ static uint32_t nv_ioctl_gpu_locked(
     switch (nr) {
     case 0x08u: /* SUBMIT_GPFIFO */
     case 0x1Bu: /* SUBMIT_GPFIFO_EX / KICKOFF_PB */
+    case 0x1Cu: /* SUBMIT_GPFIFO_EX retry */
         return nv_prepare_gpfifo_submit_locked(f, buf, sz, xin_buf, plan);
     case 0x09u: /* ALLOC_OBJ_CTX */
         wr64(buf, sz, 8u, (uint64_t)rd32(buf, sz, 0u));

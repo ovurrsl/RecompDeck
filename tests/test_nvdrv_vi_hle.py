@@ -221,7 +221,28 @@ int main(void) {
     if (get_u32(tls + 32) != 0u) return 9;
     if (get_u32(xout_p + 0) != 0x120u || get_u32(xout_p + 4) != 0xBu) return 10;
 
-    /* 2. INITIALIZE_EX + GET_VA_REGIONS (Ioctl3 xout_buf) + BIND_CHANNEL */
+    /* 1b. VSMS_MAPPING (0xC0084713) overwrites {0xC0, 0xC0} sentinel in xout_buf */
+    memset(in_p, 0, 16); memset(out_p, 0, 16);
+    xout_p[0] = 0u; xout_p[1] = 0u; xout_p[2] = 0xC0u; xout_p[3] = 0xC0u;
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 20) | (2u << 24));
+    put_u32(tls + 4, 10u);
+    encode_ab(tls + 8, in_va, 8ULL);
+    encode_ab(tls + 20, out_va, 8ULL);
+    encode_ab(tls + 32, xout_va, 4ULL);
+    put_u32(tls + 48, 0x49434653u);
+    put_u32(tls + 56, 12u); /* Ioctl3 */
+    put_u32(tls + 64, ctrl_gpu_fd);
+    put_u32(tls + 68, (3u << 30) | (8u << 16) | (0x47u << 8) | 0x13u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0 || get_u32(tls + 32) != 0u) return 54;
+    if (xout_p[0] != 0u || xout_p[1] != 0u || xout_p[2] != 0u || xout_p[3] != 1u) return 55;
+
+    /* 1c. ZBC_GET_ACTIVE_SLOT_MASK (0x80084714) */
+    memset(out_p, 0, 16);
+    if (nv_ioctl1(ctrl_gpu_fd, (2u << 30) | (8u << 16) | (0x47u << 8) | 0x14u, in_va, 8u, out_va, 8u) != 0) return 56;
+    if (get_u32(out_p + 0) != 7u || get_u32(out_p + 4) != 1u) return 57;
+
+    /* 2. INITIALIZE_EX + GET_VA_REGIONS (2-pass: Pass 1 buf+8==48 + Pass 2 Ioctl3) + BIND_CHANNEL */
     memset(in_p, 0, 64); memset(out_p, 0, 64);
     put_u32(in_p + 8, 0x20000u); /* big_page = 128 KiB */
     put_u64(in_p + 16, 0x200000000ULL);
@@ -233,20 +254,27 @@ int main(void) {
     put_u32(in_p + 0, gpu_fd);
     if (nv_ioctl1(as_fd, (1u << 30) | (4u << 16) | (0x41u << 8) | 0x01u, in_va, 4u, out_va, 4u) != 0) return 12;
 
+    /* Pass 1: 0xC0404108 with req_sz == 0 and no xout_buf must report 48 total bytes in buf+8 */
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    if (nv_ioctl1(as_fd, (3u << 30) | (64u << 16) | (0x41u << 8) | 0x08u, in_va, 64u, out_va, 64u) != 0) return 58;
+    if (get_u32(out_p + 8) != 48u) return 59;
+
+    /* Pass 2: 0xC0404108 Ioctl3 with req_sz == 48 and xout_buf (48B) */
     memset(in_p, 0, 64); memset(out_p, 0, 64); memset(xout_p, 0, 64);
     put_u32(in_p + 8, 48u);
     memset(tls, 0, sizeof(tls));
     put_u32(tls + 0, 4u | (1u << 20) | (2u << 24));
     put_u32(tls + 4, 10u);
-    encode_ab(tls + 8, in_va, 16ULL);
-    encode_ab(tls + 20, out_va, 16ULL);
+    encode_ab(tls + 8, in_va, 64ULL);
+    encode_ab(tls + 20, out_va, 64ULL);
     encode_ab(tls + 32, xout_va, 48ULL);
     put_u32(tls + 48, 0x49434653u);
     put_u32(tls + 56, 12u);
     put_u32(tls + 64, as_fd);
-    put_u32(tls + 68, (3u << 30) | (16u << 16) | (0x41u << 8) | 0x08u);
+    put_u32(tls + 68, (3u << 30) | (64u << 16) | (0x41u << 8) | 0x08u);
     if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0 || get_u32(tls + 32) != 0u) return 13;
     if (get_u32(out_p + 8) != 48u || get_u64(xout_p + 0) != 0x200000000ULL ||
+        get_u32(xout_p + 8) != 0x1000u ||
         get_u64(xout_p + 24) != 0x800000000ULL || get_u32(xout_p + 32) != 0x20000u) return 14;
 
     /* 3. Big-page ALLOC_SPACE + Fixed MAP_BUFFER_EX inside reservation + buffer_offset + GMMU resolve */
@@ -302,6 +330,39 @@ int main(void) {
     if (hle_nvdrv_resolve_gpu_va(0x1000000000ULL + 0x400ULL, &resolved_cpu, &avail) != 0) return 26;
     if (resolved_cpu != buf_va + 0x20400ULL || avail != 0x1FC00ULL) return 27;
 
+    /* 3b. REMAP (0xC0144114) per-op page size decoding: 4K (0x1000|0x4), 64K (0x2000), 128K (0x4000) */
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, 0x40000u);
+    if (nv_ioctl1(nvmap_fd, (3u << 30) | (8u << 16) | (0x01u << 8) | 0x01u, in_va, 8u, out_va, 8u) != 0) return 60;
+    uint32_t nvm_remap = get_u32(out_p + 4);
+    memset(in_p, 0, 64);
+    put_u32(in_p + 0, nvm_remap); put_u32(in_p + 12, 0x1000u); put_u64(in_p + 24, buf_va + 0x60000ULL);
+    if (nv_ioctl1(nvmap_fd, (3u << 30) | (32u << 16) | (0x01u << 8) | 0x04u, in_va, 32u, out_va, 32u) != 0) return 61;
+
+    /* 4 KiB op (flags = 0x1004, sparse bit preserved): 2 pages = 0x2000 at 0x210000000 */
+    memset(in_p, 0, 64);
+    put_u32(in_p + 0, 0x1004u);
+    put_u32(in_p + 4, nvm_remap); put_u32(in_p + 8, 0u); put_u32(in_p + 12, 0x210000u); put_u32(in_p + 16, 2u);
+    if (nv_ioctl1(as_fd, (3u << 30) | (20u << 16) | (0x41u << 8) | 0x14u, in_va, 20u, out_va, 20u) != 0) return 62;
+    if (hle_nvdrv_resolve_gpu_va(0x210000000ULL + 0x100ULL, &resolved_cpu, &avail) != 0) return 63;
+    if (resolved_cpu != buf_va + 0x60100ULL || avail != 0x1F00ULL) return 64;
+
+    /* 64 KiB op (flags = 0x2000): 1 page = 0x10000 at 0x220000000, mem_off_pages = 1 (0x10000) */
+    memset(in_p, 0, 64);
+    put_u32(in_p + 0, 0x2000u);
+    put_u32(in_p + 4, nvm_remap); put_u32(in_p + 8, 1u); put_u32(in_p + 12, 0x22000u); put_u32(in_p + 16, 1u);
+    if (nv_ioctl1(as_fd, (3u << 30) | (20u << 16) | (0x41u << 8) | 0x14u, in_va, 20u, out_va, 20u) != 0) return 65;
+    if (hle_nvdrv_resolve_gpu_va(0x220000000ULL + 0x200ULL, &resolved_cpu, &avail) != 0) return 66;
+    if (resolved_cpu != buf_va + 0x70200ULL || avail != 0xFE00ULL) return 67;
+
+    /* 128 KiB op (flags = 0x4000): 1 page = 0x20000 at 0x240000000, mem_off_pages = 1 (0x20000) */
+    memset(in_p, 0, 64);
+    put_u32(in_p + 0, 0x4000u);
+    put_u32(in_p + 4, nvm_remap); put_u32(in_p + 8, 1u); put_u32(in_p + 12, 0x12000u); put_u32(in_p + 16, 1u);
+    if (nv_ioctl1(as_fd, (3u << 30) | (20u << 16) | (0x41u << 8) | 0x14u, in_va, 20u, out_va, 20u) != 0) return 68;
+    if (hle_nvdrv_resolve_gpu_va(0x240000000ULL + 0x300ULL, &resolved_cpu, &avail) != 0) return 69;
+    if (resolved_cpu != buf_va + 0x80300ULL || avail != 0x1FD00ULL) return 70;
+
     /* 4. >256 maps capacity test (map 400 small nvmap objects) */
     for (uint32_t k = 0; k < 400u; k++) {
         memset(in_p, 0, 64); memset(out_p, 0, 64);
@@ -351,11 +412,33 @@ int main(void) {
     if (g_last_last_entry != ((reserved_va + 0x20000ULL) | ((uint64_t)(4u + n_ents - 1u) << 42))) return 36;
     if (get_u32(out_p + 16) != sp_id || get_u32(out_p + 20) != 1u) return 37;
 
+    /* 5b. SUBMIT_GPFIFO_EX retry (0xC018481C) via Ioctl2 */
+    put_u64(xin_p, (reserved_va + 0x20000ULL) | (99ULL << 42));
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 8, 1u);
+    put_u32(in_p + 12, 2u); /* FenceIncrement */
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (2u << 16) | (2u << 20) | (1u << 24));
+    put_u32(tls + 4, 10u);
+    encode_x(tls + 8, 0ULL, 0ULL, 0u);
+    encode_x(tls + 16, xin_va, 8ULL, 1u);
+    encode_ab(tls + 24, in_va, 24ULL);
+    encode_ab(tls + 36, 0ULL, 0ULL);
+    encode_ab(tls + 48, out_va, 24ULL);
+    put_u32(tls + 64, 0x49434653u);
+    put_u32(tls + 72, 11u); /* Ioctl2 */
+    put_u32(tls + 80, gpu_fd);
+    put_u32(tls + 84, (3u << 30) | (24u << 16) | (0x48u << 8) | 0x1Cu);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0 || get_u32(tls + 32) != 0u) return 71;
+    if (g_submit_calls != 2 || g_last_submit_bytes != 8u) return 72;
+    if (g_last_first_entry != ((reserved_va + 0x20000ULL) | (99ULL << 42))) return 73;
+    if (get_u32(out_p + 16) != sp_id || get_u32(out_p + 20) != 2u) return 74;
+
     /* 6. nvhost-ctrl syncpoint counters & QueryEvent distinct handles */
     memset(in_p, 0, 64); memset(out_p, 0, 64);
     put_u32(in_p + 0, sp_id);
     if (nv_ioctl1(ctrl_fd, (3u << 30) | (8u << 16) | (0x00u << 8) | 0x14u, in_va, 8u, out_va, 8u) != 0) return 38;
-    if (get_u32(out_p + 4) != 1u) return 39;
+    if (get_u32(out_p + 4) != 2u) return 39;
 
     memset(tls, 0, sizeof(tls));
     put_u32(tls + 0, 4u); put_u32(tls + 4, 10u);
