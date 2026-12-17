@@ -146,7 +146,7 @@ int main(void) {
             bin_file = tdp / "probe"
             c_file.write_text("#include <stdlib.h>\n" + harness, encoding="utf-8")
             cmd = [
-                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
                 f"-I{RUNNER_DIR / 'gpu_edenvk'}",
                 f"-I{RUNNER_DIR / 'deck_hw'}",
                 f"-I{RUNNER_DIR / 'src'}",

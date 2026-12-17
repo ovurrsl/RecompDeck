@@ -572,6 +572,7 @@ int main(int argc, char **argv) {
         .flush_saves = host_flush_saves,
         .snapshot_regs = dual_unwinder_snapshot_regs,
     };
+    hle_set_thread_runtime((hle_lookup_fn_t)dlsym(handle, "recomp_lookup_fn"), &api);
 
     dual_unwinder_install_handlers();
     blackbox_shm_init(getenv("RECOMPDECK_BLACKBOX_PATH"));
@@ -656,6 +657,8 @@ int main(int argc, char **argv) {
             rc = entry(&api);
         }
     }
+    hle_threads_shutdown();
+    hle_set_thread_runtime(NULL, NULL);
 
     if (ipc_thread_started) {
         uint64_t one = 1ULL;
