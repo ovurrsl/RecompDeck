@@ -43,6 +43,7 @@ typedef enum {
     HLE_SVC_SIGNAL_PROCESS_WIDE_KEY      = 0x1D,
     HLE_SVC_CONNECT_NAMED_PORT   = 0x1F,
     HLE_SVC_SEND_SYNC_REQUEST    = 0x21,
+    HLE_SVC_GET_THREAD_ID        = 0x25,
     HLE_SVC_BREAK                = 0x26,
     HLE_SVC_OUTPUT_DEBUG_STRING  = 0x27,
     HLE_SVC_GET_INFO             = 0x29
@@ -82,6 +83,12 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len);
 /* RomFS host file bridge (rejects '..' traversal). */
 void hle_fs_set_romfs_root(const char *root_dir);
 int64_t hle_fs_read_file(const char *rel_path, void *dst, uint64_t offset, size_t size);
+
+/* Host-internal thread runtime hooks for guest svcCreateThread / svcStartThread. */
+typedef uint64_t (*hle_guest_fn_t)(const void *api, uint64_t *caller_x, uint64_t sp);
+typedef hle_guest_fn_t (*hle_lookup_fn_t)(uint64_t pc);
+void hle_set_thread_runtime(hle_lookup_fn_t lookup_fn, const void *host_api);
+void hle_threads_shutdown(void);
 
 #ifdef __cplusplus
 }

@@ -353,6 +353,328 @@ int _start(void) {
             rc = asyncio.run(_run())
             self.assertEqual(rc, 108)
 
+    def _run_aarch64_nro(self, src: str) -> int:
+        from tools.nrotest.build_nro import BASE, build
+
+        img = load_nro(build(src, "-O1"), BASE)
+        lifted = lift_arm64_text_to_c(img.code, BASE + 0x80, extra_starts=find_code_pointers(img))
+        joined = "\n".join(lifted.c_functions)
+        unh = re.findall(r"unhandled a64 0x\w+ @ 0x\w+", joined)
+        self.assertEqual(unh, [], f"Unexpected unhandled instructions: {unh}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "img.bin").write_bytes(bytes(img.image))
+            chunks = partition_functions_to_chunks(lifted.c_functions, root / "chunks")
+            so = asyncio.run(
+                compile_chunks_to_shared_lib(
+                    chunk_files=chunks,
+                    cache_dir=root / "cache",
+                    output_so=root / "libgame.so",
+                    include_dir=INC,
+                )
+            )
+            env = dict(
+                os.environ,
+                RECOMPDECK_SOCK_PATH=str(root / "s.sock"),
+                RECOMPDECK_BLACKBOX_PATH=str(root / "bb"),
+            )
+
+            async def _run():
+                proc = await asyncio.create_subprocess_exec(
+                    str(RUNNER),
+                    "--lib",
+                    str(so),
+                    "--load",
+                    f"{root / 'img.bin'}@{BASE:X}",
+                    env=env,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await asyncio.wait_for(proc.communicate(), 15)
+                return proc.returncode
+
+            return asyncio.run(_run())
+
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck E2E only")
+    def test_svc_multithread_mutex_arbitration_e2e(self):
+        src = r"""
+typedef unsigned int u32;
+typedef unsigned long long u64;
+
+typedef struct {
+    volatile u32 mtx;
+    volatile u32 counter;
+} SharedState;
+
+#define SHARED ((SharedState *)0x1000000000ULL)
+
+static inline u64 svc_create_thread(u32 *out, u64 entry, u64 arg, u64 stack_top) {
+    register u64 x0 __asm__("x0") = 0;
+    register u64 x1 __asm__("x1") = entry;
+    register u64 x2 __asm__("x2") = arg;
+    register u64 x3 __asm__("x3") = stack_top;
+    register u64 x4 __asm__("x4") = 0x2C;
+    register u64 x5 __asm__("x5") = 0;
+    __asm__ volatile("svc #0x08" : "+r"(x0), "+r"(x1) : "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+    *out = (u32)x1;
+    return x0;
+}
+
+static inline u64 svc_start_thread(u32 handle) {
+    register u64 x0 __asm__("x0") = handle;
+    __asm__ volatile("svc #0x09" : "+r"(x0) : : "memory");
+    return x0;
+}
+
+__attribute__((noinline))
+static void nested_exit_thread(void) {
+    __asm__ volatile("svc #0x0A" : : : "memory");
+}
+
+static inline u64 svc_close_handle(u32 handle) {
+    register u64 x0 __asm__("x0") = handle;
+    __asm__ volatile("svc #0x16" : "+r"(x0) : : "memory");
+    return x0;
+}
+
+static inline u64 svc_wait_sync(u32 *out_idx, const u32 *handles, int count, long long timeout) {
+    register u64 x0 __asm__("x0") = 0;
+    register u64 x1 __asm__("x1") = (u64)handles;
+    register u64 x2 __asm__("x2") = (u64)(long long)count;
+    register u64 x3 __asm__("x3") = (u64)timeout;
+    __asm__ volatile("svc #0x18" : "+r"(x0), "+r"(x1) : "r"(x2), "r"(x3) : "memory");
+    *out_idx = (u32)x1;
+    return x0;
+}
+
+static inline u32 svc_get_cur_thread_id(void) {
+    register u64 x0 __asm__("x0") = 0;
+    register u64 x1 __asm__("x1") = 0xFFFF8000ULL;
+    __asm__ volatile("svc #0x25" : "+r"(x0), "+r"(x1) : : "memory");
+    return (u32)x1;
+}
+
+static inline void svc_arb_lock(u32 owner, volatile u32 *mtx, u32 self_tag) {
+    register u64 x0 __asm__("x0") = owner;
+    register u64 x1 __asm__("x1") = (u64)mtx;
+    register u64 x2 __asm__("x2") = self_tag;
+    __asm__ volatile("svc #0x1A" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+}
+
+static inline void svc_arb_unlock(volatile u32 *mtx) {
+    register u64 x0 __asm__("x0") = (u64)mtx;
+    __asm__ volatile("svc #0x1B" : "+r"(x0) : : "memory");
+}
+
+static void mtx_lock(volatile u32 *mtx, u32 self_tag) {
+    for (;;) {
+        u32 exp = 0;
+        if (__atomic_compare_exchange_n((u32 *)mtx, &exp, self_tag, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            return;
+        }
+        svc_arb_lock(exp, mtx, self_tag);
+        if ((__atomic_load_n((u32 *)mtx, __ATOMIC_SEQ_CST) & ~0x40000000u) == self_tag) {
+            return;
+        }
+    }
+}
+
+static void mtx_unlock(volatile u32 *mtx, u32 self_tag) {
+    u32 exp = self_tag;
+    if (!__atomic_compare_exchange_n((u32 *)mtx, &exp, 0u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        svc_arb_unlock(mtx);
+    }
+}
+
+__attribute__((noinline, used))
+static void worker_main(u64 arg) {
+    (void)arg;
+    u32 tid = svc_get_cur_thread_id();
+    for (int i = 0; i < 1000; i++) {
+        mtx_lock(&SHARED->mtx, tid);
+        SHARED->counter = SHARED->counter + 1u;
+        mtx_unlock(&SHARED->mtx, tid);
+    }
+    nested_exit_thread();
+}
+
+static void (* volatile g_worker_entry)(u64) = worker_main;
+
+__attribute__((section(".text.start")))
+int _start(void) {
+    SHARED->mtx = 0;
+    SHARED->counter = 0;
+    u32 th[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 4; i++) {
+        u64 stack_top = 0x1000100000ULL + (u64)(i + 1) * 0x10000ULL;
+        if (svc_create_thread(&th[i], (u64)g_worker_entry, (u64)i, stack_top) != 0 || th[i] == 0) {
+            return 1;
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        if (svc_start_thread(th[i]) != 0) return 2;
+    }
+    for (int i = 0; i < 4; i++) {
+        u32 idx = 99;
+        if (svc_wait_sync(&idx, &th[i], 1, -1LL) != 0 || idx != 0) return 3;
+        if (svc_close_handle(th[i]) != 0) return 4;
+    }
+    if (SHARED->counter != 4000u) return 5;
+    return 42;
+}
+"""
+        self.assertEqual(self._run_aarch64_nro(src), 42)
+
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck E2E only")
+    def test_svc_condvar_process_wide_key_e2e(self):
+        src = r"""
+typedef unsigned int u32;
+typedef unsigned long long u64;
+
+typedef struct {
+    volatile u32 mtx;
+    volatile u32 cv;
+    volatile u32 ready;
+    volatile u32 shared_val;
+} SyncState;
+
+#define STATE ((SyncState *)0x1000000000ULL)
+
+static inline u64 svc_create_thread(u32 *out, u64 entry, u64 arg, u64 stack_top) {
+    register u64 x0 __asm__("x0") = 0;
+    register u64 x1 __asm__("x1") = entry;
+    register u64 x2 __asm__("x2") = arg;
+    register u64 x3 __asm__("x3") = stack_top;
+    register u64 x4 __asm__("x4") = 0x2C;
+    register u64 x5 __asm__("x5") = 0;
+    __asm__ volatile("svc #0x08" : "+r"(x0), "+r"(x1) : "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+    *out = (u32)x1;
+    return x0;
+}
+
+static inline u64 svc_start_thread(u32 handle) {
+    register u64 x0 __asm__("x0") = handle;
+    __asm__ volatile("svc #0x09" : "+r"(x0) : : "memory");
+    return x0;
+}
+
+static inline void svc_sleep_thread(u64 ns) {
+    register u64 x0 __asm__("x0") = ns;
+    __asm__ volatile("svc #0x0B" : "+r"(x0) : : "memory");
+}
+
+static inline u64 svc_wait_sync(u32 *out_idx, const u32 *handles, int count, long long timeout) {
+    register u64 x0 __asm__("x0") = 0;
+    register u64 x1 __asm__("x1") = (u64)handles;
+    register u64 x2 __asm__("x2") = (u64)(long long)count;
+    register u64 x3 __asm__("x3") = (u64)timeout;
+    __asm__ volatile("svc #0x18" : "+r"(x0), "+r"(x1) : "r"(x2), "r"(x3) : "memory");
+    *out_idx = (u32)x1;
+    return x0;
+}
+
+static inline u32 svc_get_cur_thread_id(void) {
+    register u64 x0 __asm__("x0") = 0;
+    register u64 x1 __asm__("x1") = 0xFFFF8000ULL;
+    __asm__ volatile("svc #0x25" : "+r"(x0), "+r"(x1) : : "memory");
+    return (u32)x1;
+}
+
+static inline void svc_arb_lock(u32 owner, volatile u32 *mtx, u32 self_tag) {
+    register u64 x0 __asm__("x0") = owner;
+    register u64 x1 __asm__("x1") = (u64)mtx;
+    register u64 x2 __asm__("x2") = self_tag;
+    __asm__ volatile("svc #0x1A" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+}
+
+static inline void svc_arb_unlock(volatile u32 *mtx) {
+    register u64 x0 __asm__("x0") = (u64)mtx;
+    __asm__ volatile("svc #0x1B" : "+r"(x0) : : "memory");
+}
+
+static inline u64 svc_wait_cv(volatile u32 *mtx, volatile u32 *cv, u32 self_tag, long long timeout) {
+    register u64 x0 __asm__("x0") = (u64)mtx;
+    register u64 x1 __asm__("x1") = (u64)cv;
+    register u64 x2 __asm__("x2") = self_tag;
+    register u64 x3 __asm__("x3") = (u64)timeout;
+    __asm__ volatile("svc #0x1C" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
+    return x0;
+}
+
+static inline void svc_signal_cv(volatile u32 *cv, int count) {
+    register u64 x0 __asm__("x0") = (u64)cv;
+    register u64 x1 __asm__("x1") = (u64)(long long)count;
+    __asm__ volatile("svc #0x1D" : "+r"(x0) : "r"(x1) : "memory");
+}
+
+static void mtx_lock(volatile u32 *mtx, u32 self_tag) {
+    for (;;) {
+        u32 exp = 0;
+        if (__atomic_compare_exchange_n((u32 *)mtx, &exp, self_tag, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            return;
+        }
+        svc_arb_lock(exp, mtx, self_tag);
+        if ((__atomic_load_n((u32 *)mtx, __ATOMIC_SEQ_CST) & ~0x40000000u) == self_tag) {
+            return;
+        }
+    }
+}
+
+static void mtx_unlock(volatile u32 *mtx, u32 self_tag) {
+    u32 exp = self_tag;
+    if (!__atomic_compare_exchange_n((u32 *)mtx, &exp, 0u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        svc_arb_unlock(mtx);
+    }
+}
+
+__attribute__((noinline, used))
+static void producer_main(u64 arg) {
+    (void)arg;
+    svc_sleep_thread(10000000ULL);
+    u32 tid = svc_get_cur_thread_id();
+    mtx_lock(&STATE->mtx, tid);
+    STATE->shared_val = 77u;
+    STATE->ready = 1u;
+    mtx_unlock(&STATE->mtx, tid);
+    svc_signal_cv(&STATE->cv, 1);
+}
+
+static void (* volatile g_producer_entry)(u64) = producer_main;
+
+__attribute__((section(".text.start")))
+int _start(void) {
+    STATE->mtx = 0;
+    STATE->cv = 0;
+    STATE->ready = 0;
+    STATE->shared_val = 0;
+
+    u32 main_tid = svc_get_cur_thread_id();
+    u32 prod_h = 0;
+    if (svc_create_thread(&prod_h, (u64)g_producer_entry, 0ULL, 0x1000120000ULL) != 0 || prod_h == 0) {
+        return 1;
+    }
+
+    /* Verify timed condvar wait returns 0xEA01 while re-acquiring the mutex. */
+    mtx_lock(&STATE->mtx, main_tid);
+    u64 to_res = svc_wait_cv(&STATE->mtx, &STATE->cv, main_tid, 5000000LL);
+    if (to_res != 0xEA01ULL) return 2;
+    if ((__atomic_load_n((u32 *)&STATE->mtx, __ATOMIC_SEQ_CST) & ~0x40000000u) != main_tid) return 3;
+
+    if (svc_start_thread(prod_h) != 0) return 4;
+    while (!STATE->ready) {
+        if (svc_wait_cv(&STATE->mtx, &STATE->cv, main_tid, -1LL) != 0) return 5;
+    }
+    u32 got = STATE->shared_val;
+    mtx_unlock(&STATE->mtx, main_tid);
+
+    u32 idx = 99;
+    if (svc_wait_sync(&idx, &prod_h, 1, -1LL) != 0 || idx != 0) return 6;
+    return (int)got; /* Expect 77 */
+}
+"""
+        self.assertEqual(self._run_aarch64_nro(src), 77)
+
 
 if __name__ == "__main__":
     unittest.main()

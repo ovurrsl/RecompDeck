@@ -4,10 +4,47 @@
 #include "hle_kernel.h"
 #include "../deck_hw/deck_input.h"
 
+#include <errno.h>
+#include <pthread.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+#define HLE_MAX_THREADS            60
+#define HLE_RESULT_TIMED_OUT       0xEA01ULL
+#define HLE_RESULT_INVALID_ADDR    0xF401ULL
+#define HLE_RESULT_INVALID_STATE   0xF201ULL
+#define HLE_RESULT_OUT_OF_RESOURCE 0xCE01ULL
+#define HLE_WAIT_MASK              0x40000000u
+
+typedef struct {
+    int in_use;
+    int started;
+    int exited;
+    int joined;
+    int closed;
+    int has_pthread;
+    uint32_t handle;
+    uint32_t thread_id;
+    uint64_t entry_pc;
+    uint64_t arg;
+    uint64_t stack_top;
+    uint64_t tls_va;
+    hle_guest_fn_t fn;
+    pthread_t tid;
+    jmp_buf exit_jmp;
+} HleThreadSlot;
+
+typedef struct HleWaiterNode {
+    uint64_t addr;
+    uint32_t self_tag;
+    int woken;
+    int linked;
+    struct HleWaiterNode *prev;
+    struct HleWaiterNode *next;
+} HleWaiterNode;
 
 static uint8_t *g_hle_guest_base = NULL;
 static uint64_t g_hle_arena_size = 0;
@@ -17,13 +54,97 @@ static char g_romfs_root[512] = {0};
 static char g_fs_active_relpath[256] = {0};
 static uint32_t g_next_thread_handle = 0x2001u;
 
+static pthread_once_t g_sync_once = PTHREAD_ONCE_INIT;
+/* Lock ordering invariant: never acquire g_sched_mtx while holding g_arb_mtx or vice versa. */
+static pthread_mutex_t g_sched_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_arb_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_ipc_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_wait_cv;
+static pthread_cond_t g_arb_cv;
+
+static HleThreadSlot g_threads[HLE_MAX_THREADS];
+static __thread HleThreadSlot *g_cur_thread_slot = NULL;
+static hle_lookup_fn_t g_lookup_fn = NULL;
+static const void *g_host_api = NULL;
+static int g_shutting_down = 0;
+
+static HleWaiterNode *g_mtx_wait_head = NULL;
+static HleWaiterNode *g_mtx_wait_tail = NULL;
+static HleWaiterNode *g_cv_wait_head = NULL;
+static HleWaiterNode *g_cv_wait_tail = NULL;
+
+static void hle_sync_init_once(void) {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_wait_cv, &attr);
+    pthread_cond_init(&g_arb_cv, &attr);
+    pthread_condattr_destroy(&attr);
+}
+
+void hle_set_thread_runtime(hle_lookup_fn_t lookup_fn, const void *host_api) {
+    pthread_once(&g_sync_once, hle_sync_init_once);
+    pthread_mutex_lock(&g_sched_mtx);
+    g_lookup_fn = lookup_fn;
+    g_host_api = host_api;
+    pthread_mutex_unlock(&g_sched_mtx);
+}
+
+void hle_threads_shutdown(void) {
+    pthread_t tids[HLE_MAX_THREADS];
+    size_t count = 0;
+
+    pthread_once(&g_sync_once, hle_sync_init_once);
+
+    pthread_mutex_lock(&g_arb_mtx);
+    __atomic_store_n(&g_shutting_down, 1, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&g_arb_cv);
+    pthread_mutex_unlock(&g_arb_mtx);
+
+    pthread_mutex_lock(&g_sched_mtx);
+    pthread_cond_broadcast(&g_wait_cv);
+    for (size_t i = 0; i < HLE_MAX_THREADS; i++) {
+        if (g_threads[i].in_use && g_threads[i].has_pthread && !g_threads[i].joined) {
+            g_threads[i].joined = 1;
+            tids[count++] = g_threads[i].tid;
+        }
+    }
+    pthread_mutex_unlock(&g_sched_mtx);
+
+    for (size_t i = 0; i < count; i++) {
+        if (!pthread_equal(tids[i], pthread_self())) {
+            pthread_join(tids[i], NULL);
+        }
+    }
+
+    pthread_mutex_lock(&g_sched_mtx);
+    memset(g_threads, 0, sizeof(g_threads));
+    pthread_mutex_unlock(&g_sched_mtx);
+
+    pthread_mutex_lock(&g_arb_mtx);
+    __atomic_store_n(&g_shutting_down, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_arb_mtx);
+}
+
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
+    pthread_once(&g_sync_once, hle_sync_init_once);
+    hle_threads_shutdown();
+
+    pthread_mutex_lock(&g_arb_mtx);
+    g_mtx_wait_head = NULL;
+    g_mtx_wait_tail = NULL;
+    g_cv_wait_head = NULL;
+    g_cv_wait_tail = NULL;
+    pthread_mutex_unlock(&g_arb_mtx);
+
+    pthread_mutex_lock(&g_sched_mtx);
     g_hle_guest_base = guest_base;
     g_hle_arena_size = guest_arena_size;
     g_heap_size = 0;
     g_next_thread_handle = 0x2001u;
     g_fs_active_relpath[0] = '\0';
     memset(g_hid_shmem_fallback, 0, sizeof(g_hid_shmem_fallback));
+    pthread_mutex_unlock(&g_sched_mtx);
 }
 
 void hle_fs_set_romfs_root(const char *root_dir) {
@@ -117,8 +238,7 @@ void hle_hid_write_buttons(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx,
     size_t slot;
     uint8_t *state;
 
-    s_sampling++;
-    sampling = s_sampling;
+    sampling = __atomic_add_fetch(&s_sampling, 1ULL, __ATOMIC_RELAXED);
     slot = (size_t)((sampling - 1ULL) % (uint64_t)HLE_HID_LIFO_COUNT);
     state = lifo + HLE_HID_LIFO_HEADER_SIZE + slot * (size_t)HLE_HID_NPAD_STATE_SIZE;
 
@@ -268,8 +388,120 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
     return 0;
 }
 
+static void *hle_thread_trampoline(void *arg) {
+    HleThreadSlot *volatile vslot = (HleThreadSlot *)arg;
+    HleThreadSlot *s = vslot;
+
+    g_cur_thread_slot = s;
+    if (hle_guest_range_ok(s->tls_va, 0x400ULL)) {
+        uint8_t *tls_ptr = g_hle_guest_base + s->tls_va;
+        uint64_t ctx_va = s->tls_va + 0x200ULL;
+        uint32_t tid_val = s->thread_id;
+        memset(tls_ptr, 0, 0x400u);
+        memcpy(tls_ptr + 0x1F8u, &ctx_va, sizeof(ctx_va));
+        memcpy(tls_ptr + 0x200u + 0x1B0u, &tid_val, sizeof(tid_val));
+    }
+
+    if (setjmp(vslot->exit_jmp) == 0) {
+        HleThreadSlot *entry_slot = vslot;
+        uint64_t tx[32];
+        memset(tx, 0, sizeof(tx));
+        tx[0] = entry_slot->arg;
+        (void)entry_slot->fn(g_host_api, tx, entry_slot->stack_top);
+    }
+
+    s = vslot;
+    g_cur_thread_slot = NULL;
+    pthread_mutex_lock(&g_sched_mtx);
+    s->exited = 1;
+    pthread_cond_broadcast(&g_wait_cv);
+    pthread_mutex_unlock(&g_sched_mtx);
+    return NULL;
+}
+
+static void hle_compute_deadline(uint64_t timeout_ns, struct timespec *abs_ts) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t add_sec = timeout_ns / 1000000000ULL;
+    uint64_t add_nsec = timeout_ns % 1000000000ULL;
+    if (add_sec > 31536000ULL) {
+        add_sec = 31536000ULL;
+        add_nsec = 0;
+    }
+    abs_ts->tv_sec = now.tv_sec + (time_t)add_sec;
+    abs_ts->tv_nsec = now.tv_nsec + (long)add_nsec;
+    if (abs_ts->tv_nsec >= 1000000000L) {
+        abs_ts->tv_sec += 1;
+        abs_ts->tv_nsec -= 1000000000L;
+    }
+}
+
+static void hle_queue_push_back(HleWaiterNode **head, HleWaiterNode **tail, HleWaiterNode *node) {
+    node->prev = *tail;
+    node->next = NULL;
+    node->linked = 1;
+    if (*tail) {
+        (*tail)->next = node;
+    } else {
+        *head = node;
+    }
+    *tail = node;
+}
+
+static void hle_queue_remove(HleWaiterNode **head, HleWaiterNode **tail, HleWaiterNode *node) {
+    if (!node->linked) return;
+    if (node->prev) {
+        node->prev->next = node->next;
+    } else {
+        *head = node->next;
+    }
+    if (node->next) {
+        node->next->prev = node->prev;
+    } else {
+        *tail = node->prev;
+    }
+    node->prev = NULL;
+    node->next = NULL;
+    node->linked = 0;
+}
+
+static HleWaiterNode *hle_queue_find_addr(HleWaiterNode *head, uint64_t addr) {
+    for (HleWaiterNode *cur = head; cur != NULL; cur = cur->next) {
+        if (cur->addr == addr) return cur;
+    }
+    return NULL;
+}
+
+/* Caller must hold g_arb_mtx and have verified (addr & 3) == 0 && hle_guest_range_ok(addr, 4). */
+static void hle_arb_unlock_locked(uint64_t addr) {
+    uint32_t *word = (uint32_t *)(g_hle_guest_base + addr);
+    HleWaiterNode *first = hle_queue_find_addr(g_mtx_wait_head, addr);
+    if (first) {
+        hle_queue_remove(&g_mtx_wait_head, &g_mtx_wait_tail, first);
+        int has_more = (hle_queue_find_addr(g_mtx_wait_head, addr) != NULL);
+        uint32_t next_val = (first->self_tag & ~HLE_WAIT_MASK) | (has_more ? HLE_WAIT_MASK : 0u);
+        __atomic_store_n(word, next_val, __ATOMIC_SEQ_CST);
+        first->woken = 1;
+        pthread_cond_broadcast(&g_arb_cv);
+    } else {
+        __atomic_store_n(word, 0u, __ATOMIC_SEQ_CST);
+    }
+}
+
+/* Caller must hold g_sched_mtx. */
+static HleThreadSlot *hle_find_thread_slot_locked(uint32_t handle) {
+    if (handle == 0u) return NULL;
+    for (size_t i = 0; i < HLE_MAX_THREADS; i++) {
+        if (g_threads[i].in_use && g_threads[i].handle == handle) {
+            return &g_threads[i];
+        }
+    }
+    return NULL;
+}
+
 uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
     if (!x) return 0xF001ULL;
+    pthread_once(&g_sync_once, hle_sync_init_once);
     switch (svc_id) {
         case HLE_SVC_SET_HEAP_SIZE:
             g_heap_size = x[0]; /* svcSetHeapSize(size): size arrives in x0 */
@@ -344,29 +576,292 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             fprintf(stderr, "[HLE] svcExitProcess\n");
             fflush(stderr);
             _exit(0);
-        case HLE_SVC_CREATE_THREAD:
+        case HLE_SVC_CREATE_THREAD: {
+            pthread_mutex_lock(&g_sched_mtx);
+            HleThreadSlot *slot = NULL;
+            size_t slot_idx = 0;
+            for (size_t i = 0; i < HLE_MAX_THREADS; i++) {
+                if (!g_threads[i].in_use) {
+                    slot = &g_threads[i];
+                    slot_idx = i;
+                    break;
+                }
+            }
+            if (!slot) {
+                /* Reclaim an exited closed/orphaned slot outside g_sched_mtx. */
+                pthread_t orphan_tid = 0;
+                int has_orphan = 0;
+                for (size_t i = 0; i < HLE_MAX_THREADS; i++) {
+                    if (g_threads[i].in_use && g_threads[i].closed && g_threads[i].exited &&
+                        g_threads[i].has_pthread && !g_threads[i].joined) {
+                        g_threads[i].joined = 1;
+                        orphan_tid = g_threads[i].tid;
+                        slot = &g_threads[i];
+                        slot_idx = i;
+                        has_orphan = 1;
+                        break;
+                    }
+                }
+                if (has_orphan) {
+                    pthread_mutex_unlock(&g_sched_mtx);
+                    if (!pthread_equal(orphan_tid, pthread_self())) {
+                        pthread_join(orphan_tid, NULL);
+                    }
+                    pthread_mutex_lock(&g_sched_mtx);
+                    if (__atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
+                        pthread_mutex_unlock(&g_sched_mtx);
+                        if (g_cur_thread_slot != NULL) {
+                            longjmp(g_cur_thread_slot->exit_jmp, 1);
+                        }
+                        x[0] = HLE_RESULT_OUT_OF_RESOURCE;
+                        return HLE_RESULT_OUT_OF_RESOURCE;
+                    }
+                }
+            }
+            if (!slot || __atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
+                int shutting = __atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE);
+                pthread_mutex_unlock(&g_sched_mtx);
+                if (shutting && g_cur_thread_slot != NULL) {
+                    longjmp(g_cur_thread_slot->exit_jmp, 1);
+                }
+                x[0] = HLE_RESULT_OUT_OF_RESOURCE;
+                return HLE_RESULT_OUT_OF_RESOURCE;
+            }
+            memset(slot, 0, sizeof(*slot));
+            slot->in_use = 1;
+            slot->handle = slot->thread_id = g_next_thread_handle++;
+            slot->entry_pc = x[1];
+            slot->arg = x[2];
+            slot->stack_top = x[3];
+            slot->tls_va = HLE_GUEST_TLS_BASE + 0x1000ULL + (uint64_t)slot_idx * 0x400ULL;
+            uint32_t out_handle = slot->handle;
+            pthread_mutex_unlock(&g_sched_mtx);
             x[0] = 0;
-            x[1] = g_next_thread_handle++;
+            x[1] = out_handle;
             return 0;
-        case HLE_SVC_START_THREAD:
-        case HLE_SVC_ARBITRATE_LOCK:
-        case HLE_SVC_ARBITRATE_UNLOCK:
-        case HLE_SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC:
-        case HLE_SVC_SIGNAL_PROCESS_WIDE_KEY:
+        }
+        case HLE_SVC_START_THREAD: {
+            pthread_mutex_lock(&g_sched_mtx);
+            if (__atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
+                pthread_mutex_unlock(&g_sched_mtx);
+                if (g_cur_thread_slot != NULL) {
+                    longjmp(g_cur_thread_slot->exit_jmp, 1);
+                }
+                x[0] = HLE_RESULT_INVALID_STATE;
+                return HLE_RESULT_INVALID_STATE;
+            }
+            HleThreadSlot *slot = hle_find_thread_slot_locked((uint32_t)x[0]);
+            if (!slot || slot->started) {
+                pthread_mutex_unlock(&g_sched_mtx);
+                x[0] = HLE_RESULT_INVALID_STATE;
+                return HLE_RESULT_INVALID_STATE;
+            }
+            if (slot->entry_pc == 0 || !g_lookup_fn || !g_host_api) {
+                slot->started = 1;
+                slot->exited = 1;
+                pthread_cond_broadcast(&g_wait_cv);
+                pthread_mutex_unlock(&g_sched_mtx);
+                x[0] = 0;
+                return 0;
+            }
+            hle_guest_fn_t fn = g_lookup_fn(slot->entry_pc);
+            if (!fn || slot->stack_top == 0) {
+                pthread_mutex_unlock(&g_sched_mtx);
+                x[0] = HLE_RESULT_INVALID_ADDR;
+                return HLE_RESULT_INVALID_ADDR;
+            }
+            slot->fn = fn;
+            slot->started = 1;
+            if (pthread_create(&slot->tid, NULL, hle_thread_trampoline, slot) != 0) {
+                slot->started = 0;
+                slot->fn = NULL;
+                pthread_mutex_unlock(&g_sched_mtx);
+                x[0] = HLE_RESULT_OUT_OF_RESOURCE;
+                return HLE_RESULT_OUT_OF_RESOURCE;
+            }
+            slot->has_pthread = 1;
+            pthread_mutex_unlock(&g_sched_mtx);
             x[0] = 0;
             return 0;
+        }
+        case HLE_SVC_ARBITRATE_LOCK: {
+            uint32_t wait_tag = (uint32_t)x[0];
+            uint64_t addr = x[1];
+            uint32_t self_tag = (uint32_t)x[2];
+            if (addr == 0 || (addr & 3ULL) != 0 || !hle_guest_range_ok(addr, 4ULL)) {
+                x[0] = 0;
+                return 0;
+            }
+            pthread_mutex_lock(&g_arb_mtx);
+            uint32_t *word = (uint32_t *)(g_hle_guest_base + addr);
+            uint32_t cur = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+            int should_sleep = 0;
+            for (;;) {
+                if ((cur & ~HLE_WAIT_MASK) != (wait_tag & ~HLE_WAIT_MASK)) {
+                    break;
+                }
+                if ((cur & HLE_WAIT_MASK) != 0u) {
+                    should_sleep = 1;
+                    break;
+                }
+                uint32_t desired = cur | HLE_WAIT_MASK;
+                if (__atomic_compare_exchange_n(word, &cur, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+                    should_sleep = 1;
+                    break;
+                }
+            }
+            if (should_sleep && !__atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
+                HleWaiterNode node;
+                memset(&node, 0, sizeof(node));
+                node.addr = addr;
+                node.self_tag = self_tag;
+                hle_queue_push_back(&g_mtx_wait_head, &g_mtx_wait_tail, &node);
+                while (!node.woken && !__atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
+                    pthread_cond_wait(&g_arb_cv, &g_arb_mtx);
+                }
+                hle_queue_remove(&g_mtx_wait_head, &g_mtx_wait_tail, &node);
+            }
+            pthread_mutex_unlock(&g_arb_mtx);
+            if (__atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE) && g_cur_thread_slot != NULL) {
+                longjmp(g_cur_thread_slot->exit_jmp, 1);
+            }
+            x[0] = 0;
+            return 0;
+        }
+        case HLE_SVC_ARBITRATE_UNLOCK: {
+            uint64_t addr = x[0];
+            if (addr != 0 && (addr & 3ULL) == 0 && hle_guest_range_ok(addr, 4ULL)) {
+                pthread_mutex_lock(&g_arb_mtx);
+                hle_arb_unlock_locked(addr);
+                pthread_mutex_unlock(&g_arb_mtx);
+            }
+            x[0] = 0;
+            return 0;
+        }
+        case HLE_SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC: {
+            uint64_t mutex_va = x[0];
+            uint64_t cv_va = x[1];
+            uint32_t self_tag = (uint32_t)x[2];
+            int64_t timeout = (int64_t)x[3];
+            if (mutex_va == 0 || cv_va == 0 || (mutex_va & 3ULL) != 0 || (cv_va & 3ULL) != 0 ||
+                !hle_guest_range_ok(mutex_va, 4ULL) || !hle_guest_range_ok(cv_va, 4ULL)) {
+                x[0] = 0;
+                return 0;
+            }
+            pthread_mutex_lock(&g_arb_mtx);
+            hle_arb_unlock_locked(mutex_va);
+            int timed_out = 0;
+            if (timeout == 0) {
+                timed_out = 1;
+            } else if (!__atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
+                struct timespec abs_ts;
+                if (timeout > 0) {
+                    hle_compute_deadline((uint64_t)timeout, &abs_ts);
+                }
+                HleWaiterNode cv_node;
+                memset(&cv_node, 0, sizeof(cv_node));
+                cv_node.addr = cv_va;
+                cv_node.self_tag = self_tag;
+                hle_queue_push_back(&g_cv_wait_head, &g_cv_wait_tail, &cv_node);
+                while (!cv_node.woken && !__atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
+                    if (timeout < 0) {
+                        pthread_cond_wait(&g_arb_cv, &g_arb_mtx);
+                    } else {
+                        int rc = pthread_cond_timedwait(&g_arb_cv, &g_arb_mtx, &abs_ts);
+                        if (rc == ETIMEDOUT) {
+                            if (!cv_node.woken) timed_out = 1;
+                            break;
+                        }
+                    }
+                }
+                hle_queue_remove(&g_cv_wait_head, &g_cv_wait_tail, &cv_node);
+            }
+
+            uint32_t *mword = (uint32_t *)(g_hle_guest_base + mutex_va);
+            for (;;) {
+                if (__atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) break;
+                uint32_t cur = __atomic_load_n(mword, __ATOMIC_SEQ_CST);
+                if ((cur & ~HLE_WAIT_MASK) == 0u) {
+                    uint32_t desired = (self_tag & ~HLE_WAIT_MASK) | ((cur & HLE_WAIT_MASK) ? HLE_WAIT_MASK : 0u);
+                    if (hle_queue_find_addr(g_mtx_wait_head, mutex_va) != NULL) {
+                        desired |= HLE_WAIT_MASK;
+                    }
+                    if (__atomic_compare_exchange_n(mword, &cur, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+                        break;
+                    }
+                    continue;
+                }
+                if ((cur & HLE_WAIT_MASK) == 0u) {
+                    uint32_t desired = cur | HLE_WAIT_MASK;
+                    if (!__atomic_compare_exchange_n(mword, &cur, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+                        continue;
+                    }
+                }
+                HleWaiterNode mnode;
+                memset(&mnode, 0, sizeof(mnode));
+                mnode.addr = mutex_va;
+                mnode.self_tag = self_tag;
+                hle_queue_push_back(&g_mtx_wait_head, &g_mtx_wait_tail, &mnode);
+                while (!mnode.woken && !__atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
+                    pthread_cond_wait(&g_arb_cv, &g_arb_mtx);
+                }
+                hle_queue_remove(&g_mtx_wait_head, &g_mtx_wait_tail, &mnode);
+                if (mnode.woken) break;
+            }
+            pthread_mutex_unlock(&g_arb_mtx);
+            if (__atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE) && g_cur_thread_slot != NULL) {
+                longjmp(g_cur_thread_slot->exit_jmp, 1);
+            }
+            x[0] = timed_out ? HLE_RESULT_TIMED_OUT : 0ULL;
+            return x[0];
+        }
+        case HLE_SVC_SIGNAL_PROCESS_WIDE_KEY: {
+            uint64_t cv_va = x[0];
+            int32_t count = (int32_t)x[1];
+            if (cv_va != 0 && (cv_va & 3ULL) == 0 && hle_guest_range_ok(cv_va, 4ULL)) {
+                pthread_mutex_lock(&g_arb_mtx);
+                int woke = 0;
+                HleWaiterNode *cur = g_cv_wait_head;
+                while (cur != NULL) {
+                    HleWaiterNode *next = cur->next;
+                    if (cur->addr == cv_va) {
+                        hle_queue_remove(&g_cv_wait_head, &g_cv_wait_tail, cur);
+                        cur->woken = 1;
+                        woke++;
+                        if (count > 0 && woke >= count) break;
+                    }
+                    cur = next;
+                }
+                if (woke > 0) {
+                    pthread_cond_broadcast(&g_arb_cv);
+                }
+                pthread_mutex_unlock(&g_arb_mtx);
+            }
+            x[0] = 0;
+            return 0;
+        }
         case HLE_SVC_EXIT_THREAD:
-            /* svcExitThread never returns; in the single-threaded model we
-               log and return Result=0 so execution continues. */
-            fprintf(stderr, "[HLE] svcExitThread (ignored, single-threaded)\n");
+            if (g_cur_thread_slot != NULL) {
+                longjmp(g_cur_thread_slot->exit_jmp, 1);
+            }
+            /* Main thread fallback: return Result=0 so execution continues. */
+            fprintf(stderr, "[HLE] svcExitThread (ignored, main thread)\n");
             x[0] = 0;
             return 0;
         case HLE_SVC_SLEEP_THREAD:
             if ((int64_t)x[0] > 0) {
-                struct timespec ts;
-                ts.tv_sec = (time_t)(x[0] / 1000000000ULL);
-                ts.tv_nsec = (long)(x[0] % 1000000000ULL);
-                nanosleep(&ts, NULL);
+                struct timespec abs_ts;
+                hle_compute_deadline((uint64_t)x[0], &abs_ts);
+                pthread_mutex_lock(&g_sched_mtx);
+                while (!__atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
+                    int rc = pthread_cond_timedwait(&g_wait_cv, &g_sched_mtx, &abs_ts);
+                    if (rc == ETIMEDOUT) break;
+                }
+                int shutting = __atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE);
+                pthread_mutex_unlock(&g_sched_mtx);
+                if (shutting && g_cur_thread_slot != NULL) {
+                    longjmp(g_cur_thread_slot->exit_jmp, 1);
+                }
             }
             x[0] = 0;
             return 0;
@@ -378,13 +873,107 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             /* svcMapSharedMemory: guest HID window is host-backed; succeed. */
             x[0] = 0;
             return 0;
-        case HLE_SVC_CLOSE_HANDLE:
+        case HLE_SVC_CLOSE_HANDLE: {
+            uint32_t h = (uint32_t)x[0];
+            pthread_t join_tid = 0;
+            int do_join = 0;
+            pthread_mutex_lock(&g_sched_mtx);
+            HleThreadSlot *slot = hle_find_thread_slot_locked(h);
+            if (slot) {
+                slot->closed = 1;
+                if (!slot->has_pthread) {
+                    memset(slot, 0, sizeof(*slot));
+                } else if (slot->exited && !slot->joined) {
+                    join_tid = slot->tid;
+                    slot->joined = 1;
+                    slot->handle = 0;
+                    do_join = 1;
+                }
+            }
+            pthread_mutex_unlock(&g_sched_mtx);
+            if (do_join) {
+                if (!pthread_equal(join_tid, pthread_self())) {
+                    pthread_join(join_tid, NULL);
+                }
+                pthread_mutex_lock(&g_sched_mtx);
+                if (slot->joined && slot->in_use) {
+                    memset(slot, 0, sizeof(*slot));
+                }
+                pthread_mutex_unlock(&g_sched_mtx);
+            }
             x[0] = 0;
             return 0;
-        case HLE_SVC_WAIT_SYNC:
-            x[0] = 0;
-            x[1] = 0;
-            return 0;
+        }
+        case HLE_SVC_WAIT_SYNC: {
+            uint64_t handles_va = x[1];
+            int32_t count = (int32_t)x[2];
+            int64_t timeout = (int64_t)x[3];
+            if (count <= 0 || handles_va == 0 || count > 64 ||
+                !hle_guest_range_ok(handles_va, (uint64_t)count * 4ULL)) {
+                x[0] = 0;
+                x[1] = 0;
+                return 0;
+            }
+            uint32_t handles[64];
+            memcpy(handles, g_hle_guest_base + handles_va, (size_t)count * 4u);
+            struct timespec abs_ts;
+            if (timeout > 0) {
+                hle_compute_deadline((uint64_t)timeout, &abs_ts);
+            }
+            pthread_mutex_lock(&g_sched_mtx);
+            for (;;) {
+                int32_t ready_idx = -1;
+                for (int32_t i = 0; i < count; i++) {
+                    HleThreadSlot *slot = hle_find_thread_slot_locked(handles[i]);
+                    if (!slot || slot->exited) {
+                        ready_idx = i;
+                        break;
+                    }
+                }
+                if (ready_idx >= 0) {
+                    pthread_mutex_unlock(&g_sched_mtx);
+                    x[0] = 0;
+                    x[1] = (uint64_t)ready_idx;
+                    return 0;
+                }
+                if (timeout == 0 || __atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
+                    int shutting = __atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE);
+                    pthread_mutex_unlock(&g_sched_mtx);
+                    if (shutting && g_cur_thread_slot != NULL) {
+                        longjmp(g_cur_thread_slot->exit_jmp, 1);
+                    }
+                    x[0] = HLE_RESULT_TIMED_OUT;
+                    return HLE_RESULT_TIMED_OUT;
+                }
+                if (timeout < 0) {
+                    pthread_cond_wait(&g_wait_cv, &g_sched_mtx);
+                } else {
+                    int rc = pthread_cond_timedwait(&g_wait_cv, &g_sched_mtx, &abs_ts);
+                    if (rc == ETIMEDOUT) {
+                        int32_t final_idx = -1;
+                        for (int32_t i = 0; i < count; i++) {
+                            HleThreadSlot *slot = hle_find_thread_slot_locked(handles[i]);
+                            if (!slot || slot->exited) {
+                                final_idx = i;
+                                break;
+                            }
+                        }
+                        int shutting = __atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE);
+                        pthread_mutex_unlock(&g_sched_mtx);
+                        if (final_idx >= 0) {
+                            x[0] = 0;
+                            x[1] = (uint64_t)final_idx;
+                            return 0;
+                        }
+                        if (shutting && g_cur_thread_slot != NULL) {
+                            longjmp(g_cur_thread_slot->exit_jmp, 1);
+                        }
+                        x[0] = HLE_RESULT_TIMED_OUT;
+                        return HLE_RESULT_TIMED_OUT;
+                    }
+                }
+            }
+        }
         case HLE_SVC_CONNECT_NAMED_PORT: {
             /* Real Horizon ABI passes name pointer in x1 (out_handle in x0); fall back to x0 for legacy tests. */
             uint32_t handle = HLE_HANDLE_SM; /* fallback: service manager itself */
@@ -408,7 +997,15 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
         case HLE_SVC_SEND_SYNC_REQUEST:
             /* IPC command buffer at TLS + 0x0; dispatch CMIF SFCI -> SFCO when mapped. */
             if (hle_guest_range_ok(HLE_GUEST_TLS_BASE, 0x100u)) {
+                pthread_mutex_lock(&g_ipc_mtx);
                 (void)hle_ipc_handle_cmif((uint32_t)x[0], g_hle_guest_base + HLE_GUEST_TLS_BASE, 0x100u);
+                pthread_mutex_unlock(&g_ipc_mtx);
+            }
+            x[0] = 0;
+            return 0;
+        case HLE_SVC_GET_THREAD_ID:
+            if (x[1] == 0xFFFF8000ULL || x[1] == 0ULL) {
+                x[1] = g_cur_thread_slot ? (uint64_t)g_cur_thread_slot->thread_id : 1ULL;
             }
             x[0] = 0;
             return 0;
