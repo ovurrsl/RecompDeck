@@ -33,10 +33,14 @@ typedef enum {
     HLE_SVC_START_THREAD         = 0x09,
     HLE_SVC_EXIT_THREAD          = 0x0A,
     HLE_SVC_SLEEP_THREAD         = 0x0B,
+    HLE_SVC_SIGNAL_EVENT         = 0x11,
+    HLE_SVC_CLEAR_EVENT          = 0x12,
     HLE_SVC_GET_CUR_PROC         = 0x13,
     HLE_SVC_MAP_SHARED_MEMORY    = 0x15,
     HLE_SVC_CLOSE_HANDLE         = 0x16,
+    HLE_SVC_RESET_SIGNAL         = 0x17,
     HLE_SVC_WAIT_SYNC            = 0x18,
+    HLE_SVC_CANCEL_SYNC          = 0x19,
     HLE_SVC_ARBITRATE_LOCK       = 0x1A,
     HLE_SVC_ARBITRATE_UNLOCK     = 0x1B,
     HLE_SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC = 0x1C,
@@ -93,7 +97,12 @@ typedef enum {
     HLE_HANDLE_TIME_TZ         = 0x102E,
     HLE_HANDLE_ACC_PROFILE     = 0x102F,
     HLE_HANDLE_LM_LOGGER       = 0x1030,
-    HLE_HANDLE_NIFM_REQ        = 0x1031
+    HLE_HANDLE_NIFM_REQ        = 0x1031,
+    HLE_HANDLE_OE_SUSPEND_EVENT = 0x1032,
+    HLE_HANDLE_OE_GPU_ERR_EVENT = 0x1033,
+    HLE_HANDLE_OE_LAUNCH_EVENT  = 0x1034,
+    HLE_HANDLE_VI_VSYNC_EVENT   = 0x1035,
+    HLE_HANDLE_AUDOUT_EVENT     = 0x1036
 } hle_handle_t;
 
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size);
