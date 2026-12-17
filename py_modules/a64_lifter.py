@@ -1853,6 +1853,21 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
     return None
 
 
+def _is_leaf_function(fn_insns: Sequence[int]) -> bool:
+    """Return True if a bounded function performs no calls, indirect jumps, or SVCs."""
+    if len(fn_insns) > 2000:
+        return False
+    for w in fn_insns:
+        if (
+            (w & 0xFC000000) == 0x94000000      # BL
+            or (w & 0xFFFFFC1F) == 0xD63F0000   # BLR
+            or (w & 0xFFFFFC1F) == 0xD61F0000   # BR
+            or (w & 0xFFE0001F) == 0xD4000001   # SVC
+        ):
+            return False
+    return True
+
+
 def _fn_reads_flags(fn_insns: Sequence[int]) -> bool:
     """Return True if any instruction in the function reads NZCV flags."""
     for w in fn_insns:
@@ -2216,12 +2231,56 @@ def lift_arm64_text_to_c(
                 fn_labels.add(tgt)
 
         reads_flags = _fn_reads_flags(insns[s_idx:e_idx])
+        is_leaf = _is_leaf_function(insns[s_idx:e_idx])
+        body_lines: List[str] = []
+        ended_with_ret = False
+        if progress_cb is not None and fn_idx % 1024 == 0:
+            progress_cb(fn_idx, len(fn_ranges))
+        for i in range(s_idx, e_idx):
+            cur_pc = base_pc + (i * 4)
+            if cur_pc in fn_labels:
+                body_lines.append(f"L_{cur_pc:010X}: ;")
+            stmt = decode_a64_instruction(insns[i], cur_pc, fn_pcs, valid_labels=fn_labels)
+            if not reads_flags and "fl_" in stmt:
+                stmt = re.sub(r"fl_[nzcv] = [^;]+;\s*", "", stmt)
+            body_lines.append(f"  {stmt}")
+            if stmt.startswith("return "):
+                ended_with_ret = True
+        if not ended_with_ret:
+            body_lines.append("  return x[0];")
+
+        body_blob = "\n".join(body_lines)
+        used_regs: List[int] = []
+        if is_leaf and not any(tok in body_blob for tok in ("&x[", "recomp_call_pc", "svc_dispatch", "recomp_fn_")):
+            used_regs = sorted({int(m) for m in re.findall(r"\bx\[(\d+)\]", body_blob) if 0 <= int(m) <= 30})
+        if used_regs:
+            writeback = " ".join(f"caller_x[{k}] = r{k};" for k in used_regs)
+            loc_lines: List[str] = []
+            for ln in body_lines:
+                ln2 = re.sub(
+                    r"\bx\[(\d+)\]",
+                    lambda m: f"r{m.group(1)}" if int(m.group(1)) <= 30 else m.group(0),
+                    ln,
+                )
+                if "return " in ln2:
+                    ln2 = re.sub(
+                        r"\breturn ([^;]+);",
+                        lambda m: f"{{ uint64_t _ret = {m.group(1)}; {writeback} return _ret; }}",
+                        ln2,
+                    )
+                loc_lines.append(ln2)
+            body_lines = loc_lines
+
         lines = [
             decls if fn_idx == 0 else f"uint64_t recomp_fn_{fn_pcs[0]:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);",
             f"uint64_t recomp_fn_{fn_pc:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp) {{",
             "  (void)api; (void)sp;",
             "  uint8_t * const gb = (uint8_t *)api->guest_base; (void)gb;",
-            "  uint64_t *x = caller_x; /* single shared guest register file */",
+            *(
+                [f"  uint64_t r{k} = caller_x[{k}]; (void)r{k};" for k in used_regs]
+                if used_regs
+                else ["  uint64_t *x = caller_x; /* single shared guest register file */"]
+            ),
             *(["  int fl_n = 0, fl_z = 0, fl_c = 0, fl_v = 0;",
                "  (void)fl_n; (void)fl_z; (void)fl_c; (void)fl_v;"] if reads_flags else []),
         ]
@@ -2244,22 +2303,7 @@ def lift_arm64_text_to_c(
         # output O(F^2) (~50k decls x 50k functions at BOTW scale) and OOMed
         # the Deck. The first function carries the full decl block, and
         # partition_functions_to_chunks prepends it once per chunk file.
-
-        ended_with_ret = False
-        if progress_cb is not None and fn_idx % 1024 == 0:
-            progress_cb(fn_idx, len(fn_ranges))
-        for i in range(s_idx, e_idx):
-            cur_pc = base_pc + (i * 4)
-            if cur_pc in fn_labels:
-                lines.append(f"L_{cur_pc:010X}: ;")
-            stmt = decode_a64_instruction(insns[i], cur_pc, fn_pcs, valid_labels=fn_labels)
-            if not reads_flags and "fl_" in stmt:
-                stmt = re.sub(r"fl_[nzcv] = [^;]+;\s*", "", stmt)
-            lines.append(f"  {stmt}")
-            if stmt.startswith("return "):
-                ended_with_ret = True
-        if not ended_with_ret:
-            lines.append("  return x[0];")
+        lines.extend(body_lines)
         lines.append("}")
         c_funcs.append("\n".join(lines))
 

@@ -223,6 +223,20 @@ class TestNeonAndFpLifter(unittest.TestCase):
         self.assertIn("int fl_n = 0, fl_z = 0, fl_c = 0, fl_v = 0;", live_fn)
         self.assertIn("fl_z = (_r == 0);", live_fn)
 
+    def test_leaf_function_localizes_gpr_registers(self):
+        # Leaf loop: add x0, x0, #1; subs x1, x1, #1; b.ne -8; ret
+        leaf_text = b"".join(struct.pack("<I", w) for w in [0x91000400, 0xF1000421, 0x54FFFFC1, 0xD65F03C0])
+        leaf_fn = lift_arm64_text_to_c(leaf_text).c_functions[0]
+        self.assertIn("uint64_t r0 = caller_x[0];", leaf_fn)
+        self.assertIn("uint64_t r1 = caller_x[1];", leaf_fn)
+        self.assertIn("caller_x[0] = r0; caller_x[1] = r1;", leaf_fn)
+        self.assertNotIn("uint64_t *x = caller_x;", leaf_fn)
+
+        # Non-leaf (BL +8; ret; movz x0, #7; ret) keeps shared x[]
+        nonleaf_text = b"".join(struct.pack("<I", w) for w in [0x94000002, 0xD65F03C0, 0xD28000E0, 0xD65F03C0])
+        nonleaf_fn = lift_arm64_text_to_c(nonleaf_text).c_functions[0]
+        self.assertIn("uint64_t *x = caller_x;", nonleaf_fn)
+
 
 if __name__ == "__main__":
     unittest.main()
