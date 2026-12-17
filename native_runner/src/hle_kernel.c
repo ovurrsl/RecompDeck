@@ -314,6 +314,7 @@ void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     hle_event_register_locked(HLE_HANDLE_VI_BUFFER_EVENT, 1);
     hle_event_register_locked(HLE_HANDLE_AUDOUT_EVENT, 1);
     hle_event_register_locked(HLE_HANDLE_AUDREN_EVENT, 1);
+    hle_event_register_locked(HLE_HANDLE_NFP_EVENT, 0);
     memset(g_oe_msgs, 0, sizeof(g_oe_msgs));
     g_oe_msgs[0] = 15u; /* FocusStateChanged on initial launch */
     g_oe_msgs[1] = 31u; /* PerformanceModeChanged */
@@ -480,6 +481,7 @@ uint32_t hle_service_lookup(const char *name) {
     if (strcmp(name, "lm") == 0) return HLE_HANDLE_LM;
     if (strncmp(name, "nifm:", 5) == 0) return HLE_HANDLE_NIFM;
     if (strncmp(name, "pl:", 3) == 0) return HLE_HANDLE_PL;
+    if (strncmp(name, "nfp:", 4) == 0) return HLE_HANDLE_NFP;
     if (strcmp(name, "psc:m") == 0) return HLE_HANDLE_PSC;
     if (strcmp(name, "aoc:u") == 0) return HLE_HANDLE_AOC;
     if (strncmp(name, "pctl", 4) == 0) return HLE_HANDLE_PCTL;
@@ -1295,6 +1297,127 @@ void hle_kernel_set_program_id(uint64_t tid) {
     __atomic_store_n(&g_program_id, (tid != 0ULL) ? tid : 0x0100000000001000ULL, __ATOMIC_RELEASE);
 }
 
+static void hle_pl_wr_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v & 0xFFu);
+}
+
+static void hle_pl_wr_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)((v >> 16) & 0xFFu);
+    p[2] = (uint8_t)((v >> 8) & 0xFFu);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
+static uint32_t hle_pl_ttf_checksum(const uint8_t *p, size_t len) {
+    uint32_t sum = 0u;
+    size_t padded = (len + 3u) & ~(size_t)3u;
+    for (size_t i = 0u; i < padded; i += 4u) {
+        uint32_t w = ((uint32_t)p[i + 0u] << 24) |
+                     ((uint32_t)p[i + 1u] << 16) |
+                     ((uint32_t)p[i + 2u] << 8) |
+                     ((uint32_t)p[i + 3u]);
+        sum += w;
+    }
+    return sum;
+}
+
+/* Seed a valid minimal sfnt (TrueType) font at offset 0 of pl:u shared memory. */
+static void hle_populate_pl_shm(uint8_t *dst, size_t size) {
+    if (!dst || size < HLE_PL_FONT_SIZE) return;
+    memset(dst, 0, HLE_PL_FONT_SIZE);
+
+    static const char *const tags[9] = {
+        "cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name", "post"
+    };
+    static const uint32_t lengths[9] = {
+        36u, 4u, 54u, 36u, 4u, 4u, 32u, 6u, 32u
+    };
+    uint32_t offsets[9];
+    uint32_t cur = 12u + 9u * 16u; /* sfnt header + 9 table directory records */
+    for (size_t i = 0u; i < 9u; i++) {
+        offsets[i] = cur;
+        cur += (lengths[i] + 3u) & ~3u;
+    }
+
+    /* Offset table: sfntVersion=0x00010000, numTables=9, searchRange=128, entrySelector=3, rangeShift=16 */
+    hle_pl_wr_be32(dst + 0, 0x00010000u);
+    hle_pl_wr_be16(dst + 4, 9u);
+    hle_pl_wr_be16(dst + 6, 128u);
+    hle_pl_wr_be16(dst + 8, 3u);
+    hle_pl_wr_be16(dst + 10, 16u);
+
+    /* 0: cmap (format 4, single sentinel segment 0xFFFF..0xFFFF -> glyph 0) */
+    uint8_t *cmap = dst + offsets[0];
+    hle_pl_wr_be16(cmap + 0, 0u);
+    hle_pl_wr_be16(cmap + 2, 1u);
+    hle_pl_wr_be16(cmap + 4, 3u);
+    hle_pl_wr_be16(cmap + 6, 1u);
+    hle_pl_wr_be32(cmap + 8, 12u);
+    hle_pl_wr_be16(cmap + 12, 4u);
+    hle_pl_wr_be16(cmap + 14, 24u);
+    hle_pl_wr_be16(cmap + 16, 0u);
+    hle_pl_wr_be16(cmap + 18, 2u);
+    hle_pl_wr_be16(cmap + 20, 2u);
+    hle_pl_wr_be16(cmap + 22, 0u);
+    hle_pl_wr_be16(cmap + 24, 0u);
+    hle_pl_wr_be16(cmap + 26, 0xFFFFu);
+    hle_pl_wr_be16(cmap + 28, 0u);
+    hle_pl_wr_be16(cmap + 30, 0xFFFFu);
+    hle_pl_wr_be16(cmap + 32, 1u);
+    hle_pl_wr_be16(cmap + 34, 0u);
+
+    /* 2: head */
+    uint8_t *head = dst + offsets[2];
+    hle_pl_wr_be32(head + 0, 0x00010000u);
+    hle_pl_wr_be32(head + 4, 0x00010000u);
+    hle_pl_wr_be32(head + 12, 0x5F0F3CF5u);
+    hle_pl_wr_be16(head + 16, 3u);
+    hle_pl_wr_be16(head + 18, 1000u);
+    hle_pl_wr_be16(head + 40, 500u);
+    hle_pl_wr_be16(head + 42, 700u);
+    hle_pl_wr_be16(head + 46, 8u);
+    hle_pl_wr_be16(head + 48, 2u);
+
+    /* 3: hhea */
+    uint8_t *hhea = dst + offsets[3];
+    hle_pl_wr_be32(hhea + 0, 0x00010000u);
+    hle_pl_wr_be16(hhea + 4, 800u);
+    hle_pl_wr_be16(hhea + 6, (uint16_t)(int16_t)(-200));
+    hle_pl_wr_be16(hhea + 10, 500u);
+    hle_pl_wr_be16(hhea + 16, 500u);
+    hle_pl_wr_be16(hhea + 18, 1u);
+    hle_pl_wr_be16(hhea + 34, 1u);
+
+    /* 4: hmtx */
+    hle_pl_wr_be16(dst + offsets[4] + 0, 500u);
+
+    /* 6: maxp */
+    uint8_t *maxp = dst + offsets[6];
+    hle_pl_wr_be32(maxp + 0, 0x00010000u);
+    hle_pl_wr_be16(maxp + 4, 1u);
+
+    /* 7: name */
+    hle_pl_wr_be16(dst + offsets[7] + 4, 6u);
+
+    /* 8: post */
+    uint8_t *post = dst + offsets[8];
+    hle_pl_wr_be32(post + 0, 0x00030000u);
+    hle_pl_wr_be16(post + 8, (uint16_t)(int16_t)(-100));
+    hle_pl_wr_be16(post + 10, 50u);
+
+    /* Table directory + checksums */
+    for (size_t i = 0u; i < 9u; i++) {
+        uint8_t *rec = dst + 12u + i * 16u;
+        memcpy(rec + 0, tags[i], 4);
+        hle_pl_wr_be32(rec + 4, hle_pl_ttf_checksum(dst + offsets[i], lengths[i]));
+        hle_pl_wr_be32(rec + 8, offsets[i]);
+        hle_pl_wr_be32(rec + 12, lengths[i]);
+    }
+    uint32_t whole_sum = hle_pl_ttf_checksum(dst, cur);
+    hle_pl_wr_be32(head + 8, (uint32_t)(0xB1B0AFBAu - whole_sum));
+}
+
 uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
     if (!x) return 0xF001ULL;
     pthread_once(&g_sync_once, hle_sync_init_once);
@@ -1953,6 +2076,11 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             return 0;
         case HLE_SVC_MAP_SHARED_MEMORY: {
             uint64_t rc = hle_mem_map_shared((uint32_t)x[0], x[1], x[2], (uint32_t)x[3]);
+            if (rc == 0ULL && (uint32_t)x[0] == HLE_HANDLE_PL_SHM &&
+                x[2] >= (uint64_t)HLE_PL_FONT_SIZE &&
+                hle_guest_range_ok(x[1], (uint64_t)HLE_PL_FONT_SIZE)) {
+                hle_populate_pl_shm(g_hle_guest_base + x[1], (size_t)x[2]);
+            }
             if (g_ipc_trace) {
                 fprintf(stderr, "[IPC] svcMapSharedMemory(h=0x%x, addr=0x%llx, size=0x%llx) -> 0x%llx\n",
                         (uint32_t)x[0], (unsigned long long)x[1], (unsigned long long)x[2],

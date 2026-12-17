@@ -10,6 +10,8 @@ extern "C" {
 #endif
 
 #define HLE_HID_SHMEM_SIZE          0x40000U
+#define HLE_PL_SHMEM_SIZE           0x1100000U
+#define HLE_PL_FONT_SIZE            0x1000U
 /* Must match GUEST_HEAP_BASE in src/main.c: this is the arena offset that the
    runner actually mprotect()s PROT_READ|PROT_WRITE for the guest heap. */
 #define HLE_GUEST_HEAP_BASE         0x1000000000ULL
@@ -140,7 +142,11 @@ typedef enum {
     HLE_HANDLE_VI_MGR_DISPLAY   = 0x1045,
     HLE_HANDLE_VI_BUFFER_EVENT  = 0x1046,
     HLE_HANDLE_AUDREN_EVENT     = 0x1047,
-    HLE_HANDLE_OE_STORAGE_ACC   = 0x1048
+    HLE_HANDLE_OE_STORAGE_ACC   = 0x1048,
+    HLE_HANDLE_PL_SHM           = 0x1049,
+    HLE_HANDLE_NFP              = 0x104A,
+    HLE_HANDLE_NFP_USER         = 0x104B,
+    HLE_HANDLE_NFP_EVENT        = 0x104C
 } hle_handle_t;
 
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size);
