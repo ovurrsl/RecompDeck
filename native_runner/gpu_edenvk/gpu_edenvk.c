@@ -603,6 +603,7 @@ typedef int (*pfn_vkWaitForFences)(void *device, uint32_t cnt, const uint64_t *f
 typedef int (*pfn_vkAcquireNextImageKHR)(void *device, void *sc, uint64_t timeout, uint64_t sem, uint64_t fence, uint32_t *idx);
 typedef int (*pfn_vkQueueSubmit)(void *queue, uint32_t cnt, const void *submits, uint64_t fence);
 typedef int (*pfn_vkQueuePresentKHR)(void *queue, const void *presentInfo);
+typedef int (*pfn_vkQueueWaitIdle)(void *queue);
 
 typedef struct EdenVkCmdPoolCI { uint32_t sType; const void *pNext; uint32_t flags; uint32_t queueFamilyIndex; } EdenVkCmdPoolCI;
 typedef struct EdenVkCmdBufAI { uint32_t sType; const void *pNext; void *commandPool; uint32_t level; uint32_t commandBufferCount; } EdenVkCmdBufAI;
@@ -655,6 +656,7 @@ int edenvk_present_solid_color(EdenVkContext *ctx, float r, float g, float b) {
     pfn_vkAcquireNextImageKHR acq_img;      LOAD_DP(acq_img, "vkAcquireNextImageKHR");
     pfn_vkQueueSubmit q_submit;             LOAD_DP(q_submit, "vkQueueSubmit");
     pfn_vkQueuePresentKHR q_present;        LOAD_DP(q_present, "vkQueuePresentKHR");
+    pfn_vkQueueWaitIdle q_wait_idle;        LOAD_DP(q_wait_idle, "vkQueueWaitIdle");
     #undef LOAD_DP
 
     void *imgs[8] = {0};
@@ -678,12 +680,12 @@ int edenvk_present_solid_color(EdenVkContext *ctx, float r, float g, float b) {
     uint32_t idx = 0;
     if (acq_img(ctx->device, ctx->vk_swapchain, UINT64_MAX, sem_avail, 0ULL, &idx) < 0 || idx >= img_cnt) goto cleanup;
 
-    EdenVkCmdBufBI bi = {42u, NULL, 4u /* ONE_TIME_SUBMIT */, NULL};
+    EdenVkCmdBufBI bi = {42u, NULL, 1u /* ONE_TIME_SUBMIT */, NULL};
     if (begin_cb(cb, &bi) != 0) goto cleanup;
 
     EdenVkSubRange rng = {1u /* COLOR */, 0u, 1u, 0u, 1u};
     EdenVkImgBarrier b1 = {45u, NULL, 0u, 0x1000u /* TRANSFER_WRITE */, 0u /* UNDEFINED */, 7u /* TRANSFER_DST */, ~0u, ~0u, imgs[idx], rng};
-    cmd_bar(cb, 0x1u /* TOP_OF_PIPE */, 0x1000u /* TRANSFER */, 0u, 0u, NULL, 0u, NULL, 1u, &b1);
+    cmd_bar(cb, 0x1000u /* TRANSFER */, 0x1000u /* TRANSFER */, 0u, 0u, NULL, 0u, NULL, 1u, &b1);
 
     float rgba[4] = {r, g, b, 1.0f};
     cmd_clr(cb, imgs[idx], 7u, rgba, 1u, &rng);
@@ -698,9 +700,13 @@ int edenvk_present_solid_color(EdenVkContext *ctx, float r, float g, float b) {
     if (q_submit(ctx->graphics_queue, 1u, &si, fence) != 0) goto cleanup;
 
     EdenVkPresentInfoKHR pi = {1000001001u, NULL, 1u, &sem_done, 1u, &ctx->vk_swapchain, &idx, NULL};
-    if (q_present(ctx->graphics_queue, &pi) < 0) goto cleanup;
+    if (q_present(ctx->graphics_queue, &pi) < 0) {
+        (void)q_wait_idle(ctx->graphics_queue);
+        goto cleanup;
+    }
 
     (void)wait_fen(ctx->device, 1u, &fence, 1u, UINT64_MAX);
+    (void)q_wait_idle(ctx->graphics_queue);
     rc = 0;
 
 cleanup:
