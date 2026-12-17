@@ -52,6 +52,394 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             self.assertIn(gpu_api, mgpu_h)
             self.assertIn(gpu_api, mgpu_cpp)
 
+        for req_sym in (
+            "0x06C0u",
+            "0x06C3u",
+            "0x00B2u",
+            "0x08E3u",
+            "0x08E4u",
+            "0x044Du",
+            "0x050Du",
+            "0x035Fu",
+            "0x03F8u",
+            "rt_cache",
+            "GetOrCreateFallbackWhiteTexture",
+            "BuildPassthroughFragmentSpirv",
+            "ExecuteDmaCopyLaunch",
+            "ExecuteFermi2DBlit",
+            "0xB1C0u",
+        ):
+            self.assertIn(req_sym, mgpu_cpp)
+
+        self.assertNotIn("IgnoreAndFetch / store only", mgpu_cpp)
+
+    @staticmethod
+    def _find_msvc_vcvars() -> Path | None:
+        for base in (
+            Path(r"C:\Program Files (x86)\Microsoft Visual Studio"),
+            Path(r"C:\Program Files\Microsoft Visual Studio"),
+        ):
+            if not base.exists():
+                continue
+            for p in base.rglob("vcvars64.bat"):
+                return p
+        return None
+
+    def test_edenvk_maxwell_gpu_msvc_syntax_check(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("MSVC syntax check is Windows-only")
+        vcvars = self._find_msvc_vcvars()
+        if not vcvars:
+            self.skipTest("MSVC vcvars64.bat not found")
+        cmd = (
+            f'"{vcvars}" >nul && cl /nologo /Zs /std:c++20 /utf-8 /EHsc /W4 '
+            f'/DFMT_HEADER_ONLY /DVK_NO_PROTOTYPES '
+            f'/I"{RUNNER_DIR / "include"}" '
+            f'/I"{RUNNER_DIR / "deck_hw"}" '
+            f'/I"{GPU_DIR}" '
+            f'/I"{RUNNER_DIR / "src"}" '
+            f'/I"{RUNNER_DIR / "third_party"}" '
+            f'/I"{RUNNER_DIR / "third_party" / "vma"}" '
+            f'/I"{RUNNER_DIR / "third_party" / "sirit" / "include"}" '
+            f'/I"{RUNNER_DIR / "third_party" / "sirit" / "externals" / "SPIRV-Headers" / "include"}" '
+            f'/I"{RUNNER_DIR / "third_party" / "eden_common"}" '
+            f'/I"{RUNNER_DIR / "third_party" / "fmt"}" '
+            f'/I"{RUNNER_DIR / "third_party" / "boost"}" '
+            f'"{GPU_DIR / "edenvk_maxwell_gpu.cpp"}"'
+        )
+        res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+
+    def test_mme_blocklinear_query_inline_cb_host_cpp(self) -> None:
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+
+        def slice_between(start_marker: str, end_marker: str) -> str:
+            s = mgpu_cpp.index(start_marker)
+            e = mgpu_cpp.index(end_marker, s)
+            return mgpu_cpp[s:e]
+
+        va_helpers = slice_between(
+            "bool RangeOk(const EdenVkMaxwellGpu *gpu, uint64_t addr, uint64_t len) {",
+            "TicDecodedFormat DecodeTicFormat",
+        )
+        bl_helpers = slice_between(
+            "uint64_t ComputeBlockLinearSurfaceSize(",
+            "void DestroyCachedRenderTarget(",
+        )
+        mme_helpers = slice_between(
+            "uint32_t MmeAlu(uint32_t op, uint32_t a, uint32_t b) noexcept {",
+            "int FlushPendingMme(EdenVkMaxwellGpu *gpu) {",
+        )
+        dma_helpers = slice_between(
+            "void ExecuteDmaCopyLaunch(EdenVkMaxwellGpu *gpu, uint32_t launch_val) {",
+            "void ExecuteFermi2DBlit(EdenVkMaxwellGpu *gpu) {",
+        )
+
+        # Python reference check for MME encodings: 0xC2014312, 0x06111B12, 0x84008212
+        def decode_merge_fields(insn: int) -> tuple[int, int, int]:
+            return ((insn >> 17) & 0x1F, (insn >> 22) & 0x1F, (insn >> 27) & 0x1F)
+
+        self.assertEqual(decode_merge_fields(0xC2014312), (0, 8, 24))
+        self.assertEqual(decode_merge_fields(0x06111B12), (8, 24, 0))
+        self.assertEqual(decode_merge_fields(0x84008212), (0, 16, 16))
+
+        harness_head = r"""
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+struct EdenVkMaxwellGpu {
+    uint8_t *guest_base = nullptr;
+    uint64_t guest_arena_size = 0;
+    bool (*range_ok)(uint64_t, uint64_t) = nullptr;
+    bool (*gmmu_fn)(void *, uint64_t, uint64_t, uint64_t *) = nullptr;
+    void *gmmu_user_data = nullptr;
+
+    std::array<uint32_t, 8192> mme_instr_ram{};
+    std::array<uint32_t, 256> mme_start_addrs{};
+    std::array<uint32_t, 0x1000> mme_shadow_regs{};
+    std::array<uint32_t, 256> syncpoints{};
+
+    uint32_t rt_control = 1u;
+    uint64_t query_addr = 0;
+    uint32_t query_seq = 0;
+    uint64_t query_timestamp_counter = 1;
+    uint32_t cb_selector_size = 0;
+    uint64_t cb_selector_addr = 0;
+    uint32_t cb_pos = 0;
+    int32_t vb_element_base = 0;
+    uint32_t base_instance = 0;
+    uint32_t instance_count = 1u;
+    uint64_t depth_addr = 0;
+    uint32_t depth_format = 0;
+
+    uint64_t dma_src_addr = 0;
+    uint64_t dma_dst_addr = 0;
+    uint32_t dma_src_pitch = 0;
+    uint32_t dma_dst_pitch = 0;
+    uint32_t dma_line_len = 0;
+    uint32_t dma_line_cnt = 0;
+    uint32_t dma_remap_const_a = 0;
+    uint32_t dma_remap_const_b = 0;
+    uint32_t dma_remap_comp = 0;
+    uint64_t dma_sem_addr = 0;
+    uint32_t dma_sem_payload = 0;
+    uint32_t dma_dst_block_size = 0;
+    uint32_t dma_dst_width = 0;
+    uint32_t dma_dst_height = 0;
+    uint32_t dma_dst_depth = 1u;
+    uint32_t dma_dst_layer = 0;
+    uint32_t dma_dst_origin = 0;
+    uint32_t dma_src_block_size = 0;
+    uint32_t dma_src_width = 0;
+    uint32_t dma_src_height = 0;
+    uint32_t dma_src_depth = 1u;
+    uint32_t dma_src_layer = 0;
+    uint32_t dma_src_origin = 0;
+    uint64_t dma_generation = 0;
+};
+
+int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value);
+"""
+        harness_tail = r"""
+int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
+    if (method < gpu->mme_shadow_regs.size()) {
+        gpu->mme_shadow_regs[method] = value;
+    }
+    if (method >= 0x08E4u && method <= 0x08F3u) {
+        if (gpu->cb_selector_addr != 0u && gpu->cb_selector_addr <= UINT64_MAX - gpu->cb_pos) {
+            (void)WriteToGpuVa(gpu, gpu->cb_selector_addr + gpu->cb_pos, &value, sizeof(value));
+            gpu->cb_pos += 4u;
+        }
+        return 0;
+    }
+    switch (method) {
+    case 0x00B2u: {
+        const uint32_t sp_id = value & 0xFFu;
+        if (sp_id < gpu->syncpoints.size()) gpu->syncpoints[sp_id]++;
+        return 0;
+    }
+    case 0x035Fu: gpu->instance_count = value; return 0;
+    case 0x03F8u: gpu->depth_addr = (gpu->depth_addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32); return 0;
+    case 0x03F9u: gpu->depth_addr = (gpu->depth_addr & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value); return 0;
+    case 0x03FAu: gpu->depth_format = value; return 0;
+    case 0x044Du: gpu->vb_element_base = static_cast<int32_t>(value); return 0;
+    case 0x0487u: gpu->rt_control = value; return 0;
+    case 0x050Du: gpu->base_instance = value; return 0;
+    case 0x06C0u: gpu->query_addr = (gpu->query_addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32); return 0;
+    case 0x06C1u: gpu->query_addr = (gpu->query_addr & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value); return 0;
+    case 0x06C2u: gpu->query_seq = value; return 0;
+    case 0x06C3u: {
+        if ((value & 3u) == 0u && gpu->query_addr != 0u) {
+            const bool is_short = ((value >> 28) & 1u) != 0u;
+            if (is_short) {
+                (void)WriteToGpuVa(gpu, gpu->query_addr, &gpu->query_seq, sizeof(gpu->query_seq));
+            } else {
+                const uint64_t ts = gpu->query_timestamp_counter++;
+                const uint32_t payload[4] = {
+                    gpu->query_seq, 0u,
+                    static_cast<uint32_t>(ts & 0xFFFFFFFFULL),
+                    static_cast<uint32_t>(ts >> 32),
+                };
+                (void)WriteToGpuVa(gpu, gpu->query_addr, payload, sizeof(payload));
+            }
+        }
+        return 0;
+    }
+    case 0x08E0u: gpu->cb_selector_size = value; return 0;
+    case 0x08E1u: gpu->cb_selector_addr = (gpu->cb_selector_addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32); return 0;
+    case 0x08E2u: gpu->cb_selector_addr = (gpu->cb_selector_addr & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value); return 0;
+    case 0x08E3u: gpu->cb_pos = value; return 0;
+    default: return 0;
+    }
+}
+
+static uint32_t MmeEnc(uint32_t op, uint32_t res_op, bool exit_bit, uint32_t dst, uint32_t s0, uint32_t s1, uint32_t imm) {
+    return (op & 7u) | ((res_op & 7u) << 4) | ((exit_bit ? 1u : 0u) << 7) |
+           ((dst & 7u) << 8) | ((s0 & 7u) << 11) | ((s1 & 7u) << 14) | ((imm & 0x3FFFFu) << 14);
+}
+static uint32_t MmeEncBit(uint32_t op, uint32_t res_op, bool exit_bit, uint32_t dst, uint32_t s0, uint32_t s1,
+                          uint32_t src_bit, uint32_t size, uint32_t dst_bit) {
+    return (op & 7u) | ((res_op & 7u) << 4) | ((exit_bit ? 1u : 0u) << 7) |
+           ((dst & 7u) << 8) | ((s0 & 7u) << 11) | ((s1 & 7u) << 14) |
+           ((src_bit & 0x1Fu) << 17) | ((size & 0x1Fu) << 22) | ((dst_bit & 0x1Fu) << 27);
+}
+
+int main() {
+    std::vector<uint8_t> arena(128u * 1024u, 0u);
+    EdenVkMaxwellGpu gpu{};
+    gpu.guest_base = arena.data();
+    gpu.guest_arena_size = arena.size();
+
+    /* 1. MME: IgnoreAndFetch (res_op=0) + Merge (op=2) + ExtractShiftLeftBoth (op=3) + ExtractShiftLeftDst (op=4) */
+    /* Macro 0 constructs RT_CONTROL = 0x0FAC6881 using IgnoreAndFetch + Merge + op3 + op4 */
+    gpu.mme_start_addrs[0] = 0u;
+    uint32_t pc = 0u;
+    /* r2 = arg1 via IgnoreAndFetch (0x00000201 -> dst=2, res_op=0, op=1) */
+    gpu.mme_instr_ram[pc++] = 0x00000201u;
+    /* r3 = arg2 via IgnoreAndFetch (dst=3, res_op=0, op=1) */
+    gpu.mme_instr_ram[pc++] = 0x00000301u;
+    /* r4 = 16 (src_bit for op3) */
+    gpu.mme_instr_ram[pc++] = MmeEnc(1u, 1u, false, 4u, 0u, 0u, 16u);
+    /* r5 = ExtractShiftLeftBoth (op=3): extract 16 bits at r4(16) from r2, shift left by 16 -> upper 16 bits */
+    gpu.mme_instr_ram[pc++] = MmeEncBit(3u, 1u, false, 5u, 4u, 2u, 0u, 16u, 16u);
+    /* r6 = 0 (dst_bit for op4), ExtractShiftLeftDst (op=4): extract 16 bits at bit 0 from r3, shift left by r6(0) */
+    gpu.mme_instr_ram[pc++] = MmeEncBit(4u, 1u, false, 6u, 0u, 3u, 0u, 16u, 0u);
+    /* r5 = r5 | r6 (op=0 ALU OR=9) */
+    gpu.mme_instr_ram[pc++] = MmeEncBit(0u, 1u, false, 5u, 5u, 6u, 9u, 0u, 0u);
+    /* Verify Merge (op=2): insert top 8 bits (0x0F) from r1 at src_bit=24 into r5 at dst_bit=24 */
+    gpu.mme_instr_ram[pc++] = MmeEncBit(2u, 1u, false, 5u, 5u, 1u, 24u, 8u, 24u);
+    /* SetMethod 0x0487 (RT_CONTROL) and Send r5 */
+    gpu.mme_instr_ram[pc++] = MmeEnc(1u, 2u, false, 0u, 0u, 0u, 0x0487u);
+    gpu.mme_instr_ram[pc++] = MmeEnc(1u, 4u, true,  0u, 5u, 0u, 0u);
+    gpu.mme_instr_ram[pc++] = MmeEnc(1u, 1u, false, 0u, 0u, 0u, 0u);
+
+    const std::vector<uint32_t> mme_args = {0x0F000000u, 0x00AC0000u, 0x00006881u};
+    if (ExecuteMmeMacro(&gpu, 0u, mme_args) != 0 || gpu.rt_control != 0x0FAC6881u) {
+        std::fprintf(stderr, "MME RT_CONTROL mismatch: 0x%08x\n", gpu.rt_control);
+        return 1;
+    }
+
+    /* Also test exact NVN Merge instructions 0xC2014312, 0x06111B12, 0x84008212 */
+    gpu.mme_start_addrs[1] = 100u;
+    pc = 100u;
+    gpu.mme_instr_ram[pc++] = 0x00000401u; /* IgnoreAndFetch -> r4 = arg1 */
+    gpu.mme_instr_ram[pc++] = 0x00000501u; /* IgnoreAndFetch -> r5 = arg2 */
+    gpu.mme_instr_ram[pc++] = 0x00000201u; /* IgnoreAndFetch -> r2 = arg3 */
+    gpu.mme_instr_ram[pc++] = 0xC2014312u; /* r3 = (r0 & ~0xFF000000) | ((r5 & 0xFF) << 24) */
+    gpu.mme_instr_ram[pc++] = 0x06111B12u; /* r3 = (r3 & ~0x00FFFFFF) | ((r4 >> 8) & 0x00FFFFFF) */
+    gpu.mme_instr_ram[pc++] = 0x84008212u; /* r2 = (r0 & ~0xFFFF0000) | ((r2 & 0xFFFF) << 16) */
+    gpu.mme_instr_ram[pc++] = MmeEnc(1u, 2u, false, 0u, 0u, 0u, 0x08E1u); /* CB_ADDR_HI */
+    gpu.mme_instr_ram[pc++] = MmeEnc(1u, 4u, false, 0u, 2u, 0u, 0u);
+    gpu.mme_instr_ram[pc++] = MmeEnc(1u, 2u, false, 0u, 0u, 0u, 0x08E2u); /* CB_ADDR_LO */
+    gpu.mme_instr_ram[pc++] = MmeEnc(1u, 4u, true,  0u, 3u, 0u, 0u);
+    gpu.mme_instr_ram[pc++] = MmeEnc(1u, 1u, false, 0u, 0u, 0u, 0u);
+    const std::vector<uint32_t> cb_args = {0u, 0x12345600u, 0x000000ABu, 0x00010002u};
+    if (ExecuteMmeMacro(&gpu, 1u, cb_args) != 0 ||
+        gpu.cb_selector_addr != 0x00020000AB123456ULL) {
+        std::fprintf(stderr, "MME Merge CB mismatch: 0x%llx\n",
+                     static_cast<unsigned long long>(gpu.cb_selector_addr));
+        return 2;
+    }
+
+    /* 2. QUERY_* (0x06C0..0x06C3) Short & Long + 0x00B2 syncpoint */
+    ApplyMaxwellMethod(&gpu, 0x06C0u, 0u);
+    ApplyMaxwellMethod(&gpu, 0x06C1u, 0x1000u);
+    ApplyMaxwellMethod(&gpu, 0x06C2u, 0xBEEF0001u);
+    ApplyMaxwellMethod(&gpu, 0x06C3u, 0x1000F010u); /* Short (bit 28=1) */
+    uint32_t q_short = 0;
+    std::memcpy(&q_short, arena.data() + 0x1000u, 4u);
+    if (q_short != 0xBEEF0001u) return 3;
+
+    ApplyMaxwellMethod(&gpu, 0x06C1u, 0x1020u);
+    ApplyMaxwellMethod(&gpu, 0x06C2u, 0xBEEF0002u);
+    ApplyMaxwellMethod(&gpu, 0x06C3u, 0x0000F010u); /* Long (bit 28=0) */
+    uint32_t q_long[4]{};
+    std::memcpy(q_long, arena.data() + 0x1020u, sizeof(q_long));
+    if (q_long[0] != 0xBEEF0002u || (q_long[2] == 0u && q_long[3] == 0u)) return 4;
+
+    ApplyMaxwellMethod(&gpu, 0x00B2u, 7u);
+    ApplyMaxwellMethod(&gpu, 0x00B2u, 7u);
+    if (gpu.syncpoints[7] != 2u) return 5;
+
+    /* 3. CB_POS (0x08E3) + LOAD_INLINE_DATA (0x08E4..0x08F3) */
+    ApplyMaxwellMethod(&gpu, 0x08E1u, 0u);
+    ApplyMaxwellMethod(&gpu, 0x08E2u, 0x2000u);
+    ApplyMaxwellMethod(&gpu, 0x08E3u, 0x10u);
+    ApplyMaxwellMethod(&gpu, 0x08E4u, 0x11223344u);
+    ApplyMaxwellMethod(&gpu, 0x08E4u, 0x55667788u);
+    uint32_t cb_w[2]{};
+    std::memcpy(cb_w, arena.data() + 0x2010u, sizeof(cb_w));
+    if (cb_w[0] != 0x11223344u || cb_w[1] != 0x55667788u || gpu.cb_pos != 0x18u) return 6;
+
+    /* 4. Base-vertex, base-instance, instance-count, depth target */
+    ApplyMaxwellMethod(&gpu, 0x044Du, static_cast<uint32_t>(-4));
+    ApplyMaxwellMethod(&gpu, 0x050Du, 3u);
+    ApplyMaxwellMethod(&gpu, 0x035Fu, 5u);
+    ApplyMaxwellMethod(&gpu, 0x03F8u, 1u);
+    ApplyMaxwellMethod(&gpu, 0x03F9u, 0x00040000u);
+    ApplyMaxwellMethod(&gpu, 0x03FAu, 0x0Au);
+    if (gpu.vb_element_base != -4 || gpu.base_instance != 3u || gpu.instance_count != 5u ||
+        gpu.depth_addr != 0x0000000100040000ULL || gpu.depth_format != 0x0Au) {
+        return 7;
+    }
+
+    /* 5. 0xB0B5 DMA Copy Pitch -> BlockLinear -> Pitch round-trip (32x16 RGBA8, gob_h_log2=1) */
+    const uint32_t W = 32u, H = 16u, BPP = 4u;
+    const uint32_t row_b = W * BPP;
+    std::vector<uint8_t> expected(row_b * H, 0u);
+    for (uint32_t y = 0; y < H; y++) {
+        for (uint32_t x = 0; x < row_b; x++) {
+            expected[y * row_b + x] = static_cast<uint8_t>((y * 37u + x * 13u) & 0xFFu);
+        }
+    }
+    std::memcpy(arena.data() + 0x10000u, expected.data(), expected.size());
+
+    gpu.dma_src_addr = 0x10000u;
+    gpu.dma_dst_addr = 0x14000u;
+    gpu.dma_src_pitch = row_b;
+    gpu.dma_line_len = row_b;
+    gpu.dma_line_cnt = H;
+    gpu.dma_dst_block_size = (1u << 4); /* gob_h_log2 = 1 */
+    gpu.dma_dst_width = row_b;
+    gpu.dma_dst_height = H;
+    gpu.dma_dst_depth = 1u;
+    gpu.dma_dst_origin = 0u;
+    ExecuteDmaCopyLaunch(&gpu, (1u << 7) | (0u << 8)); /* Pitch -> BL */
+
+    /* Deswizzle with DeswizzleBlockLinear2D and verify exact match */
+    std::vector<uint8_t> check_deswizzle(expected.size(), 0u);
+    DeswizzleBlockLinear2D(arena.data() + 0x14000u, 8192u, check_deswizzle.data(), W, H, BPP, 1u);
+    if (check_deswizzle != expected) return 8;
+
+    /* Copy back BL -> Pitch via ExecuteDmaCopyLaunch */
+    gpu.dma_src_addr = 0x14000u;
+    gpu.dma_dst_addr = 0x18000u;
+    gpu.dma_dst_pitch = row_b;
+    gpu.dma_src_block_size = (1u << 4);
+    gpu.dma_src_width = row_b;
+    gpu.dma_src_height = H;
+    gpu.dma_src_depth = 1u;
+    gpu.dma_src_origin = 0u;
+    ExecuteDmaCopyLaunch(&gpu, (0u << 7) | (1u << 8)); /* BL -> Pitch */
+    if (std::memcmp(arena.data() + 0x18000u, expected.data(), expected.size()) != 0) return 9;
+
+    std::printf("HOST_CPP_MME_BL_QUERY_OK\n");
+    return 0;
+}
+"""
+        cpp_src = harness_head + "\n" + va_helpers + "\n" + bl_helpers + "\n" + mme_helpers + "\n" + dma_helpers + "\n" + harness_tail
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cpp_path = tdp / "host_mme_dma_test.cpp"
+            cpp_path.write_text(cpp_src, encoding="utf-8")
+
+            if sys.platform == "win32":
+                vcvars = self._find_msvc_vcvars()
+                if not vcvars:
+                    self.skipTest("MSVC vcvars64.bat not found")
+                exe_path = tdp / "host_mme_dma_test.exe"
+                build_cmd = (
+                    f'"{vcvars}" >nul && cl /nologo /std:c++20 /utf-8 /EHsc /W4 '
+                    f'"{cpp_path}" /Fe:"{exe_path}"'
+                )
+                subprocess.check_call(build_cmd, shell=True, cwd=td)
+                out = subprocess.check_output([str(exe_path)], text=True)
+                self.assertIn("HOST_CPP_MME_BL_QUERY_OK", out)
+            else:
+                cxx = shutil.which("g++") or shutil.which("c++")
+                if not cxx:
+                    self.skipTest("No C++ compiler available")
+                bin_path = tdp / "host_mme_dma_test"
+                subprocess.check_call([cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", str(cpp_path), "-o", str(bin_path)])
+                out = subprocess.check_output([str(bin_path)], text=True)
+                self.assertIn("HOST_CPP_MME_BL_QUERY_OK", out)
+
     @unittest.skipIf(sys.platform == "win32", "Linux/SteamOS Vulkan RADV runtime test only")
     def test_wsi_poll_events_and_gamepad_c_api(self) -> None:
         cc = shutil.which("gcc") or shutil.which("cc")
