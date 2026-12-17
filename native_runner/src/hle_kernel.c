@@ -238,7 +238,7 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
         memcpy(&pcm_va, tls_buf + off + 16u, 8);
         memcpy(&frames, tls_buf + off + 24u, 8);
         uint64_t accepted = 0;
-        if (frames > 0 && frames <= 48000ULL && hle_guest_range_ok(pcm_va, frames * 4ULL)) {
+        if ((pcm_va & 1ULL) == 0 && frames > 0 && frames <= 48000ULL && hle_guest_range_ok(pcm_va, frames * 4ULL)) {
             accepted = (uint64_t)deck_audio_out_submit((const int16_t *)(g_hle_guest_base + pcm_va), (size_t)frames);
         }
         memcpy(payload, &accepted, 8);
