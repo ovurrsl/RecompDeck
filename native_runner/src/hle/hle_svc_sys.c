@@ -9,18 +9,25 @@ static const uint64_t g_default_user_uid[2] = {
     HLE_DEFAULT_USER_UID_HI
 };
 
-static const HleIpcBuf *sys_first_out_buf(const HleCmifCtx *ctx) {
+static const HleIpcBuf *sys_nth_out_buf(const HleCmifCtx *ctx, uint32_t idx) {
+    uint32_t seen = 0u;
     for (uint32_t i = 0u; i < ctx->nb; i++) {
         if (ctx->b_bufs[i].addr != 0ULL && ctx->b_bufs[i].size > 0ULL) {
-            return &ctx->b_bufs[i];
+            if (seen == idx) return &ctx->b_bufs[i];
+            seen++;
         }
     }
     for (uint32_t i = 0u; i < ctx->nc; i++) {
         if (ctx->c_bufs[i].addr != 0ULL && ctx->c_bufs[i].size > 0ULL) {
-            return &ctx->c_bufs[i];
+            if (seen == idx) return &ctx->c_bufs[i];
+            seen++;
         }
     }
     return NULL;
+}
+
+static const HleIpcBuf *sys_first_out_buf(const HleCmifCtx *ctx) {
+    return sys_nth_out_buf(ctx, 0u);
 }
 
 static void sys_write_user_uid_list(const HleCmifCtx *ctx) {
@@ -66,7 +73,7 @@ static void fill_calendar_from_posix(int64_t posix_sec, uint8_t out32[32]) {
     memcpy(out32 + 28, &utc_offset, 4);
 }
 
-/* System CMIF services (apm, time, aoc, pctl, set, acc, lm, nifm, pl, psc). */
+/* System CMIF services (apm, time, aoc, pctl, set, acc, lm, nifm, pl, nfp, psc). */
 int hle_svc_sys_dispatch(HleCmifCtx *ctx) {
     uint32_t handle = ctx->handle;
     uint32_t cmd_id = ctx->cmd_id;
@@ -264,7 +271,93 @@ int hle_svc_sys_dispatch(HleCmifCtx *ctx) {
         return 1;
     }
 
-    if (handle == HLE_HANDLE_PL || handle == HLE_HANDLE_PSC) {
+    if (handle == HLE_HANDLE_PL) {
+        if (cmd_id == 0u) {
+            /* RequestLoad */
+            return 1;
+        } else if (cmd_id == 1u) {
+            /* GetLoadState -> 1 (Loaded) */
+            uint32_t state = 1u;
+            memcpy(payload, &state, 4);
+            *ctx->payload_sz = 4u;
+        } else if (cmd_id == 2u) {
+            /* GetSize */
+            uint32_t sz = HLE_PL_FONT_SIZE;
+            memcpy(payload, &sz, 4);
+            *ctx->payload_sz = 4u;
+        } else if (cmd_id == 3u) {
+            /* GetSharedMemoryAddressOffset */
+            uint32_t offset = 0u;
+            memcpy(payload, &offset, 4);
+            *ctx->payload_sz = 4u;
+        } else if (cmd_id == 4u) {
+            /* GetSharedMemoryNativeHandle */
+            *ctx->out_copy_handle = HLE_HANDLE_PL_SHM;
+        } else if (cmd_id == 5u) {
+            /* GetSharedFontInOrderOfPriority */
+            uint8_t loaded = 1u;
+            uint32_t count = 1u;
+            uint32_t font_code = 0u;
+            uint32_t font_offset = 0u;
+            uint32_t font_size = HLE_PL_FONT_SIZE;
+            const HleIpcBuf *b_types = sys_nth_out_buf(ctx, 0u);
+            const HleIpcBuf *b_offsets = sys_nth_out_buf(ctx, 1u);
+            const HleIpcBuf *b_sizes = sys_nth_out_buf(ctx, 2u);
+            if (b_types) (void)hle_ipc_buf_write(b_types, &font_code, sizeof(font_code));
+            if (b_offsets) (void)hle_ipc_buf_write(b_offsets, &font_offset, sizeof(font_offset));
+            if (b_sizes) (void)hle_ipc_buf_write(b_sizes, &font_size, sizeof(font_size));
+            memcpy(payload + 0, &loaded, 1);
+            memcpy(payload + 4, &count, 4);
+            *ctx->payload_sz = 8u;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_NFP) {
+        if (cmd_id == 0u) {
+            /* CreateUserInterface */
+            *ctx->out_handle = HLE_HANDLE_NFP_USER;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_NFP_USER) {
+        if (cmd_id == 0u || cmd_id == 1u) {
+            /* Initialize / Finalize */
+            return 1;
+        } else if (cmd_id == 2u) {
+            /* ListDevices -> 0 devices */
+            uint32_t count = 0u;
+            memcpy(payload, &count, 4);
+            *ctx->payload_sz = 4u;
+        } else if (cmd_id == 17u || cmd_id == 18u || cmd_id == 23u) {
+            /* AttachActivateEvent / AttachDeactivateEvent / AttachAvailabilityChangeEvent */
+            *ctx->out_copy_handle = HLE_HANDLE_NFP_EVENT;
+        } else if (cmd_id == 19u) {
+            /* GetState -> 1 (Initialized) */
+            uint32_t state = 1u;
+            memcpy(payload, &state, 4);
+            *ctx->payload_sz = 4u;
+        } else if (cmd_id == 20u) {
+            /* GetDeviceState -> 5 (Unavailable) */
+            uint32_t dev_state = 5u;
+            memcpy(payload, &dev_state, 4);
+            *ctx->payload_sz = 4u;
+        } else if (cmd_id == 21u) {
+            /* GetNpadId */
+            uint32_t npad_id = 0u;
+            memcpy(payload, &npad_id, 4);
+            *ctx->payload_sz = 4u;
+        } else if (cmd_id == 22u) {
+            /* GetApplicationAreaSize */
+            uint32_t area_sz = 0u;
+            memcpy(payload, &area_sz, 4);
+            *ctx->payload_sz = 4u;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_PSC) {
         return 1;
     }
 

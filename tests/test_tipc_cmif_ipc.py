@@ -75,7 +75,7 @@ int main(void) {
     if (read_u32(tls + 4) != 1u) return 3;
     if (read_u32(tls + 8) != 0u) return 4;
 
-    /* 2. TIPC sm::GetServiceHandle for appletOE, nvdrv:a, vi:u, fsp-srv, hid, pl:u */
+    /* 2. TIPC sm::GetServiceHandle for appletOE, nvdrv:a, vi:u, fsp-srv, hid, pl:u, nfp:user */
     const struct {
         char name[8];
         uint32_t expected;
@@ -86,6 +86,7 @@ int main(void) {
         { {'f','s','p','-','s','r','v',0},   HLE_HANDLE_FSP_SRV },
         { {'h','i','d',0,0,0,0,0},           HLE_HANDLE_HID },
         { {'p','l',':','u',0,0,0,0},         HLE_HANDLE_PL },
+        { {'n','f','p',':','u','s','e','r'}, HLE_HANDLE_NFP },
     };
     for (size_t i = 0; i < sizeof(svc_cases) / sizeof(svc_cases[0]); i++) {
         memset(tls, 0, sizeof(tls));
@@ -1921,4 +1922,260 @@ int main(void) {
             subprocess.check_call(cmd)
             out = subprocess.check_output([str(bin_file)], text=True).strip()
             self.assertIn("HIPC_VI_NVDRV_UNIT_OK", out)
+
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck runtime test only")
+    def test_pl_shared_font_and_nfp_user_unit(self):
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+static uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; memcpy(&v, p, 8); return v; }
+
+static uint32_t get_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void encode_b(uint8_t *d, uint64_t addr, uint64_t size) {
+    uint32_t d0 = (uint32_t)(size & 0xFFFFFFFFu);
+    uint32_t d1 = (uint32_t)(addr & 0xFFFFFFFFu);
+    uint32_t d2 = (uint32_t)((((addr >> 32) & 0xFu) << 28) |
+                             (((size >> 32) & 0xFu) << 24) |
+                             (((addr >> 36) & 0x3FFFFFu) << 2));
+    put_u32(d + 0, d0);
+    put_u32(d + 4, d1);
+    put_u32(d + 8, d2);
+}
+
+static void encode_c(uint8_t *d, uint64_t addr, uint64_t size) {
+    uint32_t d0 = (uint32_t)(addr & 0xFFFFFFFFu);
+    uint32_t d1 = (uint32_t)(((addr >> 32) & 0xFFFFu) | ((size & 0xFFFFu) << 16));
+    put_u32(d + 0, d0);
+    put_u32(d + 4, d1);
+}
+
+int main(void) {
+    const uint64_t shm_va = HLE_GUEST_ASLR_BASE + 0x1000000ULL;
+    const uint64_t scratch_va = HLE_GUEST_STACK_BASE;
+    const uint64_t arena_sz = HLE_GUEST_STACK_BASE + 0x100000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+
+    hle_kernel_init(arena, arena_sz);
+
+    uint64_t r[8] = {0};
+    r[0] = scratch_va;
+    r[1] = 0x10000ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_PHYSICAL_MEMORY, r) != 0ULL) return 2;
+
+    uint8_t tls[256];
+
+    /* 1. pl:u RequestLoad (0), GetLoadState (1), GetSize (2), GetOffset (3), GetHandle (4) */
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 10u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_PL, tls, sizeof(tls)) != 0) return 3;
+    if (get_u32(tls + 16) != 0x4F434653u || get_u64(tls + 24) != 0ULL) return 4;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 10u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 1u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_PL, tls, sizeof(tls)) != 0) return 5;
+    if (get_u64(tls + 24) != 0ULL || get_u32(tls + 32) != 1u) return 6;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 10u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 2u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_PL, tls, sizeof(tls)) != 0) return 7;
+    if (get_u64(tls + 24) != 0ULL || get_u32(tls + 32) != HLE_PL_FONT_SIZE) return 8;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 10u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 3u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_PL, tls, sizeof(tls)) != 0) return 9;
+    if (get_u64(tls + 24) != 0ULL || get_u32(tls + 32) != 0u) return 10;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 4u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_PL, tls, sizeof(tls)) != 0) return 11;
+    uint32_t pl_shm_h = get_u32(tls + 12);
+    if (pl_shm_h != HLE_HANDLE_PL_SHM || get_u64(tls + 24) != 0ULL) return 12;
+
+    /* 2. svcMapSharedMemory 17 MiB (0x1100000) for HLE_HANDLE_PL_SHM + verify seeded sfnt */
+    memset(r, 0, sizeof(r));
+    r[0] = pl_shm_h;
+    r[1] = shm_va;
+    r[2] = HLE_PL_SHMEM_SIZE;
+    r[3] = 1u; /* PROT_READ */
+    if (hle_svc_dispatch(HLE_SVC_MAP_SHARED_MEMORY, r) != 0ULL) return 13;
+    if (!hle_is_guest_range_mapped(shm_va, HLE_PL_SHMEM_SIZE)) return 14;
+    const uint8_t *font = arena + shm_va;
+    if (get_be32(font + 0) != 0x00010000u) return 15;
+    uint16_t num_tables = (uint16_t)(((uint16_t)font[4] << 8) | font[5]);
+    if (num_tables != 9u) return 16;
+    uint32_t whole_sum = 0u;
+    for (size_t off = 0u; off < 368u; off += 4u) {
+        whole_sum += get_be32(font + off);
+    }
+    if (whole_sum != 0xB1B0AFBAu) return 17;
+
+    /* 3. GetSharedFontInOrderOfPriority (cmd=5) via B buffers */
+    uint64_t types_va = scratch_va + 0x1000ULL;
+    uint64_t offs_va  = scratch_va + 0x2000ULL;
+    uint64_t sizes_va = scratch_va + 0x3000ULL;
+    memset(arena + types_va, 0xAA, 64);
+    memset(arena + offs_va, 0xAA, 64);
+    memset(arena + sizes_va, 0xAA, 64);
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (3u << 24));
+    put_u32(tls + 4, 10u);
+    encode_b(tls + 8, types_va, 24ULL);
+    encode_b(tls + 20, offs_va, 24ULL);
+    encode_b(tls + 32, sizes_va, 24ULL);
+    put_u32(tls + 48, 0x49434653u); put_u32(tls + 56, 5u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_PL, tls, sizeof(tls)) != 0) return 18;
+    if (get_u64(tls + 24) != 0ULL || tls[32] != 1u || get_u32(tls + 36) != 1u) return 19;
+    if (get_u32(arena + types_va) != 0u || get_u32(arena + offs_va) != 0u ||
+        get_u32(arena + sizes_va) != HLE_PL_FONT_SIZE) return 20;
+
+    /* 4. GetSharedFontInOrderOfPriority (cmd=5) via C buffers */
+    memset(arena + types_va, 0x55, 64);
+    memset(arena + offs_va, 0x55, 64);
+    memset(arena + sizes_va, 0x55, 64);
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u);
+    put_u32(tls + 4, 10u | (5u << 10)); /* cmode=5 -> 3 C descriptors at offset 56 */
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 5u);
+    encode_c(tls + 56, types_va, 24ULL);
+    encode_c(tls + 64, offs_va, 24ULL);
+    encode_c(tls + 72, sizes_va, 24ULL);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_PL, tls, sizeof(tls)) != 0) return 21;
+    if (get_u64(tls + 24) != 0ULL || tls[32] != 1u || get_u32(tls + 36) != 1u) return 22;
+    if (get_u32(arena + types_va) != 0u || get_u32(arena + offs_va) != 0u ||
+        get_u32(arena + sizes_va) != HLE_PL_FONT_SIZE) return 23;
+
+    memset(r, 0, sizeof(r));
+    r[0] = pl_shm_h; r[1] = shm_va; r[2] = HLE_PL_SHMEM_SIZE;
+    if (hle_svc_dispatch(HLE_SVC_UNMAP_SHARED_MEMORY, r) != 0ULL) return 24;
+
+    /* 5. CMIF sm:GetService("nfp:user") -> HLE_HANDLE_NFP -> CreateUserInterface -> HLE_HANDLE_NFP_USER */
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 10u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 1u);
+    memcpy(tls + 32, "nfp:user", 8);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_SM, tls, sizeof(tls)) != 0) return 25;
+    uint32_t nfp_h = get_u32(tls + 12);
+    if (nfp_h != HLE_HANDLE_NFP || get_u64(tls + 24) != 0ULL) return 26;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(nfp_h, tls, sizeof(tls)) != 0) return 27;
+    uint32_t nfp_user_h = get_u32(tls + 12);
+    if (nfp_user_h != HLE_HANDLE_NFP_USER || get_u64(tls + 24) != 0ULL) return 28;
+
+    /* 6. IUser commands: Initialize (0), GetState (19), ListDevices (2), GetDeviceState (20), AttachAvailabilityChangeEvent (23), Finalize (1) */
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 12u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(nfp_user_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 29;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 19u);
+    if (hle_ipc_handle_cmif(nfp_user_h, tls, sizeof(tls)) != 0) return 30;
+    if (get_u64(tls + 24) != 0ULL || get_u32(tls + 32) != 1u) return 31;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 2u);
+    if (hle_ipc_handle_cmif(nfp_user_h, tls, sizeof(tls)) != 0) return 32;
+    if (get_u64(tls + 24) != 0ULL || get_u32(tls + 32) != 0u) return 33;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 23u);
+    if (hle_ipc_handle_cmif(nfp_user_h, tls, sizeof(tls)) != 0) return 34;
+    uint32_t nfp_ev = get_u32(tls + 12);
+    if (nfp_ev != HLE_HANDLE_NFP_EVENT || get_u64(tls + 24) != 0ULL) return 35;
+
+    /* Event starts unsignaled, then signals and clears cleanly via SVCs */
+    uint64_t handles_va = scratch_va + 0x4000ULL;
+    put_u32(arena + handles_va, nfp_ev);
+    memset(r, 0, sizeof(r));
+    r[1] = handles_va; r[2] = 1u; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, r) != 0xEA01ULL) return 36;
+    memset(r, 0, sizeof(r));
+    r[0] = nfp_ev;
+    if (hle_svc_dispatch(HLE_SVC_SIGNAL_EVENT, r) != 0ULL) return 37;
+    memset(r, 0, sizeof(r));
+    r[1] = handles_va; r[2] = 1u; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, r) != 0ULL || r[1] != 0ULL) return 38;
+    memset(r, 0, sizeof(r));
+    r[0] = nfp_ev;
+    if (hle_svc_dispatch(HLE_SVC_CLEAR_EVENT, r) != 0ULL) return 39;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 1u);
+    if (hle_ipc_handle_cmif(nfp_user_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 40;
+
+    /* 7. nfp:user Domain mode: ConvertCurrentObjectToDomain -> CreateUserInterface -> GetState */
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 5u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(nfp_h, tls, sizeof(tls)) != 0 || get_u32(tls + 32) != 1u) return 41;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 12u);
+    tls[16] = 1u; put_u32(tls + 20, 1u);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    if (hle_ipc_handle_cmif(nfp_h, tls, sizeof(tls)) != 0 || get_u32(tls + 16) != 1u) return 42;
+    uint32_t dom_user_obj = get_u32(tls + 48);
+    if (dom_user_obj != 2u) return 43;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 12u);
+    tls[16] = 1u; put_u32(tls + 20, dom_user_obj);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 19u);
+    if (hle_ipc_handle_cmif(nfp_h, tls, sizeof(tls)) != 0) return 44;
+    if (get_u64(tls + 40) != 0ULL || get_u32(tls + 48) != 1u) return 45;
+
+    munmap(arena, (size_t)arena_sz);
+    printf("PL_NFP_UNIT_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_pl_nfp.c"
+            bin_file = tdp / "test_pl_nfp"
+            c_file.write_text(harness, encoding="utf-8")
+            cmd = [
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                f"-I{RUNNER_DIR / 'include'}",
+                f"-I{RUNNER_DIR / 'deck_hw'}",
+                f"-I{RUNNER_DIR / 'src'}",
+                str(c_file),
+                str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+                *HLE_SRCS,
+                "-o", str(bin_file),
+            ]
+            subprocess.check_call(cmd)
+            out = subprocess.check_output([str(bin_file)], text=True).strip()
+            self.assertIn("PL_NFP_UNIT_OK", out)
+
 
