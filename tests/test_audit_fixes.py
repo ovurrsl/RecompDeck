@@ -379,9 +379,9 @@ class AuditFixesTests(unittest.TestCase):
         self.assertIn("dual_unwinder_snapshot_regs(regs_x0_x7, 0, 0)", main_c)
 
         # Save durability: flush_saves must commit journaled staging files,
-        # not just fsync the directory (atomic_save_commit wired in main.c).
+        # not just fsync the directory (atomic_save_commit_all wired in main.c).
         self.assertIn('#include "atomic_save.h"', main_c)
-        self.assertIn("atomic_save_commit(g_save_dir, rel_names[i])", main_c)
+        self.assertIn("atomic_save_commit_all(g_save_dir)", main_c)
 
         # Lifter emits the snapshot call on every indirect branch dispatch.
         prog = lift_arm64_text_to_c(
