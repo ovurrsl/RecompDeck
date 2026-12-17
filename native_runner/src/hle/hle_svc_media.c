@@ -230,6 +230,7 @@ typedef struct {
     int touch_active;
     int sixaxis_active;
     uint8_t sixaxis_fusion;
+    float seven_sixaxis_fusion_strength;
     int64_t joy_hold_type;
     int64_t handheld_activation_mode;
     uint32_t npad_update_ev_wh[MEDIA_HID_MAX_NPADS];
@@ -247,6 +248,7 @@ static MediaHidState g_hid = {
     .touch_active = 0,
     .sixaxis_active = 0,
     .sixaxis_fusion = 1u,
+    .seven_sixaxis_fusion_strength = 0.04f,
     .joy_hold_type = 0,
     .handheld_activation_mode = 0,
 };
@@ -578,6 +580,32 @@ static int media_handle_hid(HleCmifCtx *ctx) {
                 }
             }
         }
+        return 1;
+    }
+
+    case 304u: /* ActivateSevenSixAxisSensor */
+    case 305u: /* StartSevenSixAxisSensor */
+    case 306u: /* InitializeSevenSixAxisSensor */
+    case 307u: /* FinalizeSevenSixAxisSensor */
+    case 310u: /* ResetSevenSixAxisSensorTimestamp */
+        return 1;
+
+    case 308u: { /* SetSevenSixAxisSensorFusionStrength */
+        if (media_raw_avail(ctx, 16u, 4u)) {
+            float strength = media_read_f32(ctx->tls_buf + ctx->off + 16u);
+            pthread_mutex_lock(&g_media_mtx);
+            g_hid.seven_sixaxis_fusion_strength = strength;
+            pthread_mutex_unlock(&g_media_mtx);
+        }
+        return 1;
+    }
+
+    case 309u: { /* GetSevenSixAxisSensorFusionStrength */
+        pthread_mutex_lock(&g_media_mtx);
+        float strength = g_hid.seven_sixaxis_fusion_strength;
+        pthread_mutex_unlock(&g_media_mtx);
+        memcpy(payload, &strength, 4);
+        *ctx->payload_sz = 4u;
         return 1;
     }
 
@@ -1028,6 +1056,7 @@ typedef struct {
     uint32_t rendering_time_limit;
     uint32_t event_wh;
     uint32_t event_rh;
+    uint64_t elapsed_frame_count;
     MediaAudrenVoiceRuntime voices[MEDIA_AUDREN_MAX_VOICES];
 } MediaAudrenInstance;
 
@@ -1228,19 +1257,20 @@ static void audren_process_update(
     uint32_t in_sinks_sz = media_read_u32(in_hdr_bytes + 0x1Cu);
     uint32_t in_perf_sz = media_read_u32(in_hdr_bytes + 0x20u);
     (void)in_mixes_sz;
+    (void)in_perf_sz;
 
     uint32_t pool_cnt = in_pools_sz / 0x20u;
     uint32_t voice_stride = 0x170u;
     uint32_t voice_cnt = 0u;
-    if (inst->voice_count > 0u && in_voices_sz >= inst->voice_count * 0x100u) {
+    if (inst->voice_count > 0u && (size_t)in_voices_sz >= (size_t)inst->voice_count * 0x100u) {
         voice_cnt = inst->voice_count;
         voice_stride = in_voices_sz / inst->voice_count;
     } else {
         voice_cnt = in_voices_sz / 0x170u;
     }
-    uint32_t effect_cnt = (inst->effect_count > 0u && in_effects_sz >= inst->effect_count * 0x20u)
+    uint32_t effect_cnt = (inst->effect_count > 0u && (size_t)in_effects_sz >= (size_t)inst->effect_count * 0x20u)
         ? inst->effect_count : (in_effects_sz / 0xC0u);
-    uint32_t sink_cnt = (inst->sink_count > 0u && in_sinks_sz >= inst->sink_count * 0x20u)
+    uint32_t sink_cnt = (inst->sink_count > 0u && (size_t)in_sinks_sz >= (size_t)inst->sink_count * 0x20u)
         ? inst->sink_count : (in_sinks_sz / 0x140u);
 
     size_t out_cap = (size_t)out_buf->size;
@@ -1251,25 +1281,37 @@ static void audren_process_update(
         return;
     }
 
-    uint32_t out_behav_sz = (in_behav_sz > 0u && 0x40u + 0xB0u <= out_cap) ? 0xB0u : 0u;
-    size_t cursor = 0x40u + (size_t)out_behav_sz;
+    /* Output order after 0x40 header:
+     *   MemoryPool -> Voice -> Effect -> Sink -> PerformanceMetrics (0x10) -> Behavior (0xB0) -> RenderInfo (0x10)
+     */
+    const size_t fixed_tail_sz = 0x10u + 0xB0u + 0x10u;
+    size_t var_cap = (out_cap >= 0x40u + fixed_tail_sz)
+        ? (out_cap - 0x40u - fixed_tail_sz)
+        : (out_cap - 0x40u);
 
-    size_t max_pools = (out_cap - cursor) / 0x10u;
+    size_t cursor = 0x40u;
+
+    /* 1. MemoryPool (out_hdr+0x08, pool_cnt * 0x10) */
+    size_t max_pools = var_cap / 0x10u;
     if ((size_t)pool_cnt > max_pools) pool_cnt = (uint32_t)max_pools;
     uint32_t out_pools_sz = pool_cnt * 0x10u;
     size_t in_pool_off = 0x40u + (size_t)in_behav_sz;
     for (uint32_t i = 0u; i < pool_cnt; i++) {
-        uint32_t st = 2u; /* Attached */
-        if (in_mem && in_pool_off + (size_t)i * 0x20u + 0x14u <= in_sz) {
+        uint32_t st = 0u;
+        if (in_mem && in_pool_off <= in_sz &&
+            (size_t)i * 0x20u + 0x14u <= in_sz - in_pool_off) {
             uint32_t req_st = media_read_u32(in_mem + in_pool_off + (size_t)i * 0x20u + 0x10u);
-            if (req_st == 3u || req_st == 4u) st = 4u; /* Detached */
-            else if (req_st == 0u) st = 0u;
+            if (req_st == 4u) st = 5u;      /* RequestAttach -> Attached */
+            else if (req_st == 2u) st = 3u; /* RequestDetach -> Detached */
+            else if (req_st == 5u || req_st == 3u) st = req_st;
         }
         memcpy(out_mem + cursor + (size_t)i * 0x10u, &st, 4);
     }
     cursor += (size_t)out_pools_sz;
 
-    size_t max_voices = (out_cap - cursor) / 0x10u;
+    /* 2. Voice (out_hdr+0x0C, voice_cnt * 0x10) */
+    size_t rem_var = (0x40u + var_cap >= cursor) ? (0x40u + var_cap - cursor) : 0u;
+    size_t max_voices = rem_var / 0x10u;
     if ((size_t)voice_cnt > max_voices) voice_cnt = (uint32_t)max_voices;
     uint32_t out_voices_sz = voice_cnt * 0x10u;
     size_t in_voice_off = in_pool_off + (size_t)in_pools_sz;
@@ -1282,7 +1324,8 @@ static void audren_process_update(
 
     for (uint32_t v = 0u; v < voice_cnt; v++) {
         if (v < MEDIA_AUDREN_MAX_VOICES && inst->state == 0u && in_mem != NULL &&
-            in_voice_off + (size_t)(v + 1u) * (size_t)voice_stride <= in_sz) {
+            in_voice_off <= in_sz &&
+            (size_t)(v + 1u) * (size_t)voice_stride <= in_sz - in_voice_off) {
             audren_mix_voice(
                 in_mem + in_voice_off + (size_t)v * (size_t)voice_stride,
                 (size_t)voice_stride,
@@ -1311,21 +1354,55 @@ static void audren_process_update(
         (void)media_submit_pcm_channels(out_pcm, (size_t)sc, 2u);
     }
 
-    size_t max_effects = (out_cap - cursor) / 0x10u;
+    /* 3. Effect (out_hdr+0x14, effect_cnt * 0x90 for REV2+, 0x10 for REV1) */
+    rem_var = (0x40u + var_cap >= cursor) ? (0x40u + var_cap - cursor) : 0u;
+    size_t effect_stride = 0x90u;
+    if (effect_cnt > 0u) {
+        size_t need_90 = (size_t)effect_cnt * 0x90u + (size_t)sink_cnt * 0x20u;
+        size_t need_10 = (size_t)effect_cnt * 0x10u + (size_t)sink_cnt * 0x20u;
+        if (rem_var == need_10) {
+            effect_stride = 0x10u;
+        } else if (rem_var == need_90) {
+            effect_stride = 0x90u;
+        } else if (rev == 0x31564552u) { /* 'REV1' */
+            effect_stride = 0x10u;
+        } else if (rem_var >= need_90) {
+            effect_stride = 0x90u;
+        } else {
+            effect_stride = 0x10u;
+        }
+    }
+    size_t max_effects = rem_var / effect_stride;
     if ((size_t)effect_cnt > max_effects) effect_cnt = (uint32_t)max_effects;
-    uint32_t out_effects_sz = effect_cnt * 0x10u;
+    uint32_t out_effects_sz = effect_cnt * (uint32_t)effect_stride;
     cursor += (size_t)out_effects_sz;
 
-    size_t max_sinks = (out_cap - cursor) / 0x20u;
+    /* 4. Sink (out_hdr+0x1C, sink_cnt * 0x20) */
+    rem_var = (0x40u + var_cap >= cursor) ? (0x40u + var_cap - cursor) : 0u;
+    size_t max_sinks = rem_var / 0x20u;
     if ((size_t)sink_cnt > max_sinks) sink_cnt = (uint32_t)max_sinks;
     uint32_t out_sinks_sz = sink_cnt * 0x20u;
     cursor += (size_t)out_sinks_sz;
 
-    uint32_t out_perf_sz = (in_perf_sz > 0u && cursor + 0x10u <= out_cap)
-        ? ((cursor + (size_t)in_perf_sz <= out_cap) ? in_perf_sz : 0u)
-        : 0u;
+    /* 5. PerformanceMetrics (out_hdr+0x20, always 0x10) */
+    uint32_t out_perf_sz = (cursor + 0x10u <= out_cap) ? 0x10u : 0u;
     cursor += (size_t)out_perf_sz;
 
+    /* 6. Behavior (out_hdr+0x04, always 0xB0, zeroed so error_count == 0 at +0xA0) */
+    uint32_t out_behav_sz = (cursor + 0xB0u <= out_cap) ? 0xB0u : 0u;
+    cursor += (size_t)out_behav_sz;
+
+    /* 7. RenderInfo (out_hdr+0x28, always 0x10, +0x00 = elapsed_frame_count) */
+    uint32_t out_render_sz = (cursor + 0x10u <= out_cap) ? 0x10u : 0u;
+    if (out_render_sz == 0x10u) {
+        if (inst->state == 0u) {
+            inst->elapsed_frame_count++;
+        }
+        memcpy(out_mem + cursor + 0x00u, &inst->elapsed_frame_count, 8);
+    }
+    cursor += (size_t)out_render_sz;
+
+    /* 8. Write out_hdr (0x40 bytes) */
     uint32_t total_sz = (uint32_t)cursor;
     memcpy(out_mem + 0x00u, &rev, 4);
     memcpy(out_mem + 0x04u, &out_behav_sz, 4);
@@ -1334,6 +1411,7 @@ static void audren_process_update(
     memcpy(out_mem + 0x14u, &out_effects_sz, 4);
     memcpy(out_mem + 0x1Cu, &out_sinks_sz, 4);
     memcpy(out_mem + 0x20u, &out_perf_sz, 4);
+    memcpy(out_mem + 0x28u, &out_render_sz, 4);
     memcpy(out_mem + 0x3Cu, &total_sz, 4);
 
     (void)hle_ipc_buf_write(out_buf, out_mem, cursor);
@@ -1583,6 +1661,7 @@ static int media_handle_audren_inst(HleCmifCtx *ctx) {
 
         pthread_mutex_lock(&g_media_mtx);
         memcpy(inst->voices, snap.voices, sizeof(inst->voices));
+        inst->elapsed_frame_count = snap.elapsed_frame_count;
         pthread_mutex_unlock(&g_media_mtx);
         return 1;
     }
