@@ -234,9 +234,10 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
         payload_sz = 16;
     }
 
-    size_t clear_sz = (payload_sz > 0 && tls_len >= 48u) ? 48u : 32u;
-    memset(tls_buf, 0, clear_sz);
     uint32_t data_words = (payload_sz > 0 && tls_len >= 48u) ? 12u : 8u;
+    size_t clear_sz = 16u + (size_t)data_words * 4u;
+    if (clear_sz > tls_len) clear_sz = tls_len;
+    memset(tls_buf, 0, clear_sz);
     uint32_t rh0 = 0;
     uint32_t rh1 = out_handle ? ((1u << 31) | data_words) : data_words;
     memcpy(tls_buf + 0, &rh0, 4);
