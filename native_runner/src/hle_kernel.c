@@ -341,7 +341,6 @@ void hle_hid_write_buttons(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx,
     /* HidCommonLifoHeader: unused, buffer_count */
     memcpy(lifo + 0, &unused, 8);
     memcpy(lifo + 8, &buf_count, 8);
-    memcpy(state + 0, &sampling, 8);
     memcpy(state + 8, &buttons, 8);
     memcpy(state + 16, &lx, 4);
     memcpy(state + 20, &ly, 4);
@@ -349,6 +348,8 @@ void hle_hid_write_buttons(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx,
     memcpy(state + 28, &ry, 4);
     memcpy(state + 32, &attributes, 4);
     memcpy(state + 36, &reserved, 4);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    memcpy(state + 0, &sampling, 8);
 }
 
 uint32_t hle_service_lookup(const char *name) {
@@ -1137,7 +1138,9 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
     pthread_once(&g_sync_once, hle_sync_init_once);
     switch (svc_id) {
         case HLE_SVC_SET_HEAP_SIZE:
+            pthread_mutex_lock(&g_sched_mtx);
             g_heap_size = x[0]; /* svcSetHeapSize(size): size arrives in x0 */
+            pthread_mutex_unlock(&g_sched_mtx);
             x[0] = 0;
             x[1] = HLE_GUEST_HEAP_BASE;
             return 0;
@@ -1705,9 +1708,42 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             x[0] = 0;
             return 0;
         case HLE_SVC_GET_INFO: {
-            /* InfoType 6 (total memory) arrives in x0 with the SVC ABI; accept
-               x1 as well so wrapper conventions that shift args still work. */
-            uint64_t value = (x[0] == 6 || x[1] == 6) ? (4ULL * 1024ULL * 1024ULL * 1024ULL) : 0ULL;
+            /* Real Horizon ABI passes info_id in x1, handle in x2, sub_id in x3,
+               returning value in x1. Keep x0==6 fallback when x1==0 for legacy tests. */
+            uint64_t info_id = (x[1] == 0ULL && x[0] == 6ULL) ? 6ULL : x[1];
+            uint64_t sub_id = x[3];
+            uint64_t heap_sz = 0ULL;
+            if (info_id == 7ULL || info_id == 22ULL) {
+                pthread_mutex_lock(&g_sched_mtx);
+                heap_sz = g_heap_size;
+                pthread_mutex_unlock(&g_sched_mtx);
+            }
+            uint64_t value = 0ULL;
+            switch (info_id) {
+                case 0ULL:  value = 0x7ULL; break; /* AllowedCpuIdBitmask */
+                case 1ULL:  value = 0x0FFFFFFFF0000000ULL; break; /* AllowedThreadPriorityMask */
+                case 2ULL:  value = 0x2000000000ULL; break; /* AliasRegionAddress */
+                case 3ULL:  value = 0x1000000000ULL; break; /* AliasRegionSize */
+                case 4ULL:  value = HLE_GUEST_HEAP_BASE; break; /* HeapRegionAddress */
+                case 5ULL:  value = 0x40000000ULL; break; /* HeapRegionSize */
+                case 6ULL:  value = 4ULL * 1024ULL * 1024ULL * 1024ULL; break; /* TotalMemorySize */
+                case 7ULL:  value = heap_sz; break; /* UsedMemorySize */
+                case 11ULL: value = 0x5245434F4D50444BULL ^ (sub_id * 0x9E3779B97F4A7C15ULL); break; /* RandomEntropy */
+                case 12ULL: value = 0x08000000ULL; break; /* AslrRegionAddress */
+                case 13ULL: value = 0x7FF8000000ULL; break; /* AslrRegionSize */
+                case 14ULL: value = 0x70000000ULL; break; /* StackRegionAddress */
+                case 15ULL: value = 0x200000ULL; break; /* StackRegionSize */
+                case 18ULL: value = 0x0100000000001000ULL; break; /* ProgramId */
+                case 21ULL: value = 4ULL * 1024ULL * 1024ULL * 1024ULL; break; /* TotalNonSystemMemorySize */
+                case 22ULL: value = heap_sz; break; /* UsedNonSystemMemorySize */
+                case 23ULL: value = 1ULL; break; /* IsApplication */
+                default:    value = 0ULL; break;
+            }
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcGetInfo(id=%llu, sub=%llu) -> 0x%llx\n",
+                        (unsigned long long)info_id, (unsigned long long)sub_id,
+                        (unsigned long long)value);
+            }
             x[0] = 0;
             x[1] = value;
             return 0;

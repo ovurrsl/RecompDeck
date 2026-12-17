@@ -959,3 +959,98 @@ int _start(void) {
 }
 """
         self.assertEqual(self._compile_and_run_nro(src), 0)
+
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck runtime test only")
+    def test_svc_get_info_abi_and_types_unit(self):
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+
+        harness = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "hle_kernel.h"
+
+int main(void) {
+    hle_kernel_init(NULL, 0);
+
+    /* Legacy convention: x0 == 6, x1 == 0 */
+    uint64_t r[8];
+    memset(r, 0, sizeof(r));
+    r[0] = 6ULL;
+    if (hle_svc_dispatch(HLE_SVC_GET_INFO, r) != 0ULL || r[0] != 0ULL ||
+        r[1] != (4ULL * 1024ULL * 1024ULL * 1024ULL)) return 1;
+
+    /* SetHeapSize -> 64 MiB, verify info_id 7 & 22 */
+    memset(r, 0, sizeof(r));
+    r[0] = 0x4000000ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_HEAP_SIZE, r) != 0ULL || r[1] != HLE_GUEST_HEAP_BASE) return 2;
+
+    const struct {
+        uint64_t id;
+        uint64_t sub;
+        uint64_t expected;
+    } cases[] = {
+        { 0ULL,  0ULL, 0x7ULL },
+        { 1ULL,  0ULL, 0x0FFFFFFFF0000000ULL },
+        { 2ULL,  0ULL, 0x2000000000ULL },
+        { 3ULL,  0ULL, 0x1000000000ULL },
+        { 4ULL,  0ULL, HLE_GUEST_HEAP_BASE },
+        { 5ULL,  0ULL, 0x40000000ULL },
+        { 6ULL,  0ULL, 4ULL * 1024ULL * 1024ULL * 1024ULL },
+        { 7ULL,  0ULL, 0x4000000ULL },
+        { 12ULL, 0ULL, 0x08000000ULL },
+        { 13ULL, 0ULL, 0x7FF8000000ULL },
+        { 14ULL, 0ULL, 0x70000000ULL },
+        { 15ULL, 0ULL, 0x200000ULL },
+        { 18ULL, 0ULL, 0x0100000000001000ULL },
+        { 21ULL, 0ULL, 4ULL * 1024ULL * 1024ULL * 1024ULL },
+        { 22ULL, 0ULL, 0x4000000ULL },
+        { 23ULL, 0ULL, 1ULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        memset(r, 0, sizeof(r));
+        r[0] = 0x70001000ULL; /* Horizon out pointer in x0 */
+        r[1] = cases[i].id;
+        r[2] = HLE_HANDLE_PROCESS;
+        r[3] = cases[i].sub;
+        if (hle_svc_dispatch(HLE_SVC_GET_INFO, r) != 0ULL || r[0] != 0ULL ||
+            r[1] != cases[i].expected) {
+            return 10 + (int)i;
+        }
+    }
+
+    /* RandomEntropy (id=11) returns non-zero distinct values for sub 0 vs 1 */
+    uint64_t e0 = 0, e1 = 0;
+    memset(r, 0, sizeof(r));
+    r[1] = 11ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_GET_INFO, r) != 0ULL) return 40;
+    e0 = r[1];
+    memset(r, 0, sizeof(r));
+    r[1] = 11ULL; r[3] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_GET_INFO, r) != 0ULL) return 41;
+    e1 = r[1];
+    if (e0 == 0ULL || e1 == 0ULL || e0 == e1) return 42;
+
+    printf("SVC_GET_INFO_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_getinfo.c"
+            bin_file = tdp / "test_getinfo"
+            c_file.write_text(harness, encoding="utf-8")
+            cmd = [
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                f"-I{RUNNER_DIR / 'deck_hw'}",
+                f"-I{RUNNER_DIR / 'src'}",
+                str(c_file),
+                str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+                str(RUNNER_DIR / "src" / "hle_kernel.c"),
+                "-o", str(bin_file),
+            ]
+            subprocess.check_call(cmd)
+            out = subprocess.check_output([str(bin_file)], text=True).strip()
+            self.assertIn("SVC_GET_INFO_OK", out)

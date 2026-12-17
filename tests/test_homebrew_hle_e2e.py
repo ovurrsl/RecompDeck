@@ -353,7 +353,7 @@ int _start(void) {
             rc = asyncio.run(_run())
             self.assertEqual(rc, 108)
 
-    def _run_aarch64_nro(self, src: str) -> int:
+    def _run_aarch64_nro(self, src: str, extra_args: tuple[str, ...] = ()) -> int:
         from tools.nrotest.build_nro import BASE, build
 
         img = load_nro(build(src, "-O1"), BASE)
@@ -383,6 +383,7 @@ int _start(void) {
             async def _run():
                 proc = await asyncio.create_subprocess_exec(
                     str(RUNNER),
+                    *extra_args,
                     "--lib",
                     str(so),
                     "--load",
@@ -1167,6 +1168,173 @@ int _start(void) {
 }
 """
         self.assertEqual(self._run_aarch64_nro(src), 97)
+
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck E2E only")
+    def test_guest_nro_windowed_3d_gamepad_audio_e2e(self):
+        src = r"""
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+
+static inline u64 svc_connect_port(const char *name, u32 *out_handle) {
+    register u64 x0 __asm__("x0") = (u64)name;
+    register u64 x1 __asm__("x1");
+    __asm__ volatile("svc #0x1F" : "+r"(x0), "=r"(x1) : : "memory");
+    *out_handle = (u32)x1;
+    return x0;
+}
+
+static inline u64 svc_send_sync(u32 handle) {
+    register u64 x0 __asm__("x0") = (u64)handle;
+    __asm__ volatile("svc #0x21" : "+r"(x0) : : "memory");
+    return x0;
+}
+
+static inline u32 pb_inc(u32 method, u32 count) {
+    return (1u << 29) | ((count & 0x1FFFu) << 16) | (method & 0x1FFFu);
+}
+
+static inline u32 pb_imm(u32 method, u32 val) {
+    return (4u << 29) | ((val & 0x1FFFu) << 16) | (method & 0x1FFFu);
+}
+
+static u32 sm_get_service(volatile u32 *tls, u32 sm_h, const char name[8]) {
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 4u; tls[1] = 8u; tls[4] = 0x49434653u; tls[6] = 1u;
+    volatile char *dst = (volatile char *)&tls[8];
+    for (int i = 0; i < 8; i++) dst[i] = name[i];
+    if (svc_send_sync(sm_h) != 0 || tls[4] != 0x4F434653u) return 0;
+    return tls[3];
+}
+
+static u32 float_bits(float f) {
+    union { float f; u32 u; } v;
+    v.f = f;
+    return v.u;
+}
+
+__attribute__((section(".text.start")))
+int _start(void) {
+    volatile u32 *tls = (volatile u32 *)0x6FFE0000ULL;
+    u64 heap = 0x1000000000ULL;
+
+    u32 sm_h = 0;
+    if (svc_connect_port("sm:", &sm_h) != 0 || sm_h == 0) return 1;
+
+    const char s_nvdrv[8] = {'n','v','d','r','v',0,0,0};
+    const char s_vi[8] = {'v','i',':','u',0,0,0,0};
+    const char s_hid[8] = {'h','i','d',0,0,0,0,0};
+    const char s_aud[8] = {'a','u','d','o','u','t',':','u'};
+
+    u32 nvdrv_h = sm_get_service(tls, sm_h, s_nvdrv);
+    u32 vi_h = sm_get_service(tls, sm_h, s_vi);
+    u32 hid_h = sm_get_service(tls, sm_h, s_hid);
+    u32 aud_h = sm_get_service(tls, sm_h, s_aud);
+    if (!nvdrv_h || !vi_h || !hid_h || !aud_h) return 2;
+
+    /* vi:u -> OpenDisplay; hid -> GetSharedMemory; audout:u -> OpenAudioOut */
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 4u; tls[1] = 8u; tls[4] = 0x49434653u; tls[6] = 0u;
+    if (svc_send_sync(vi_h) != 0 || tls[3] == 0) return 3;
+    u32 vi_disp = tls[3];
+
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 4u; tls[1] = 8u; tls[4] = 0x49434653u; tls[6] = 0u;
+    if (svc_send_sync(hid_h) != 0 || tls[3] == 0) return 4;
+
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 4u; tls[1] = 8u; tls[4] = 0x49434653u; tls[6] = 1u;
+    if (svc_send_sync(aud_h) != 0 || tls[3] == 0) return 5;
+    u32 aud_dev = tls[3];
+
+    volatile u32 *zptr = (volatile u32 *)heap;
+    for (u32 i = 0; i < 0x1800u; i++) zptr[i] = 0u;
+
+    /* VertexB SPH + pass pos from attr0 + UBO color tint */
+    volatile u32 *vs_sph = (volatile u32 *)(heap + 0x0000ULL);
+    vs_sph[0] = 0x461u;
+    volatile u64 *vs_code = (volatile u64 *)(heap + 0x0050ULL);
+    u64 ctrl = 0x001FC000FC0007E0ULL;
+    u64 pred = 7ULL << 16;
+    u64 regz = 255ULL;
+    vs_code[0] = ctrl;
+    vs_code[1] = (0xEFD8ULL << 48) | (3ULL << 47) | (regz << 39) | (0x80ULL << 20) | pred | (regz << 8) | 0ULL;
+    vs_code[2] = (0xEFF0ULL << 48) | (3ULL << 47) | (regz << 39) | (0x70ULL << 20) | pred | (regz << 8) | 0ULL;
+    vs_code[3] = (0xE300ULL << 48) | pred | 15ULL;
+
+    /* Fragment SPH + LDC cbuf0 RGBA */
+    volatile u32 *fs_sph = (volatile u32 *)(heap + 0x1000ULL);
+    fs_sph[0] = 0x1461u;
+    fs_sph[0x48 / 4] = 0xFu;
+    volatile u64 *fs_code = (volatile u64 *)(heap + 0x1050ULL);
+    fs_code[0] = ctrl;
+    fs_code[1] = (0xEF90ULL << 48) | (3ULL << 48) | (0x0000ULL << 20) | pred | (regz << 8) | 0ULL;
+    fs_code[2] = (0xE300ULL << 48) | pred | 15ULL;
+
+    /* Triangle vertices (normalized coords) at heap + 0x2000 */
+    volatile u32 *verts = (volatile u32 *)(heap + 0x2000ULL);
+    verts[0] = float_bits(-0.6f); verts[1] = float_bits(-0.6f); verts[2] = 0u; verts[3] = float_bits(1.0f);
+    verts[4] = float_bits(0.0f);  verts[5] = float_bits(0.7f);  verts[6] = 0u; verts[7] = float_bits(1.0f);
+    verts[8] = float_bits(0.6f);  verts[9] = float_bits(-0.6f); verts[10] = 0u; verts[11] = float_bits(1.0f);
+
+    /* Short PCM16 stereo chime (240 frames) at heap + 0x6000 */
+    volatile short *pcm = (volatile short *)(heap + 0x6000ULL);
+    for (u32 i = 0; i < 240u; i++) {
+        short s = (short)((i & 8u) ? 400 : -400);
+        pcm[i * 2u] = s;
+        pcm[i * 2u + 1u] = s;
+    }
+
+    for (u32 frame = 0; frame < 12u; frame++) {
+        volatile u32 *ubo = (volatile u32 *)(heap + 0x3000ULL);
+        ubo[0] = float_bits(0.15f + 0.06f * (float)frame);
+        ubo[1] = float_bits(0.9f - 0.05f * (float)frame);
+        ubo[2] = float_bits(0.25f + 0.04f * (float)frame);
+        ubo[3] = float_bits(1.0f);
+
+        volatile u32 *pb = (volatile u32 *)(heap + 0x4400ULL);
+        u32 n = 0;
+        pb[n++] = pb_inc(0x0200u, 5u);
+        pb[n++] = 0x10u; pb[n++] = 0x10000u; pb[n++] = 320u; pb[n++] = 200u; pb[n++] = 0xC7u;
+        pb[n++] = pb_inc(0x0360u, 4u);
+        pb[n++] = float_bits(0.05f); pb[n++] = float_bits(0.07f); pb[n++] = float_bits(0.12f); pb[n++] = float_bits(1.0f);
+        pb[n++] = pb_imm(0x0674u, 0x3Fu);
+        pb[n++] = pb_inc(0x0582u, 2u); pb[n++] = 0x10u; pb[n++] = 0u;
+        pb[n++] = pb_inc(0x0810u, 2u); pb[n++] = 0x11u; pb[n++] = 0x0000u;
+        pb[n++] = pb_inc(0x0850u, 2u); pb[n++] = 0x51u; pb[n++] = 0x1000u;
+        pb[n++] = pb_inc(0x08E0u, 3u); pb[n++] = 256u; pb[n++] = 0x10u; pb[n++] = 0x3000u;
+        pb[n++] = pb_imm(0x0924u, 1u);
+        pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = 16u; pb[n++] = 0x10u; pb[n++] = 0x2000u; pb[n++] = 48u;
+        pb[n++] = pb_imm(0x0585u, 4u);
+        pb[n++] = pb_inc(0x035Eu, 2u); pb[n++] = 0u; pb[n++] = 3u;
+
+        for (int i = 0; i < 16; i++) tls[i] = 0;
+        tls[0] = 4u; tls[1] = 12u; tls[4] = 0x49434653u; tls[6] = 1u;
+        volatile u64 *args = (volatile u64 *)&tls[8];
+        args[0] = heap + 0x4400ULL;
+        args[1] = (u64)(n * 4u);
+        if (svc_send_sync(nvdrv_h) != 0 || (int)tls[8] != 0) return 6;
+
+        /* Submit short chime audio + present to live windowed Vulkan swapchain */
+        for (int i = 0; i < 16; i++) tls[i] = 0;
+        tls[0] = 4u; tls[1] = 10u; tls[4] = 0x49434653u; tls[6] = 3u;
+        args[0] = (u64)pcm;
+        args[1] = 240ULL;
+        if (svc_send_sync(aud_dev) != 0) return 7;
+
+        for (int i = 0; i < 16; i++) tls[i] = 0;
+        tls[0] = 4u; tls[1] = 8u; tls[4] = 0x49434653u; tls[6] = 2031u;
+        if (svc_send_sync(vi_disp) != 0) return 8;
+
+        /* Read HidSharedMemory npad[0] sampling counter (valid mapped SHMEM check) */
+        volatile u64 *shmem_npad0 = (volatile u64 *)(0x50000000ULL + 0x9A00ULL + 0x28ULL + 0x10ULL);
+        (void)shmem_npad0[0];
+    }
+    return 0;
+}
+"""
+        self.assertEqual(self._run_aarch64_nro(src, extra_args=("--windowed",)), 0)
 
 
 if __name__ == "__main__":
