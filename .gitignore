@@ -4,6 +4,7 @@ __pycache__/
 recompforge/target/
 build/
 native_runner/deck-recomp-runner
+native_runner/build_obj/
 
 # Secrets / game dumps — never commit (project invariant)
 *.keys

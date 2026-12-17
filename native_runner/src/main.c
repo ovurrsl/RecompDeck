@@ -6,6 +6,7 @@
 #include "../deck_hw/virtual_clock.h"
 #include "../deck_hw/swkbd_osk.h"
 #include "../gpu_edenvk/gpu_edenvk.h"
+#include "../gpu_edenvk/edenvk_vma_sirit.h"
 #include "atomic_save.h"
 #include "blackbox_shm.h"
 #include "dual_unwinder.h"
@@ -321,6 +322,7 @@ int main(int argc, char **argv) {
     const char *explicit_lib = NULL;
     const char *patches_path = NULL;
     int present_test = 0;
+    int gpu_compute_test = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--run") == 0 && i + 1 < argc) {
@@ -331,7 +333,19 @@ int main(int argc, char **argv) {
             patches_path = argv[++i];
         } else if (strcmp(argv[i], "--present-test") == 0) {
             present_test = 1;
+        } else if (strcmp(argv[i], "--gpu-compute-test") == 0) {
+            gpu_compute_test = 1;
         }
+    }
+
+    if (gpu_compute_test) {
+        EdenVkContext vctx;
+        if (edenvk_init_device(&vctx) != 0) {
+            return 1;
+        }
+        int grc = edenvk_run_vma_sirit_compute_selftest(&vctx);
+        edenvk_destroy_device(&vctx);
+        return grc == 0 ? 0 : 1;
     }
 
     if (present_test) {

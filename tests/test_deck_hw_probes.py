@@ -147,11 +147,14 @@ int main(void) {
             c_file.write_text("#include <stdlib.h>\n" + harness, encoding="utf-8")
             cmd = [
                 cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                "-DVK_NO_PROTOTYPES",
+                f"-isystem{RUNNER_DIR / 'third_party'}",
                 f"-I{RUNNER_DIR / 'gpu_edenvk'}",
                 f"-I{RUNNER_DIR / 'deck_hw'}",
                 f"-I{RUNNER_DIR / 'src'}",
                 str(c_file),
                 str(RUNNER_DIR / "gpu_edenvk" / "gpu_edenvk.c"),
+                str(RUNNER_DIR / "third_party" / "volk" / "volk.c"),
                 str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
                 str(RUNNER_DIR / "src" / "hle_kernel.c"),
                 "-ldl", "-lm", "-o", str(bin_file),
@@ -167,6 +170,21 @@ int main(void) {
             self.assertIn("cmif_hid=0x1002", out)
             self.assertIn("sr=48000", out)
             self.assertIn("disp=1", out)
+
+    @unittest.skipIf(sys.platform == "win32", "Linux/SteamOS runtime probe only")
+    def test_vma_sirit_radv_compute_selftest(self):
+        runner = RUNNER_DIR / "deck-recomp-runner"
+        if not runner.is_file():
+            self.skipTest("deck-recomp-runner not built yet")
+        res = subprocess.run(
+            [str(runner), "--gpu-compute-test"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        combined = (res.stdout or "") + (res.stderr or "")
+        self.assertEqual(res.returncode, 0, f"--gpu-compute-test failed: {combined}")
+        self.assertIn("VMA_SIRIT_COMPUTE_OK", combined)
 
 
 if __name__ == "__main__":
