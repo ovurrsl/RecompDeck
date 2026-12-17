@@ -108,6 +108,7 @@ int _start(void) {
                 RECOMPDECK_SOCK_PATH=str(root / "s.sock"),
                 RECOMPDECK_BLACKBOX_PATH=str(root / "bb"),
             )
+            env.setdefault("RECOMPDECK_HEADLESS", "1")
 
             async def _run():
                 proc = await asyncio.create_subprocess_exec(
@@ -226,6 +227,7 @@ int _start(void) {
                 RECOMPDECK_SOCK_PATH=str(root / "s.sock"),
                 RECOMPDECK_BLACKBOX_PATH=str(root / "bb"),
             )
+            env.setdefault("RECOMPDECK_HEADLESS", "1")
 
             async def _run():
                 proc = await asyncio.create_subprocess_exec(
@@ -379,6 +381,8 @@ int _start(void) {
                 RECOMPDECK_SOCK_PATH=str(root / "s.sock"),
                 RECOMPDECK_BLACKBOX_PATH=str(root / "bb"),
             )
+            if "--windowed" not in extra_args:
+                env.setdefault("RECOMPDECK_HEADLESS", "1")
 
             async def _run():
                 proc = await asyncio.create_subprocess_exec(
@@ -791,11 +795,13 @@ int _start(void) {
     pb[n++] = pb_inc(0x0850u, 2u);
     pb[n++] = 0x51u; pb[n++] = 0x1000u;
     pb[n++] = pb_inc(0x0700u, 4u);
-    pb[n++] = 32u; pb[n++] = 0x10u; pb[n++] = 0x2000u; pb[n++] = 96u;
-    pb[n++] = pb_imm(0x0585u, 4u);
+    pb[n++] = (1u << 12) | 32u; pb[n++] = 0x10u; pb[n++] = 0x2000u; pb[n++] = 0u;
+    pb[n++] = pb_inc(0x07C0u, 2u);
+    pb[n++] = 0x10u; pb[n++] = 0x2000u + 96u - 1u;
+    pb[n++] = pb_imm(0x0586u, 4u);
     pb[n++] = pb_inc(0x035Du, 2u);
     pb[n++] = 0u; pb[n++] = 3u;
-    pb[n++] = pb_imm(0x0586u, 0u);
+    pb[n++] = pb_imm(0x0585u, 0u);
 
     /* Submit via nvdrv cmd_id=1 (submit pushbuffer) */
     for (int i = 0; i < 16; i++) tls[i] = 0;
@@ -937,8 +943,8 @@ int _start(void) {
     pb[n++] = pb_inc(0x0360u, 5u);
     pb[n++] = f_zero; pb[n++] = f_zero; pb[n++] = f_half; pb[n++] = f_one; pb[n++] = f_one;
     pb[n++] = pb_imm(0x0674u, 0x3Fu);
-    pb[n++] = pb_imm(0x048Cu, 1u);
     pb[n++] = pb_imm(0x04B3u, 1u);
+    pb[n++] = pb_imm(0x04BAu, 1u);
     pb[n++] = pb_imm(0x04C3u, 0x0201u);
     pb[n++] = pb_inc(0x0582u, 2u);
     pb[n++] = 0x10u; pb[n++] = 0u;
@@ -950,21 +956,29 @@ int _start(void) {
     /* Quad 1: Far Green */
     pb[n++] = pb_inc(0x08E0u, 3u); pb[n++] = 256u; pb[n++] = 0x10u; pb[n++] = 0x3000u;
     pb[n++] = pb_imm(0x0924u, (1u << 4) | 1u);
-    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = 16u; pb[n++] = 0x10u; pb[n++] = 0x2000u; pb[n++] = 64u;
-    pb[n++] = pb_imm(0x0585u, 4u);
+    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = (1u << 12) | 16u; pb[n++] = 0x10u; pb[n++] = 0x2000u; pb[n++] = 0u;
+    pb[n++] = pb_inc(0x07C0u, 2u); pb[n++] = 0x10u; pb[n++] = 0x2000u + 64u - 1u;
+    pb[n++] = pb_imm(0x0586u, 4u);
     pb[n++] = pb_inc(0x05F2u, 7u); pb[n++] = 0x10u; pb[n++] = 0x2400u; pb[n++] = 0u; pb[n++] = 12u; pb[n++] = 1u; pb[n++] = 0u; pb[n++] = 6u;
+    pb[n++] = pb_imm(0x0585u, 0u);
 
     /* Quad 2: Near Red */
     pb[n++] = pb_inc(0x08E0u, 3u); pb[n++] = 256u; pb[n++] = 0x10u; pb[n++] = 0x3100u;
     pb[n++] = pb_imm(0x0924u, (1u << 4) | 1u);
-    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = 16u; pb[n++] = 0x10u; pb[n++] = 0x2100u; pb[n++] = 64u;
+    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = (1u << 12) | 16u; pb[n++] = 0x10u; pb[n++] = 0x2100u; pb[n++] = 0u;
+    pb[n++] = pb_inc(0x07C0u, 2u); pb[n++] = 0x10u; pb[n++] = 0x2100u + 64u - 1u;
+    pb[n++] = pb_imm(0x0586u, 4u);
     pb[n++] = pb_inc(0x05F2u, 7u); pb[n++] = 0x10u; pb[n++] = 0x2400u; pb[n++] = 0u; pb[n++] = 12u; pb[n++] = 1u; pb[n++] = 0u; pb[n++] = 6u;
+    pb[n++] = pb_imm(0x0585u, 0u);
 
     /* Quad 3: Behind Yellow (rejected by depth test) */
     pb[n++] = pb_inc(0x08E0u, 3u); pb[n++] = 256u; pb[n++] = 0x10u; pb[n++] = 0x3200u;
     pb[n++] = pb_imm(0x0924u, (1u << 4) | 1u);
-    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = 16u; pb[n++] = 0x10u; pb[n++] = 0x2200u; pb[n++] = 64u;
+    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = (1u << 12) | 16u; pb[n++] = 0x10u; pb[n++] = 0x2200u; pb[n++] = 0u;
+    pb[n++] = pb_inc(0x07C0u, 2u); pb[n++] = 0x10u; pb[n++] = 0x2200u + 64u - 1u;
+    pb[n++] = pb_imm(0x0586u, 4u);
     pb[n++] = pb_inc(0x05F2u, 7u); pb[n++] = 0x10u; pb[n++] = 0x2400u; pb[n++] = 0u; pb[n++] = 12u; pb[n++] = 1u; pb[n++] = 0u; pb[n++] = 6u;
+    pb[n++] = pb_imm(0x0585u, 0u);
 
     for (int i = 0; i < 16; i++) tls[i] = 0;
     tls[0] = 4u; tls[1] = 12u; tls[4] = 0x49434653u; tls[6] = 1u;
@@ -1120,13 +1134,14 @@ int _start(void) {
     pb[n++] = f_zero; pb[n++] = f_zero; pb[n++] = f_zero; pb[n++] = f_one;
     pb[n++] = pb_imm(0x0674u, 0x3Fu);
 
-    pb[n++] = pb_imm(0x04D7u, 1u);
-    pb[n++] = pb_imm(0x04DCu, 1u);
-    pb[n++] = pb_imm(0x04DDu, 0x0302u);
-    pb[n++] = pb_imm(0x04DEu, 0x0303u);
-    pb[n++] = pb_imm(0x04DFu, 1u);
-    pb[n++] = pb_imm(0x04E0u, 0x0302u);
-    pb[n++] = pb_imm(0x04E2u, 0x0303u);
+    pb[n++] = pb_imm(0x04D8u, 1u);
+    pb[n++] = pb_imm(0x04CFu, 1u);
+    pb[n++] = pb_imm(0x04D0u, 1u);
+    pb[n++] = pb_imm(0x04D1u, 0x0302u);
+    pb[n++] = pb_imm(0x04D2u, 0x0303u);
+    pb[n++] = pb_imm(0x04D3u, 1u);
+    pb[n++] = pb_imm(0x04D4u, 0x0302u);
+    pb[n++] = pb_imm(0x04D6u, 0x0303u);
 
     pb[n++] = pb_imm(0x0646u, 1u);
     pb[n++] = pb_imm(0x0647u, 0x0901u);
@@ -1140,12 +1155,17 @@ int _start(void) {
     pb[n++] = pb_inc(0x08E0u, 3u); pb[n++] = 256u; pb[n++] = 0x10u; pb[n++] = 0x3000u;
     pb[n++] = pb_imm(0x0924u, 1u);
 
-    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = 32u; pb[n++] = 0x10u; pb[n++] = 0x2000u; pb[n++] = 128u;
-    pb[n++] = pb_imm(0x0585u, 4u);
+    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = (1u << 12) | 32u; pb[n++] = 0x10u; pb[n++] = 0x2000u; pb[n++] = 0u;
+    pb[n++] = pb_inc(0x07C0u, 2u); pb[n++] = 0x10u; pb[n++] = 0x2000u + 128u - 1u;
+    pb[n++] = pb_imm(0x0586u, 4u);
     pb[n++] = pb_inc(0x05F2u, 7u); pb[n++] = 0x10u; pb[n++] = 0x2400u; pb[n++] = 0u; pb[n++] = 12u; pb[n++] = 1u; pb[n++] = 0u; pb[n++] = 6u;
+    pb[n++] = pb_imm(0x0585u, 0u);
 
-    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = 32u; pb[n++] = 0x10u; pb[n++] = 0x2100u; pb[n++] = 128u;
+    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = (1u << 12) | 32u; pb[n++] = 0x10u; pb[n++] = 0x2100u; pb[n++] = 0u;
+    pb[n++] = pb_inc(0x07C0u, 2u); pb[n++] = 0x10u; pb[n++] = 0x2100u + 128u - 1u;
+    pb[n++] = pb_imm(0x0586u, 4u);
     pb[n++] = pb_inc(0x05F2u, 7u); pb[n++] = 0x10u; pb[n++] = 0x2420u; pb[n++] = 0u; pb[n++] = 12u; pb[n++] = 1u; pb[n++] = 0u; pb[n++] = 6u;
+    pb[n++] = pb_imm(0x0585u, 0u);
 
     for (int i = 0; i < 16; i++) tls[i] = 0;
     tls[0] = 4u; tls[1] = 12u; tls[4] = 0x49434653u; tls[6] = 1u;
@@ -1305,9 +1325,11 @@ int _start(void) {
         pb[n++] = pb_inc(0x0850u, 2u); pb[n++] = 0x51u; pb[n++] = 0x1000u;
         pb[n++] = pb_inc(0x08E0u, 3u); pb[n++] = 256u; pb[n++] = 0x10u; pb[n++] = 0x3000u;
         pb[n++] = pb_imm(0x0924u, 1u);
-        pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = 16u; pb[n++] = 0x10u; pb[n++] = 0x2000u; pb[n++] = 48u;
-        pb[n++] = pb_imm(0x0585u, 4u);
-        pb[n++] = pb_inc(0x035Eu, 2u); pb[n++] = 0u; pb[n++] = 3u;
+        pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = (1u << 12) | 16u; pb[n++] = 0x10u; pb[n++] = 0x2000u; pb[n++] = 0u;
+        pb[n++] = pb_inc(0x07C0u, 2u); pb[n++] = 0x10u; pb[n++] = 0x2000u + 48u - 1u;
+        pb[n++] = pb_imm(0x0586u, 4u);
+        pb[n++] = pb_inc(0x035Du, 2u); pb[n++] = 0u; pb[n++] = 3u;
+        pb[n++] = pb_imm(0x0585u, 0u);
 
         for (int i = 0; i < 16; i++) tls[i] = 0;
         tls[0] = 4u; tls[1] = 12u; tls[4] = 0x49434653u; tls[6] = 1u;

@@ -73,12 +73,33 @@ typedef struct EdenVkContext {
     uint32_t swapchain_image_count;
     uint32_t swapchain_width;
     uint32_t swapchain_height;
+    uint32_t swapchain_format;
+    uint32_t swapchain_color_space;
+    uint32_t swapchain_composite_alpha;
+    uint32_t swapchain_present_mode;
+    uint32_t swapchain_resize_needed;
+    void *sdl_syms;
+    uint64_t last_buttons;
+    int32_t last_lx;
+    int32_t last_ly;
+    int32_t last_rx;
+    int32_t last_ry;
 } EdenVkContext;
 
 int edenvk_init_device(EdenVkContext *ctx);
 int edenvk_create_window_surface(EdenVkContext *ctx, const char *title, int width, int height);
 int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int width, int height);
+int edenvk_recreate_swapchain(EdenVkContext *ctx, int width, int height);
 int edenvk_present_solid_color(EdenVkContext *ctx, float r, float g, float b);
+int edenvk_poll_events(EdenVkContext *ctx);
+int edenvk_get_gamepad_state(
+    EdenVkContext *ctx,
+    uint64_t *out_buttons,
+    int32_t *out_lx,
+    int32_t *out_ly,
+    int32_t *out_rx,
+    int32_t *out_ry
+);
 int edenvk_poll_events_and_gamepad(
     EdenVkContext *ctx,
     uint64_t *out_buttons,

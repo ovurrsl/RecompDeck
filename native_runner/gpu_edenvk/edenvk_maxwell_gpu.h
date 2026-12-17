@@ -14,6 +14,12 @@ extern "C" {
 
 typedef struct EdenVkMaxwellGpu EdenVkMaxwellGpu;
 typedef bool (*EdenVkGuestRangeOkFn)(uint64_t addr, uint64_t len);
+typedef bool (*EdenVkGmmuResolveFn)(
+    void *user_data,
+    uint64_t gpu_va,
+    uint64_t len,
+    uint64_t *out_guest_va
+);
 
 EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(
     EdenVkContext *vk_ctx,
@@ -21,9 +27,27 @@ EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(
     uint64_t guest_arena_size,
     EdenVkGuestRangeOkFn range_ok
 );
+void edenvk_set_gmmu_resolver(
+    EdenVkMaxwellGpu *gpu,
+    EdenVkGmmuResolveFn fn,
+    void *user_data
+);
 void edenvk_maxwell_gpu_destroy(EdenVkMaxwellGpu *gpu);
 int edenvk_maxwell_gpu_submit(EdenVkMaxwellGpu *gpu, const void *cmd_buf, size_t cmd_size);
+int edenvk_maxwell_gpu_submit_gpfifo(
+    EdenVkMaxwellGpu *gpu,
+    const uint64_t *entries,
+    size_t entry_count
+);
 int edenvk_maxwell_gpu_present(EdenVkMaxwellGpu *gpu, uint32_t swapchain_idx);
+int edenvk_maxwell_gpu_present_buffer(
+    EdenVkMaxwellGpu *gpu,
+    uint64_t buf_gpu_va,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride,
+    uint32_t format
+);
 
 /* Self-test: translates Maxwell VertexB + Fragment shaders to SPIR-V and executes
    a real indexed/array triangle draw pass on AMD RADV Vulkan with RGBA8 readback. */

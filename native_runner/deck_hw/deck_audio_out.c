@@ -3,6 +3,7 @@
 #include "deck_audio_out.h"
 #include <miniaudio/miniaudio_cfg.h>
 
+#include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -18,6 +19,7 @@
 #define DECK_AUDIO_RB_FRAMES 9600u /* 200 ms @ 48 kHz */
 
 static pthread_mutex_t g_audio_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_cb_mtx = PTHREAD_MUTEX_INITIALIZER;
 static ma_context g_ctx;
 static ma_device g_dev;
 static ma_pcm_rb g_rb;
@@ -26,7 +28,17 @@ static bool g_rb_ready = false;
 static bool g_dev_ready = false;
 static bool g_init_failed = false;
 static uint64_t g_frames_played = 0ULL;
+static uint32_t g_latency_ms = 15u;
+static uint32_t g_active_latency_ms = 15u;
 static char g_backend_name[64] = "none";
+static deck_audio_progress_cb_t g_progress_cb = NULL;
+static void *g_progress_user = NULL;
+
+static int16_t clamp_s16_f(float v) {
+    if (v >= 32767.0f) return 32767;
+    if (v <= -32768.0f) return -32768;
+    return (int16_t)v;
+}
 
 static void audio_data_callback(ma_device *dev, void *pOutput, const void *pInput, ma_uint32 frameCount) {
     (void)dev;
@@ -49,8 +61,19 @@ static void audio_data_callback(ma_device *dev, void *pOutput, const void *pInpu
         remaining -= chunk;
     }
 
+    uint64_t total_played;
     if (consumed > 0u) {
-        __atomic_add_fetch(&g_frames_played, (uint64_t)consumed, __ATOMIC_RELAXED);
+        total_played = __atomic_add_fetch(&g_frames_played, (uint64_t)consumed, __ATOMIC_RELAXED);
+    } else {
+        total_played = __atomic_load_n(&g_frames_played, __ATOMIC_RELAXED);
+    }
+
+    pthread_mutex_lock(&g_cb_mtx);
+    deck_audio_progress_cb_t cb = g_progress_cb;
+    void *user = g_progress_user;
+    pthread_mutex_unlock(&g_cb_mtx);
+    if (cb != NULL) {
+        cb(total_played, user);
     }
 }
 
@@ -68,8 +91,127 @@ static void probe_runtime_dir_for_pulse(void) {
     }
 }
 
+static uint64_t audio_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ULL;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+/* Bound PulseAudio connection probe to ~250ms so a hung pipewire-pulse daemon
+   cannot block startup or headless tests indefinitely. */
+static bool pulse_server_responsive(void) {
+    void *lib = dlopen("libpulse.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) {
+        return false;
+    }
+
+    typedef void *(*pa_ml_new_t)(void);
+    typedef void (*pa_ml_free_t)(void *);
+    typedef void *(*pa_ml_api_t)(void *);
+    typedef int (*pa_ml_prep_t)(void *, int);
+    typedef int (*pa_ml_poll_t)(void *);
+    typedef int (*pa_ml_disp_t)(void *);
+    typedef void *(*pa_ctx_new_t)(void *, const char *);
+    typedef void (*pa_ctx_unref_t)(void *);
+    typedef int (*pa_ctx_conn_t)(void *, const char *, int, const void *);
+    typedef void (*pa_ctx_disc_t)(void *);
+    typedef int (*pa_ctx_state_t)(const void *);
+
+    pa_ml_new_t ml_new = NULL;
+    pa_ml_free_t ml_free = NULL;
+    pa_ml_api_t ml_api = NULL;
+    pa_ml_prep_t ml_prep = NULL;
+    pa_ml_poll_t ml_poll = NULL;
+    pa_ml_disp_t ml_disp = NULL;
+    pa_ctx_new_t ctx_new = NULL;
+    pa_ctx_unref_t ctx_unref = NULL;
+    pa_ctx_conn_t ctx_conn = NULL;
+    pa_ctx_disc_t ctx_disc = NULL;
+    pa_ctx_state_t ctx_state = NULL;
+
+    void *s;
+    s = dlsym(lib, "pa_mainloop_new"); memcpy(&ml_new, &s, sizeof(s));
+    s = dlsym(lib, "pa_mainloop_free"); memcpy(&ml_free, &s, sizeof(s));
+    s = dlsym(lib, "pa_mainloop_get_api"); memcpy(&ml_api, &s, sizeof(s));
+    s = dlsym(lib, "pa_mainloop_prepare"); memcpy(&ml_prep, &s, sizeof(s));
+    s = dlsym(lib, "pa_mainloop_poll"); memcpy(&ml_poll, &s, sizeof(s));
+    s = dlsym(lib, "pa_mainloop_dispatch"); memcpy(&ml_disp, &s, sizeof(s));
+    s = dlsym(lib, "pa_context_new"); memcpy(&ctx_new, &s, sizeof(s));
+    s = dlsym(lib, "pa_context_unref"); memcpy(&ctx_unref, &s, sizeof(s));
+    s = dlsym(lib, "pa_context_connect"); memcpy(&ctx_conn, &s, sizeof(s));
+    s = dlsym(lib, "pa_context_disconnect"); memcpy(&ctx_disc, &s, sizeof(s));
+    s = dlsym(lib, "pa_context_get_state"); memcpy(&ctx_state, &s, sizeof(s));
+
+    bool ok = false;
+    if (ml_new && ml_free && ml_api && ml_prep && ml_poll && ml_disp &&
+        ctx_new && ctx_unref && ctx_conn && ctx_disc && ctx_state) {
+        void *ml = ml_new();
+        void *api = ml ? ml_api(ml) : NULL;
+        void *ctx = api ? ctx_new(api, "RecompDeckProbe") : NULL;
+        if (ctx && ctx_conn(ctx, NULL, 2 /* PA_CONTEXT_NOAUTOSPAWN */, NULL) >= 0) {
+            uint64_t deadline = audio_monotonic_ms() + 250ULL;
+            while (audio_monotonic_ms() < deadline) {
+                int st = ctx_state(ctx);
+                if (st == 4 /* PA_CONTEXT_READY */) {
+                    ok = true;
+                    break;
+                }
+                if (st == 5 /* PA_CONTEXT_FAILED */ || st == 6 /* PA_CONTEXT_TERMINATED */) {
+                    break;
+                }
+                if (ml_prep(ml, 25000) < 0) break;
+                if (ml_poll(ml) < 0) break;
+                if (ml_disp(ml) < 0) break;
+            }
+            ctx_disc(ctx);
+        }
+        if (ctx) ctx_unref(ctx);
+        if (ml) ml_free(ml);
+    }
+    dlclose(lib);
+    return ok;
+}
+
+static bool init_device_locked(uint32_t lat_ms) {
+    ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
+    cfg.playback.format = ma_format_s16;
+    cfg.playback.channels = DECK_AUDIO_CHANNELS;
+    cfg.sampleRate = DECK_AUDIO_SAMPLE_RATE;
+    cfg.periodSizeInMilliseconds = (lat_ms >= 40u) ? 20u : 5u;
+    cfg.periods = (lat_ms >= 40u) ? 2u : 3u;
+    cfg.dataCallback = audio_data_callback;
+    cfg.pUserData = NULL;
+
+    if (ma_device_init(&g_ctx, &cfg, &g_dev) != MA_SUCCESS) {
+        return false;
+    }
+    g_dev_ready = true;
+    g_active_latency_ms = lat_ms;
+
+    if (ma_device_start(&g_dev) != MA_SUCCESS) {
+        ma_device_uninit(&g_dev);
+        g_dev_ready = false;
+        return false;
+    }
+    return true;
+}
+
 static bool ensure_audio_init_locked(void) {
+    uint32_t target_lat = (__atomic_load_n(&g_latency_ms, __ATOMIC_RELAXED) >= 40u) ? 40u : 15u;
     if (g_dev_ready) {
+        if (target_lat != g_active_latency_ms) {
+            if (ma_device_is_started(&g_dev)) {
+                (void)ma_device_stop(&g_dev);
+            }
+            ma_device_uninit(&g_dev);
+            g_dev_ready = false;
+            if (!init_device_locked(target_lat)) {
+                g_init_failed = true;
+                return false;
+            }
+        }
         return true;
     }
     if (g_init_failed) {
@@ -78,12 +220,20 @@ static bool ensure_audio_init_locked(void) {
 
     probe_runtime_dir_for_pulse();
 
-    const ma_backend backends[] = {
+    const ma_backend backends_full[] = {
         ma_backend_pulseaudio,
         ma_backend_alsa,
         ma_backend_null,
     };
-    if (ma_context_init(backends, sizeof(backends) / sizeof(backends[0]), NULL, &g_ctx) != MA_SUCCESS) {
+    const ma_backend backends_fallback[] = {
+        ma_backend_null,
+    };
+    bool pulse_ok = pulse_server_responsive();
+    const ma_backend *backends = pulse_ok ? backends_full : backends_fallback;
+    size_t backend_cnt = pulse_ok
+        ? (sizeof(backends_full) / sizeof(backends_full[0]))
+        : (sizeof(backends_fallback) / sizeof(backends_fallback[0]));
+    if (ma_context_init(backends, backend_cnt, NULL, &g_ctx) != MA_SUCCESS) {
         g_init_failed = true;
         return false;
     }
@@ -97,15 +247,7 @@ static bool ensure_audio_init_locked(void) {
     }
     g_rb_ready = true;
 
-    ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
-    cfg.playback.format = ma_format_s16;
-    cfg.playback.channels = DECK_AUDIO_CHANNELS;
-    cfg.sampleRate = DECK_AUDIO_SAMPLE_RATE;
-    cfg.periodSizeInMilliseconds = 10u;
-    cfg.dataCallback = audio_data_callback;
-    cfg.pUserData = NULL;
-
-    if (ma_device_init(&g_ctx, &cfg, &g_dev) != MA_SUCCESS) {
+    if (!init_device_locked(target_lat)) {
         ma_pcm_rb_uninit(&g_rb);
         ma_context_uninit(&g_ctx);
         g_rb_ready = false;
@@ -113,24 +255,56 @@ static bool ensure_audio_init_locked(void) {
         g_init_failed = true;
         return false;
     }
-    g_dev_ready = true;
 
     const char *bname = ma_get_backend_name(g_ctx.backend);
     snprintf(g_backend_name, sizeof(g_backend_name), "%s", bname ? bname : "unknown");
 
-    if (ma_device_start(&g_dev) != MA_SUCCESS) {
-        ma_device_uninit(&g_dev);
-        ma_pcm_rb_uninit(&g_rb);
-        ma_context_uninit(&g_ctx);
-        g_dev_ready = false;
-        g_rb_ready = false;
-        g_ctx_ready = false;
-        g_init_failed = true;
-        return false;
-    }
-
     __atomic_store_n(&g_frames_played, 0ULL, __ATOMIC_RELAXED);
     return true;
+}
+
+bool deck_audio_out_init(uint32_t sample_rate_hz, uint32_t channels) {
+    (void)sample_rate_hz;
+    (void)channels;
+    pthread_mutex_lock(&g_audio_mtx);
+    bool ok = ensure_audio_init_locked();
+    pthread_mutex_unlock(&g_audio_mtx);
+    return ok;
+}
+
+void deck_audio_out_set_latency_ms(uint32_t latency_ms) {
+    uint32_t normalized = (latency_ms >= 40u) ? 40u : 15u;
+    __atomic_store_n(&g_latency_ms, normalized, __ATOMIC_RELAXED);
+}
+
+uint32_t deck_audio_out_get_latency_ms(void) {
+    return __atomic_load_n(&g_latency_ms, __ATOMIC_RELAXED);
+}
+
+void deck_audio_out_set_event_cb(deck_audio_progress_cb_t cb, void *user) {
+    pthread_mutex_lock(&g_cb_mtx);
+    g_progress_cb = cb;
+    g_progress_user = user;
+    pthread_mutex_unlock(&g_cb_mtx);
+}
+
+void deck_audio_out_downmix_51_to_stereo(const int16_t *src_6ch, int16_t *dst_2ch, size_t frames) {
+    if (!src_6ch || !dst_2ch || frames == 0u) {
+        return;
+    }
+    const float c_gain = 0.70710678f;
+    const float lfe_gain = 0.5f;
+    for (size_t i = 0u; i < frames; i++) {
+        size_t base = i * 6u;
+        float fl = (float)src_6ch[base + 0u];
+        float fr = (float)src_6ch[base + 1u];
+        float fc = (float)src_6ch[base + 2u];
+        float lfe = (float)src_6ch[base + 3u];
+        float bl = (float)src_6ch[base + 4u];
+        float br = (float)src_6ch[base + 5u];
+        dst_2ch[i * 2u + 0u] = clamp_s16_f(fl + c_gain * fc + c_gain * bl + lfe_gain * lfe);
+        dst_2ch[i * 2u + 1u] = clamp_s16_f(fr + c_gain * fc + c_gain * br + lfe_gain * lfe);
+    }
 }
 
 size_t deck_audio_backend_submit(const int16_t *pcm, size_t frames) {
@@ -158,6 +332,43 @@ size_t deck_audio_backend_submit(const int16_t *pcm, size_t frames) {
     }
     pthread_mutex_unlock(&g_audio_mtx);
     return written;
+}
+
+size_t deck_audio_out_submit_channels(const int16_t *pcm, size_t frames, uint32_t channels) {
+    if (!pcm || frames == 0u) {
+        return 0u;
+    }
+    if (channels == 2u) {
+        return deck_audio_backend_submit(pcm, frames);
+    }
+    enum { kChunkFrames = 512u };
+    int16_t stereo[kChunkFrames * 2u];
+    size_t total_written = 0u;
+    size_t offset = 0u;
+    while (offset < frames) {
+        size_t n = frames - offset;
+        if (n > (size_t)kChunkFrames) {
+            n = (size_t)kChunkFrames;
+        }
+        if (channels == 1u) {
+            for (size_t i = 0u; i < n; i++) {
+                int16_t s = pcm[offset + i];
+                stereo[i * 2u + 0u] = s;
+                stereo[i * 2u + 1u] = s;
+            }
+        } else if (channels == 6u) {
+            deck_audio_out_downmix_51_to_stereo(pcm + offset * 6u, stereo, n);
+        } else {
+            return total_written;
+        }
+        size_t accepted = deck_audio_backend_submit(stereo, n);
+        total_written += accepted;
+        if (accepted < n) {
+            break;
+        }
+        offset += n;
+    }
+    return total_written;
 }
 
 void deck_audio_out_shutdown(void) {

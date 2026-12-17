@@ -138,10 +138,14 @@ typedef enum {
     HLE_HANDLE_VI_BINDER        = 0x1043,
     HLE_HANDLE_VI_SYS_DISPLAY   = 0x1044,
     HLE_HANDLE_VI_MGR_DISPLAY   = 0x1045,
-    HLE_HANDLE_VI_BUFFER_EVENT  = 0x1046
+    HLE_HANDLE_VI_BUFFER_EVENT  = 0x1046,
+    HLE_HANDLE_AUDREN_EVENT     = 0x1047,
+    HLE_HANDLE_OE_STORAGE_ACC   = 0x1048
 } hle_handle_t;
 
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size);
+void hle_kernel_signal_event(uint32_t handle);
+void hle_kernel_set_program_id(uint64_t tid);
 uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *regs_x0_x7);
 uint32_t hle_service_lookup(const char *name);
 uint64_t hle_get_current_tls_va(void);
@@ -153,8 +157,9 @@ void hle_hid_write_buttons(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx,
 /* Parse a Horizon CMIF SFCI request in tls_buf and serialize an SFCO response. */
 int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len);
 
-/* RomFS host file bridge (rejects '..' traversal). */
+/* RomFS & SaveData host file bridge (rejects '..' traversal). */
 void hle_fs_set_romfs_root(const char *root_dir);
+void hle_fs_set_save_root(const char *save_dir);
 int64_t hle_fs_read_file(const char *rel_path, void *dst, uint64_t offset, size_t size);
 
 /* Host-internal thread runtime hooks for guest svcCreateThread / svcStartThread. */
@@ -165,6 +170,19 @@ void hle_threads_shutdown(void);
 
 /* Host GPU command/present hooks for nvdrv/vi CMIF IPC + guest range check. */
 int hle_is_guest_range_mapped(uint64_t addr, uint64_t len);
+int hle_nvdrv_resolve_gpu_va(uint64_t gpu_va, uint64_t *out_cpu_va, uint64_t *out_avail_bytes);
+int hle_nvdrv_find_gpu_va(uint32_t nvmap_handle, uint64_t offset, uint64_t *out_gpu_va);
+int hle_nvdrv_has_as_mappings(void);
+int hle_vi_get_last_queued_frame(
+    uint32_t *out_slot,
+    uint32_t *out_nvmap_handle,
+    uint32_t *out_offset,
+    uint32_t *out_width,
+    uint32_t *out_height,
+    uint32_t *out_stride,
+    uint32_t *out_format,
+    uint64_t *out_cpu_va
+);
 typedef int (*hle_gpu_submit_fn_t)(const void *cmd_buf, size_t cmd_size);
 typedef int (*hle_gpu_present_fn_t)(uint32_t swapchain_idx);
 void hle_set_gpu_hooks(hle_gpu_submit_fn_t submit_fn, hle_gpu_present_fn_t present_fn);
