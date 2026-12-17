@@ -994,6 +994,180 @@ int _start(void) {
 """
         self.assertEqual(self._run_aarch64_nro(src), 91)
 
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck E2E only")
+    def test_guest_nro_nvdrv_texture_blend_cull_e2e(self):
+        src = r"""
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+
+static inline u64 svc_connect_port(const char *name, u32 *out_handle) {
+    register u64 x0 __asm__("x0") = (u64)name;
+    register u64 x1 __asm__("x1");
+    __asm__ volatile("svc #0x1F" : "+r"(x0), "=r"(x1) : : "memory");
+    *out_handle = (u32)x1;
+    return x0;
+}
+
+static inline u64 svc_send_sync(u32 handle) {
+    register u64 x0 __asm__("x0") = (u64)handle;
+    __asm__ volatile("svc #0x21" : "+r"(x0) : : "memory");
+    return x0;
+}
+
+static inline u32 pb_inc(u32 method, u32 count) {
+    return (1u << 29) | ((count & 0x1FFFu) << 16) | (method & 0x1FFFu);
+}
+
+static inline u32 pb_imm(u32 method, u32 val) {
+    return (4u << 29) | ((val & 0x1FFFu) << 16) | (method & 0x1FFFu);
+}
+
+static inline int abs_diff(int a, int b) {
+    return a > b ? (a - b) : (b - a);
+}
+
+static void write_tex_vert(volatile u32 *dst, u32 px, u32 py, u32 u, u32 v, u32 one) {
+    dst[0] = px; dst[1] = py; dst[2] = 0u; dst[3] = one;
+    dst[4] = u;  dst[5] = v;  dst[6] = 0u; dst[7] = 0u;
+}
+
+__attribute__((section(".text.start")))
+int _start(void) {
+    volatile u32 *tls = (volatile u32 *)0x6FFE0000ULL;
+    u64 heap = 0x1000000000ULL;
+
+    u32 sm_h = 0;
+    if (svc_connect_port("sm:", &sm_h) != 0 || sm_h == 0) return 1;
+
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 4u; tls[1] = 8u; tls[4] = 0x49434653u; tls[6] = 1u;
+    tls[8] = 0x7264766Eu; tls[9] = 0x00000076u;
+    if (svc_send_sync(sm_h) != 0 || tls[4] != 0x4F434653u) return 2;
+    u32 nvdrv_h = tls[3];
+    if (nvdrv_h == 0) return 3;
+
+    volatile u32 *zptr = (volatile u32 *)heap;
+    for (u32 i = 0; i < 0x1800u; i++) zptr[i] = 0u;
+
+    /* VertexB SPH + pass pos + uv at heap + 0x0000 */
+    volatile u32 *vs_sph = (volatile u32 *)(heap + 0x0000ULL);
+    vs_sph[0] = 0x461u;
+    volatile u64 *vs_code = (volatile u64 *)(heap + 0x0050ULL);
+    u64 ctrl = 0x001FC000FC0007E0ULL;
+    u64 pred = 7ULL << 16;
+    u64 regz = 255ULL;
+    vs_code[0] = ctrl;
+    vs_code[1] = (0xEFD8ULL << 48) | (3ULL << 47) | (regz << 39) | (0x80ULL << 20) | pred | (regz << 8) | 0ULL;
+    vs_code[2] = (0xEFD8ULL << 48) | (3ULL << 47) | (regz << 39) | (0x90ULL << 20) | pred | (regz << 8) | 4ULL;
+    vs_code[3] = (0xEFF0ULL << 48) | (3ULL << 47) | (regz << 39) | (0x70ULL << 20) | pred | (regz << 8) | 0ULL;
+    vs_code[4] = ctrl;
+    vs_code[5] = (0xEFF0ULL << 48) | (3ULL << 47) | (regz << 39) | (0x80ULL << 20) | pred | (regz << 8) | 4ULL;
+    vs_code[6] = (0xE300ULL << 48) | pred | 15ULL;
+
+    /* Fragment SPH + TEXS.2D.LZ.F32 at heap + 0x1000 */
+    volatile u32 *fs_sph = (volatile u32 *)(heap + 0x1000ULL);
+    fs_sph[0] = 0x1461u;
+    ((volatile u8 *)(heap + 0x1000ULL))[0x18] = 0xFFu;
+    fs_sph[0x48 / 4] = 0xFu;
+    volatile u64 *fs_code = (volatile u64 *)(heap + 0x1050ULL);
+    fs_code[0] = ctrl;
+    fs_code[1] = (0xE0ULL << 56) | (32ULL << 30) | pred | (regz << 8) | 4ULL;
+    fs_code[2] = (0xE0ULL << 56) | (33ULL << 30) | pred | (regz << 8) | 5ULL;
+    fs_code[3] = (0xD850ULL << 48) | (2ULL << 28) | (5ULL << 20) | pred | (4ULL << 8) | 0ULL;
+    fs_code[4] = ctrl;
+    fs_code[5] = (0xE300ULL << 48) | pred | 15ULL;
+
+    /* 2x2 RGBA8 texture at heap + 0x5000 */
+    volatile u32 *tex = (volatile u32 *)(heap + 0x5000ULL);
+    tex[0] = 0xFF0000FFu; /* Red */
+    tex[1] = 0xFF00FF00u; /* Green */
+    tex[2] = 0xFFFF0000u; /* Blue */
+    tex[3] = 0x80FFFFFFu; /* SemiWhite alpha=128 */
+
+    volatile u32 *tic = (volatile u32 *)(heap + 0x4000ULL);
+    tic[1] = 0x5000u; tic[2] = 0x10u; tic[3] = 8u; tic[4] = 1u; tic[5] = 1u;
+    volatile u32 *tsc = (volatile u32 *)(heap + 0x4100ULL);
+    tsc[0] = (2u << 3) | 2u; tsc[1] = (1u << 4) | 1u;
+
+    u32 f_zero = 0x00000000u, f_one = 0x3F800000u, f_neg1 = 0xBF800000u;
+    u32 f_075 = 0x3F400000u, f_025 = 0x3E800000u;
+
+    volatile u32 *v0 = (volatile u32 *)(heap + 0x2000ULL);
+    write_tex_vert(v0 + 0,  f_neg1, f_neg1, f_zero, f_zero, f_one);
+    write_tex_vert(v0 + 8,  f_neg1, f_one,  f_zero, f_one,  f_one);
+    write_tex_vert(v0 + 16, f_one,  f_one,  f_one,  f_one,  f_one);
+    write_tex_vert(v0 + 24, f_one,  f_neg1, f_one,  f_zero, f_one);
+
+    volatile u32 *v1 = (volatile u32 *)(heap + 0x2100ULL);
+    write_tex_vert(v1 + 0,  f_neg1, f_neg1, f_075, f_025, f_one);
+    write_tex_vert(v1 + 8,  f_neg1, f_zero, f_075, f_025, f_one);
+    write_tex_vert(v1 + 16, f_zero, f_zero, f_075, f_025, f_one);
+    write_tex_vert(v1 + 24, f_zero, f_neg1, f_075, f_025, f_one);
+
+    volatile u16 *i_ccw = (volatile u16 *)(heap + 0x2400ULL);
+    i_ccw[0] = 0u; i_ccw[1] = 1u; i_ccw[2] = 2u; i_ccw[3] = 0u; i_ccw[4] = 2u; i_ccw[5] = 3u;
+    volatile u16 *i_cw = (volatile u16 *)(heap + 0x2420ULL);
+    i_cw[0] = 0u; i_cw[1] = 2u; i_cw[2] = 1u; i_cw[3] = 0u; i_cw[4] = 3u; i_cw[5] = 2u;
+
+    volatile u32 *pb = (volatile u32 *)(heap + 0x4400ULL);
+    u32 n = 0;
+    pb[n++] = pb_inc(0x0200u, 5u);
+    pb[n++] = 0x10u; pb[n++] = 0x10000u; pb[n++] = 64u; pb[n++] = 64u; pb[n++] = 0xC7u;
+    pb[n++] = pb_inc(0x0360u, 4u);
+    pb[n++] = f_zero; pb[n++] = f_zero; pb[n++] = f_zero; pb[n++] = f_one;
+    pb[n++] = pb_imm(0x0674u, 0x3Fu);
+
+    pb[n++] = pb_imm(0x04D7u, 1u);
+    pb[n++] = pb_imm(0x04DCu, 1u);
+    pb[n++] = pb_imm(0x04DDu, 0x0302u);
+    pb[n++] = pb_imm(0x04DEu, 0x0303u);
+    pb[n++] = pb_imm(0x04DFu, 1u);
+    pb[n++] = pb_imm(0x04E0u, 0x0302u);
+    pb[n++] = pb_imm(0x04E2u, 0x0303u);
+
+    pb[n++] = pb_imm(0x0646u, 1u);
+    pb[n++] = pb_imm(0x0647u, 0x0901u);
+    pb[n++] = pb_imm(0x0648u, 0x0405u);
+
+    pb[n++] = pb_inc(0x0557u, 3u); pb[n++] = 0x10u; pb[n++] = 0x4100u; pb[n++] = 1u;
+    pb[n++] = pb_inc(0x055Du, 3u); pb[n++] = 0x10u; pb[n++] = 0x4000u; pb[n++] = 1u;
+    pb[n++] = pb_inc(0x0582u, 2u); pb[n++] = 0x10u; pb[n++] = 0u;
+    pb[n++] = pb_inc(0x0810u, 2u); pb[n++] = 0x11u; pb[n++] = 0x0000u;
+    pb[n++] = pb_inc(0x0850u, 2u); pb[n++] = 0x51u; pb[n++] = 0x1000u;
+    pb[n++] = pb_inc(0x08E0u, 3u); pb[n++] = 256u; pb[n++] = 0x10u; pb[n++] = 0x3000u;
+    pb[n++] = pb_imm(0x0924u, 1u);
+
+    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = 32u; pb[n++] = 0x10u; pb[n++] = 0x2000u; pb[n++] = 128u;
+    pb[n++] = pb_imm(0x0585u, 4u);
+    pb[n++] = pb_inc(0x05F2u, 7u); pb[n++] = 0x10u; pb[n++] = 0x2400u; pb[n++] = 0u; pb[n++] = 12u; pb[n++] = 1u; pb[n++] = 0u; pb[n++] = 6u;
+
+    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = 32u; pb[n++] = 0x10u; pb[n++] = 0x2100u; pb[n++] = 128u;
+    pb[n++] = pb_inc(0x05F2u, 7u); pb[n++] = 0x10u; pb[n++] = 0x2420u; pb[n++] = 0u; pb[n++] = 12u; pb[n++] = 1u; pb[n++] = 0u; pb[n++] = 6u;
+
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 4u; tls[1] = 12u; tls[4] = 0x49434653u; tls[6] = 1u;
+    volatile u64 *args = (volatile u64 *)&tls[8];
+    args[0] = heap + 0x4400ULL;
+    args[1] = (u64)(n * 4u);
+    if (svc_send_sync(nvdrv_h) != 0 || tls[4] != 0x4F434653u) return 4;
+    if ((int)tls[8] != 0) return 5;
+
+    volatile u8 *rt = (volatile u8 *)(heap + 0x10000ULL);
+    u32 tl = (16u * 64u + 16u) * 4u;
+    u32 tr = (16u * 64u + 48u) * 4u;
+    u32 bl = (48u * 64u + 16u) * 4u;
+    u32 br = (48u * 64u + 48u) * 4u;
+    if (abs_diff(rt[tl + 0], 255) > 3 || abs_diff(rt[tl + 1], 0) > 3 || abs_diff(rt[tl + 2], 0) > 3) return 6;
+    if (abs_diff(rt[tr + 0], 0) > 3 || abs_diff(rt[tr + 1], 255) > 3 || abs_diff(rt[tr + 2], 0) > 3) return 7;
+    if (abs_diff(rt[bl + 0], 0) > 3 || abs_diff(rt[bl + 1], 0) > 3 || abs_diff(rt[bl + 2], 255) > 3) return 8;
+    if (abs_diff(rt[br + 0], 128) > 4 || abs_diff(rt[br + 1], 128) > 4 || abs_diff(rt[br + 2], 128) > 4) return 9;
+    return 97;
+}
+"""
+        self.assertEqual(self._run_aarch64_nro(src), 97)
+
 
 if __name__ == "__main__":
     unittest.main()
