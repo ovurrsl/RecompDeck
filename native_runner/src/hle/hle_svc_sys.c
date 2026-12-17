@@ -5,9 +5,33 @@
 #include <time.h>
 
 static const uint64_t g_default_user_uid[2] = {
-    0x5245434F4D50444BULL,
-    0x0000000000000001ULL
+    HLE_DEFAULT_USER_UID_LO,
+    HLE_DEFAULT_USER_UID_HI
 };
+
+static const HleIpcBuf *sys_first_out_buf(const HleCmifCtx *ctx) {
+    for (uint32_t i = 0u; i < ctx->nb; i++) {
+        if (ctx->b_bufs[i].addr != 0ULL && ctx->b_bufs[i].size > 0ULL) {
+            return &ctx->b_bufs[i];
+        }
+    }
+    for (uint32_t i = 0u; i < ctx->nc; i++) {
+        if (ctx->c_bufs[i].addr != 0ULL && ctx->c_bufs[i].size > 0ULL) {
+            return &ctx->c_bufs[i];
+        }
+    }
+    return NULL;
+}
+
+static void sys_write_user_uid_list(const HleCmifCtx *ctx) {
+    const HleIpcBuf *ob = sys_first_out_buf(ctx);
+    if (!ob || ob->size < 16ULL) return;
+    uint8_t uid_list[160];
+    memset(uid_list, 0, sizeof(uid_list));
+    memcpy(uid_list, g_default_user_uid, sizeof(g_default_user_uid));
+    size_t n = (ob->size < sizeof(uid_list)) ? (size_t)ob->size : sizeof(uid_list);
+    (void)hle_ipc_buf_write(ob, uid_list, n);
+}
 
 static void fill_calendar_from_posix(int64_t posix_sec, uint8_t out32[32]) {
     time_t t = (time_t)posix_sec;
@@ -191,9 +215,14 @@ int hle_svc_sys_dispatch(HleCmifCtx *ctx) {
             uint8_t yes = 1u;
             memcpy(payload, &yes, 1);
             *ctx->payload_sz = 4u;
+        } else if (cmd_id == 2u || cmd_id == 3u) {
+            sys_write_user_uid_list(ctx);
         } else if (cmd_id == 4u || cmd_id == 51u || cmd_id == 52u) {
             memcpy(payload, g_default_user_uid, 16);
             *ctx->payload_sz = 16u;
+            if (cmd_id == 4u) {
+                sys_write_user_uid_list(ctx);
+            }
         } else if (cmd_id == 5u) {
             *ctx->out_handle = HLE_HANDLE_ACC_PROFILE;
         } else if (cmd_id == 101u || cmd_id == 130u) {

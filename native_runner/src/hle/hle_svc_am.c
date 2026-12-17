@@ -2,6 +2,20 @@
 #include "hle_services.h"
 #include <string.h>
 
+static const HleIpcBuf *am_first_out_buf(const HleCmifCtx *ctx) {
+    for (uint32_t i = 0u; i < ctx->nb; i++) {
+        if (ctx->b_bufs[i].addr != 0ULL && ctx->b_bufs[i].size > 0ULL) {
+            return &ctx->b_bufs[i];
+        }
+    }
+    for (uint32_t i = 0u; i < ctx->nc; i++) {
+        if (ctx->c_bufs[i].addr != 0ULL && ctx->c_bufs[i].size > 0ULL) {
+            return &ctx->c_bufs[i];
+        }
+    }
+    return NULL;
+}
+
 /* Applet Manager CMIF services (appletOE / appletAE sub-interfaces). */
 int hle_svc_am_dispatch(HleCmifCtx *ctx) {
     uint32_t handle = ctx->handle;
@@ -133,7 +147,15 @@ int hle_svc_am_dispatch(HleCmifCtx *ctx) {
 
     if (handle == HLE_HANDLE_OE_APP_FUNCS) {
         if (cmd_id == 1u) {
-            *ctx->out_result = 0x680u; /* NoData on cold boot */
+            uint32_t kind = 0u;
+            if (ctx->off + 20u <= ctx->raw_end && ctx->off + 20u <= ctx->tls_len) {
+                memcpy(&kind, ctx->tls_buf + ctx->off + 16u, 4);
+            }
+            if (kind == 1u) {
+                *ctx->out_handle = HLE_HANDLE_OE_STORAGE;
+            } else {
+                *ctx->out_result = 0x680u;
+            }
         } else if (cmd_id == 20u) {
             uint64_t req = 0ULL;
             memcpy(payload, &req, 8);
@@ -158,6 +180,44 @@ int hle_svc_am_dispatch(HleCmifCtx *ctx) {
             *ctx->out_copy_handle = HLE_HANDLE_OE_GPU_ERR_EVENT;
         } else if (cmd_id == 131u || cmd_id == 140u) {
             *ctx->out_copy_handle = HLE_HANDLE_OE_EVENT;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_OE_STORAGE) {
+        if (cmd_id == 0u) {
+            *ctx->out_handle = HLE_HANDLE_OE_STORAGE_ACC;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_OE_STORAGE_ACC) {
+        if (cmd_id == 0u) {
+            int64_t sz = 0x88LL;
+            memcpy(payload, &sz, 8);
+            *ctx->payload_sz = 8u;
+        } else if (cmd_id == 11u) {
+            int64_t offset = 0LL;
+            if (ctx->off + 24u <= ctx->raw_end && ctx->off + 24u <= ctx->tls_len) {
+                memcpy(&offset, ctx->tls_buf + ctx->off + 16u, 8);
+            }
+            if (offset < 0LL) {
+                *ctx->out_result = 0xD201u;
+                return 1;
+            }
+            uint8_t lp[0x88];
+            uint32_t magic = 0xC79497CAu;
+            uint32_t ver = 1u;
+            uint64_t uid[2] = { HLE_DEFAULT_USER_UID_LO, HLE_DEFAULT_USER_UID_HI };
+            memset(lp, 0, sizeof(lp));
+            memcpy(lp + 0x00u, &magic, 4);
+            memcpy(lp + 0x04u, &ver, 4);
+            memcpy(lp + 0x08u, uid, 16);
+            const HleIpcBuf *ob = am_first_out_buf(ctx);
+            if (ob && (uint64_t)offset < sizeof(lp)) {
+                size_t avail = sizeof(lp) - (size_t)offset;
+                (void)hle_ipc_buf_write(ob, lp + (size_t)offset, avail);
+            }
         }
         return 1;
     }

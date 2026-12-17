@@ -138,10 +138,14 @@ typedef enum {
     HLE_HANDLE_VI_BINDER        = 0x1043,
     HLE_HANDLE_VI_SYS_DISPLAY   = 0x1044,
     HLE_HANDLE_VI_MGR_DISPLAY   = 0x1045,
-    HLE_HANDLE_VI_BUFFER_EVENT  = 0x1046
+    HLE_HANDLE_VI_BUFFER_EVENT  = 0x1046,
+    HLE_HANDLE_AUDREN_EVENT     = 0x1047,
+    HLE_HANDLE_OE_STORAGE_ACC   = 0x1048
 } hle_handle_t;
 
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size);
+void hle_kernel_signal_event(uint32_t handle);
+void hle_kernel_set_program_id(uint64_t tid);
 uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *regs_x0_x7);
 uint32_t hle_service_lookup(const char *name);
 uint64_t hle_get_current_tls_va(void);

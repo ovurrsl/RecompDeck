@@ -17,7 +17,7 @@
 #define HLE_MAX_THREADS            60
 #define HLE_MAX_EVENTS             64
 #define HLE_MAX_DOMAIN_SESSIONS    32
-#define HLE_MAX_DOMAIN_OBJECTS     128
+#define HLE_MAX_DOMAIN_OBJECTS     256
 #define HLE_RESULT_TIMED_OUT       0xEA01ULL
 #define HLE_RESULT_CANCELLED       0xEC01ULL
 #define HLE_RESULT_INVALID_ADDR    0xF401ULL
@@ -79,6 +79,7 @@ static uint8_t *g_hle_guest_base = NULL;
 static uint64_t g_hle_arena_size = 0;
 static uint8_t g_hid_shmem_fallback[HLE_HID_SHMEM_SIZE];
 static uint64_t g_heap_size = 0;
+static uint64_t g_program_id = 0x0100000000001000ULL;
 static uint32_t g_next_thread_handle = 0x2001u;
 static uint32_t g_next_tmem_handle = 0x3001u;
 static uint32_t g_next_dyn_event_handle = 0x4001u;
@@ -103,6 +104,7 @@ static pthread_mutex_t g_arb_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_ipc_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wait_cv;
 static pthread_cond_t g_arb_cv;
+static pthread_cond_t g_vsync_cv;
 
 static HleThreadSlot g_threads[HLE_MAX_THREADS];
 static HleEventSlot g_events[HLE_MAX_EVENTS];
@@ -112,6 +114,9 @@ static const void *g_host_api = NULL;
 static hle_gpu_submit_fn_t g_gpu_submit_fn = NULL;
 static hle_gpu_present_fn_t g_gpu_present_fn = NULL;
 static int g_shutting_down = 0;
+static int g_vsync_running = 0;
+static int g_vsync_stop = 0;
+static pthread_t g_vsync_tid;
 static int g_main_sync_cancelled = 0;
 static int g_ipc_trace = 0;
 static HleDomainSession g_domain_sessions[HLE_MAX_DOMAIN_SESSIONS];
@@ -134,7 +139,59 @@ static void hle_sync_init_once(void) {
     pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
     pthread_cond_init(&g_wait_cv, &attr);
     pthread_cond_init(&g_arb_cv, &attr);
+    pthread_cond_init(&g_vsync_cv, &attr);
     pthread_condattr_destroy(&attr);
+}
+
+/* Weak fallback so standalone builds without an updated hle_svc_fs.c link cleanly. */
+__attribute__((weak)) int hle_fs_close_handle(uint32_t handle) {
+    (void)handle;
+    return 0;
+}
+
+static HleEventSlot *hle_find_event_slot_locked(uint32_t handle);
+
+static void *hle_vsync_ticker_thread(void *arg) {
+    (void)arg;
+    struct timespec next_ts;
+    clock_gettime(CLOCK_MONOTONIC, &next_ts);
+    pthread_mutex_lock(&g_sched_mtx);
+    while (!g_vsync_stop && !__atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
+        next_ts.tv_nsec += 16666667L;
+        if (next_ts.tv_nsec >= 1000000000L) {
+            next_ts.tv_sec += 1;
+            next_ts.tv_nsec -= 1000000000L;
+        }
+        int rc = pthread_cond_timedwait(&g_vsync_cv, &g_sched_mtx, &next_ts);
+        if (g_vsync_stop || __atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+        if (rc == ETIMEDOUT) {
+            HleEventSlot *ev = hle_find_event_slot_locked(HLE_HANDLE_VI_VSYNC_EVENT);
+            if (ev && !ev->signaled) {
+                ev->signaled = 1;
+                pthread_cond_broadcast(&g_wait_cv);
+            }
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (now.tv_sec > next_ts.tv_sec ||
+                (now.tv_sec == next_ts.tv_sec && now.tv_nsec > next_ts.tv_nsec + 16666667L)) {
+                next_ts = now;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_sched_mtx);
+    return NULL;
+}
+
+/* Caller must hold g_sched_mtx. */
+static void hle_ensure_vsync_ticker_locked(void) {
+    if (g_vsync_running || g_vsync_stop || __atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    if (pthread_create(&g_vsync_tid, NULL, hle_vsync_ticker_thread, NULL) == 0) {
+        g_vsync_running = 1;
+    }
 }
 
 void hle_set_thread_runtime(hle_lookup_fn_t lookup_fn, const void *host_api) {
@@ -164,6 +221,12 @@ void hle_threads_shutdown(void) {
     pthread_mutex_unlock(&g_arb_mtx);
 
     pthread_mutex_lock(&g_sched_mtx);
+    int stop_vsync = g_vsync_running;
+    pthread_t vsync_tid = g_vsync_tid;
+    if (stop_vsync) {
+        g_vsync_stop = 1;
+        pthread_cond_broadcast(&g_vsync_cv);
+    }
     pthread_cond_broadcast(&g_wait_cv);
     for (size_t i = 0; i < HLE_MAX_THREADS; i++) {
         if (g_threads[i].in_use && g_threads[i].has_pthread && !g_threads[i].joined) {
@@ -173,6 +236,10 @@ void hle_threads_shutdown(void) {
     }
     pthread_mutex_unlock(&g_sched_mtx);
 
+    if (stop_vsync && !pthread_equal(vsync_tid, pthread_self())) {
+        pthread_join(vsync_tid, NULL);
+    }
+
     for (size_t i = 0; i < count; i++) {
         if (!pthread_equal(tids[i], pthread_self())) {
             pthread_join(tids[i], NULL);
@@ -180,6 +247,8 @@ void hle_threads_shutdown(void) {
     }
 
     pthread_mutex_lock(&g_sched_mtx);
+    g_vsync_running = 0;
+    g_vsync_stop = 0;
     memset(g_threads, 0, sizeof(g_threads));
     pthread_mutex_unlock(&g_sched_mtx);
 
@@ -244,6 +313,7 @@ void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     hle_event_register_locked(HLE_HANDLE_VI_VSYNC_EVENT, 1);
     hle_event_register_locked(HLE_HANDLE_VI_BUFFER_EVENT, 1);
     hle_event_register_locked(HLE_HANDLE_AUDOUT_EVENT, 1);
+    hle_event_register_locked(HLE_HANDLE_AUDREN_EVENT, 1);
     memset(g_oe_msgs, 0, sizeof(g_oe_msgs));
     g_oe_msgs[0] = 15u; /* FocusStateChanged on initial launch */
     g_oe_msgs[1] = 31u; /* PerformanceModeChanged */
@@ -298,69 +368,96 @@ int hle_is_guest_range_mapped(uint64_t addr, uint64_t len) {
     return hle_guest_range_ok(addr, len);
 }
 
-uint8_t *hle_get_hid_shared_mem(void) {
+static uint8_t *hle_hid_shmem_ptr(void) {
+    uint64_t mapped_va = hle_mem_get_hid_mapped_va();
+    if (mapped_va != 0ULL && hle_guest_range_ok(mapped_va, HLE_HID_SHMEM_SIZE)) {
+        return g_hle_guest_base + (size_t)mapped_va;
+    }
+    if (hle_guest_range_ok(HLE_GUEST_HID_BASE, HLE_HID_SHMEM_SIZE)) {
+        return g_hle_guest_base + (size_t)HLE_GUEST_HID_BASE;
+    }
     return g_hid_shmem_fallback;
 }
 
-/* switchbrew/libnx HidSharedMemory: npad[10] @ 0x9A00, entry 0x5000.
-   NpadInternalState: style_set @ +0, full_key_lifo @ +0x28.
-   HidNpadCommonLifo: header 0x10, then HidNpadCommonState storage[]. */
+uint8_t *hle_get_hid_shared_mem(void) {
+    return hle_hid_shmem_ptr();
+}
+
+/* HidSharedMemory: npad[10] @ 0x9A00, entry 0x5000 (npad[8] = Handheld 0x20).
+   NpadInternalState: style_set @ +0, full_key_lifo @ +0x28,
+   handheld_lifo @ +0x378, joy_dual_lifo @ +0x6C8.
+   HidNpadCommonLifo: header 0x20 (unused, buffer_count, tail, count),
+   followed by 17 x 0x30 AtomicStorage<HidNpadCommonState> slots. */
 enum {
     HLE_HID_NPAD_OFF           = 0x9A00,
-    HLE_HID_NPAD_STYLE_OFF     = 0x00,
-    HLE_HID_NPAD_FULLKEY_LIFO  = 0x28,
-    HLE_HID_LIFO_HEADER_SIZE   = 0x10,
-    HLE_HID_NPAD_STATE_SIZE    = 0x28,
+    HLE_HID_NPAD_ENTRY_SIZE    = 0x5000,
+    HLE_HID_NPAD_HANDHELD_IDX  = 8,
+    HLE_HID_NPAD_STYLE_OFF     = 0x000,
+    HLE_HID_NPAD_FULLKEY_LIFO  = 0x028,
+    HLE_HID_NPAD_HANDHELD_LIFO = 0x378,
+    HLE_HID_NPAD_JOYDUAL_LIFO  = 0x6C8,
+    HLE_HID_LIFO_HEADER_SIZE   = 0x20,
+    HLE_HID_NPAD_STATE_SIZE    = 0x30,
     HLE_HID_LIFO_COUNT         = 17,
     HLE_HID_STYLE_FULLKEY      = 1u << 0,
     HLE_HID_STYLE_HANDHELD     = 1u << 1,
-    HLE_HID_STYLE_JOY_DUAL     = 1u << 2
+    HLE_HID_STYLE_JOY_DUAL     = 1u << 2,
+    HLE_HID_ATTR_IS_CONNECTED  = 1u << 0
 };
 
-static uint8_t *hle_hid_shmem_ptr(void) {
-    if (hle_guest_range_ok(HLE_GUEST_HID_BASE, HLE_HID_SHMEM_SIZE))
-        return g_hle_guest_base + (size_t)HLE_GUEST_HID_BASE;
-    return g_hid_shmem_fallback;
+static void hle_hid_write_lifo(
+    uint8_t *lifo,
+    uint64_t sampling,
+    size_t slot,
+    uint64_t buttons,
+    int32_t lx,
+    int32_t ly,
+    int32_t rx,
+    int32_t ry
+) {
+    uint64_t unused = 0ULL;
+    uint64_t buf_count = (uint64_t)HLE_HID_LIFO_COUNT;
+    uint64_t tail = (uint64_t)slot;
+    uint64_t count = (sampling < buf_count) ? sampling : buf_count;
+    uint32_t attributes = HLE_HID_ATTR_IS_CONNECTED;
+    uint32_t reserved = 0u;
+    uint8_t *state = lifo + HLE_HID_LIFO_HEADER_SIZE + slot * (size_t)HLE_HID_NPAD_STATE_SIZE;
+
+    /* HidNpadCommonState starts at +0x08 after AtomicStorage sampling_number. */
+    memcpy(state + 0x08u, &sampling, 8);
+    memcpy(state + 0x10u, &buttons, 8);
+    memcpy(state + 0x18u, &lx, 4);
+    memcpy(state + 0x1Cu, &ly, 4);
+    memcpy(state + 0x20u, &rx, 4);
+    memcpy(state + 0x24u, &ry, 4);
+    memcpy(state + 0x28u, &attributes, 4);
+    memcpy(state + 0x2Cu, &reserved, 4);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    memcpy(state + 0x00u, &sampling, 8);
+
+    /* HidCommonLifoHeader: unused, buffer_count, tail, count. */
+    memcpy(lifo + 0x00u, &unused, 8);
+    memcpy(lifo + 0x08u, &buf_count, 8);
+    memcpy(lifo + 0x10u, &tail, 8);
+    memcpy(lifo + 0x18u, &count, 8);
 }
 
 void hle_hid_write_buttons(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     static uint64_t s_sampling = 0;
     uint8_t *shmem = hle_hid_shmem_ptr();
     uint8_t *npad0 = shmem + HLE_HID_NPAD_OFF;
-    uint8_t *lifo = npad0 + HLE_HID_NPAD_FULLKEY_LIFO;
-    uint64_t unused = 0;
-    uint64_t buf_count = (uint64_t)HLE_HID_LIFO_COUNT;
-    uint32_t style = HLE_HID_STYLE_FULLKEY | HLE_HID_STYLE_HANDHELD | HLE_HID_STYLE_JOY_DUAL;
-    uint32_t attributes = 0;
-    uint32_t reserved = 0;
-    uint64_t sampling;
-    size_t slot;
-    uint8_t *state;
+    uint8_t *npad8 = shmem + HLE_HID_NPAD_OFF + (size_t)HLE_HID_NPAD_HANDHELD_IDX * (size_t)HLE_HID_NPAD_ENTRY_SIZE;
+    uint32_t style0 = HLE_HID_STYLE_FULLKEY | HLE_HID_STYLE_JOY_DUAL;
+    uint32_t style8 = HLE_HID_STYLE_HANDHELD;
+    uint64_t sampling = __atomic_add_fetch(&s_sampling, 1ULL, __ATOMIC_RELAXED);
+    size_t slot = (size_t)((sampling - 1ULL) % (uint64_t)HLE_HID_LIFO_COUNT);
 
-    sampling = __atomic_add_fetch(&s_sampling, 1ULL, __ATOMIC_RELAXED);
-    slot = (size_t)((sampling - 1ULL) % (uint64_t)HLE_HID_LIFO_COUNT);
-    state = lifo + HLE_HID_LIFO_HEADER_SIZE + slot * (size_t)HLE_HID_NPAD_STATE_SIZE;
+    memcpy(npad0 + HLE_HID_NPAD_STYLE_OFF, &style0, sizeof(style0));
+    hle_hid_write_lifo(npad0 + HLE_HID_NPAD_FULLKEY_LIFO, sampling, slot, buttons, lx, ly, rx, ry);
+    hle_hid_write_lifo(npad0 + HLE_HID_NPAD_JOYDUAL_LIFO, sampling, slot, buttons, lx, ly, rx, ry);
 
-    memcpy(npad0 + HLE_HID_NPAD_STYLE_OFF, &style, sizeof(style));
-    /* HidCommonLifoHeader: unused, buffer_count */
-    memcpy(lifo + 0, &unused, 8);
-    memcpy(lifo + 8, &buf_count, 8);
-    memcpy(state + 8, &buttons, 8);
-    memcpy(state + 16, &lx, 4);
-    memcpy(state + 20, &ly, 4);
-    memcpy(state + 24, &rx, 4);
-    memcpy(state + 28, &ry, 4);
-    memcpy(state + 32, &attributes, 4);
-    memcpy(state + 36, &reserved, 4);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    memcpy(state + 0, &sampling, 8);
-    {
-        uint64_t mapped_va = hle_mem_get_hid_mapped_va();
-        if (mapped_va != 0ULL && mapped_va != HLE_GUEST_HID_BASE &&
-            hle_guest_range_ok(mapped_va, HLE_HID_SHMEM_SIZE)) {
-            memcpy(g_hle_guest_base + mapped_va, shmem, HLE_HID_SHMEM_SIZE);
-        }
-    }
+    memcpy(npad8 + HLE_HID_NPAD_STYLE_OFF, &style8, sizeof(style8));
+    hle_hid_write_lifo(npad8 + HLE_HID_NPAD_HANDHELD_LIFO, sampling, slot, buttons, lx, ly, rx, ry);
 }
 
 uint32_t hle_service_lookup(const char *name) {
@@ -482,13 +579,22 @@ static void hle_domain_remove_obj(HleDomainSession *ds, uint32_t obj_id) {
     }
 }
 
-static void hle_domain_close_session(uint32_t session_handle) {
-    if (session_handle == 0u) return;
+static size_t hle_domain_close_session(uint32_t session_handle, uint32_t *out_closed, size_t max_closed) {
+    size_t n = 0u;
+    if (session_handle == 0u) return 0u;
     for (size_t i = 0; i < HLE_MAX_DOMAIN_SESSIONS; i++) {
         if (g_domain_sessions[i].active && g_domain_sessions[i].session_handle == session_handle) {
+            for (size_t j = 0; j < HLE_MAX_DOMAIN_OBJECTS; j++) {
+                uint32_t th = g_domain_sessions[i].objs[j].target_handle;
+                if (g_domain_sessions[i].objs[j].obj_id != 0u && th != 0u &&
+                    out_closed != NULL && n < max_closed) {
+                    out_closed[n++] = th;
+                }
+            }
             memset(&g_domain_sessions[i], 0, sizeof(g_domain_sessions[i]));
         }
     }
+    return n;
 }
 
 static HleEventSlot *hle_find_event_slot_locked(uint32_t handle);
@@ -577,7 +683,9 @@ int hle_internal_gpu_present(uint32_t idx) {
     pthread_mutex_lock(&g_ipc_mtx);
     hle_gpu_present_fn_t pfn = g_gpu_present_fn;
     pthread_mutex_unlock(&g_ipc_mtx);
-    return pfn ? pfn(idx) : 0;
+    int rc = pfn ? pfn(idx) : 0;
+    hle_kernel_signal_event(HLE_HANDLE_VI_BUFFER_EVENT);
+    return rc;
 }
 
 size_t hle_ipc_buf_read(const HleIpcBuf *b, void *dst, size_t max_len) {
@@ -662,6 +770,10 @@ static void hle_dispatch_cmif_command(
         if (bufs->na > 0u) memcpy(ctx.a_bufs, bufs->a_bufs, sizeof(HleIpcBuf) * bufs->na);
         if (bufs->nb > 0u) memcpy(ctx.b_bufs, bufs->b_bufs, sizeof(HleIpcBuf) * bufs->nb);
         if (bufs->nc > 0u) memcpy(ctx.c_bufs, bufs->c_bufs, sizeof(HleIpcBuf) * bufs->nc);
+    }
+    if (handle >= HLE_FS_DYN_HANDLE_MIN && handle <= HLE_FS_DYN_HANDLE_MAX) {
+        (void)hle_svc_fs_dispatch(&ctx);
+        return;
     }
     if (hle_svc_am_dispatch(&ctx)) return;
     if (hle_svc_fs_dispatch(&ctx)) return;
@@ -749,9 +861,14 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
 
     /* Path 1: Close (CMIF type=2, TIPC type=0x0F) */
     if (msg_type == 2u || msg_type == 0x0Fu) {
+        uint32_t closed_objs[HLE_MAX_DOMAIN_OBJECTS];
         pthread_mutex_lock(&g_ipc_mtx);
-        hle_domain_close_session(handle);
+        size_t n_closed = hle_domain_close_session(handle, closed_objs, HLE_MAX_DOMAIN_OBJECTS);
         pthread_mutex_unlock(&g_ipc_mtx);
+        for (size_t i = 0; i < n_closed; i++) {
+            (void)hle_fs_close_handle(closed_objs[i]);
+        }
+        (void)hle_fs_close_handle(handle);
         if (g_ipc_trace) {
             fprintf(stderr, "[IPC] Close h=0x%x type=0x%x\n", handle, msg_type);
         }
@@ -915,8 +1032,10 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
                 pthread_mutex_unlock(&g_ipc_mtx);
                 return -1;
             }
+            uint32_t target_handle = hle_domain_resolve(ds, dom_obj_id);
             hle_domain_remove_obj(ds, dom_obj_id);
             pthread_mutex_unlock(&g_ipc_mtx);
+            (void)hle_fs_close_handle(target_handle);
             if (g_ipc_trace) {
                 fprintf(stderr, "[IPC] Domain CloseVirtualHandle h=0x%x obj=%u\n", handle, dom_obj_id);
             }
@@ -1161,7 +1280,19 @@ static void hle_event_clear(uint32_t handle) {
             if (pev) pev->signaled = 0;
         }
     }
+    if (handle == HLE_HANDLE_VI_VSYNC_EVENT) {
+        hle_ensure_vsync_ticker_locked();
+    }
     pthread_mutex_unlock(&g_sched_mtx);
+}
+
+void hle_kernel_signal_event(uint32_t handle) {
+    pthread_once(&g_sync_once, hle_sync_init_once);
+    hle_event_signal(handle);
+}
+
+void hle_kernel_set_program_id(uint64_t tid) {
+    __atomic_store_n(&g_program_id, (tid != 0ULL) ? tid : 0x0100000000001000ULL, __ATOMIC_RELEASE);
 }
 
 uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
@@ -1892,9 +2023,14 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                 pthread_mutex_unlock(&g_sched_mtx);
             }
             if (h != 0u) {
+                uint32_t closed_objs[HLE_MAX_DOMAIN_OBJECTS];
                 pthread_mutex_lock(&g_ipc_mtx);
-                hle_domain_close_session(h);
+                size_t n_closed = hle_domain_close_session(h, closed_objs, HLE_MAX_DOMAIN_OBJECTS);
                 pthread_mutex_unlock(&g_ipc_mtx);
+                for (size_t i = 0; i < n_closed; i++) {
+                    (void)hle_fs_close_handle(closed_objs[i]);
+                }
+                (void)hle_fs_close_handle(h);
             }
             x[0] = 0;
             return 0;
@@ -1920,6 +2056,14 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                 hle_compute_deadline((uint64_t)timeout, &abs_ts);
             }
             pthread_mutex_lock(&g_sched_mtx);
+            if (timeout != 0) {
+                for (int32_t i = 0; i < count; i++) {
+                    if (handles[i] == HLE_HANDLE_VI_VSYNC_EVENT) {
+                        hle_ensure_vsync_ticker_locked();
+                        break;
+                    }
+                }
+            }
             for (;;) {
                 int32_t ready_idx = -1;
                 for (int32_t i = 0; i < count; i++) {
@@ -2131,57 +2275,11 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                 case 14ULL: value = HLE_GUEST_STACK_BASE; break; /* StackRegionAddress */
                 case 15ULL: value = HLE_GUEST_STACK_REGION_SIZE; break; /* StackRegionSize */
                 case 16ULL: value = 0ULL; break; /* SystemResourceSizeTotal */
-                case 18ULL: value = 0x0100000000001000ULL; break; /* ProgramId */
+                case 18ULL: value = __atomic_load_n(&g_program_id, __ATOMIC_ACQUIRE); break; /* ProgramId */
                 case 21ULL: value = 4ULL * 1024ULL * 1024ULL * 1024ULL; break; /* TotalNonSystemMemorySize */
                 case 22ULL: value = heap_sz; break; /* UsedNonSystemMemorySize */
                 case 23ULL: value = 1ULL; break; /* IsApplication */
-                case HLE_SVC_FLUSH_ENTIRE_DATA_CACHE:
-        case HLE_SVC_FLUSH_DATA_CACHE:
-        case HLE_SVC_SYNCHRONIZE_PREEMPTION_STATE:
-            x[0] = 0;
-            return 0;
-        case HLE_SVC_MAP_PHYSICAL_MEMORY: {
-            uint64_t rc = hle_mem_map_physical(x[0], x[1]);
-            if (g_ipc_trace) {
-                fprintf(stderr, "[IPC] svcMapPhysicalMemory(addr=0x%llx, size=0x%llx) -> 0x%llx\n",
-                        (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)rc);
-            }
-            x[0] = rc;
-            return rc;
-        }
-        case HLE_SVC_UNMAP_PHYSICAL_MEMORY: {
-            uint64_t rc = hle_mem_unmap_physical(x[0], x[1]);
-            if (g_ipc_trace) {
-                fprintf(stderr, "[IPC] svcUnmapPhysicalMemory(addr=0x%llx, size=0x%llx) -> 0x%llx\n",
-                        (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)rc);
-            }
-            x[0] = rc;
-            return rc;
-        }
-        case HLE_SVC_CREATE_EVENT: {
-            pthread_mutex_lock(&g_sched_mtx);
-            uint32_t wh = g_next_dyn_event_handle++;
-            uint32_t rh = g_next_dyn_event_handle++;
-            hle_event_register_locked(wh, 0);
-            hle_event_register_locked(rh, 0);
-            HleEventSlot *wev = hle_find_event_slot_locked(wh);
-            HleEventSlot *rev = hle_find_event_slot_locked(rh);
-            if (!wev || !rev) {
-                if (wev) memset(wev, 0, sizeof(*wev));
-                if (rev) memset(rev, 0, sizeof(*rev));
-                pthread_mutex_unlock(&g_sched_mtx);
-                x[0] = HLE_RESULT_OUT_OF_RESOURCE;
-                return HLE_RESULT_OUT_OF_RESOURCE;
-            }
-            wev->peer_handle = rh;
-            rev->peer_handle = wh;
-            pthread_mutex_unlock(&g_sched_mtx);
-            x[0] = 0;
-            x[1] = wh;
-            x[2] = rh;
-            return 0;
-        }
-        default:    value = 0ULL; break;
+                default:    value = 0ULL; break;
             }
             if (g_ipc_trace) {
                 fprintf(stderr, "[IPC] svcGetInfo(id=%llu, handle=0x%llx, sub=%llu) -> 0x%llx\n",

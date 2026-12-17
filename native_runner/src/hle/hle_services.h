@@ -10,8 +10,14 @@
 extern "C" {
 #endif
 
-#define HLE_IPC_MAX_PAYLOAD 96u
+#define HLE_IPC_MAX_PAYLOAD 256u
 #define HLE_IPC_MAX_BUFS    8u
+
+#define HLE_DEFAULT_USER_UID_LO 0x5245434F4D50444BULL
+#define HLE_DEFAULT_USER_UID_HI 0x0000000000000001ULL
+
+#define HLE_FS_DYN_HANDLE_MIN 0x5000u
+#define HLE_FS_DYN_HANDLE_MAX 0x5FFFu
 
 typedef struct {
     uint64_t addr;
@@ -75,6 +81,7 @@ int hle_svc_media_dispatch(HleCmifCtx *ctx);
 
 /* Reset per-session state on hle_kernel_init. */
 void hle_fs_reset_state(void);
+int hle_fs_close_handle(uint32_t handle);
 void hle_vi_reset(void);
 void hle_nvdrv_reset(void);
 
