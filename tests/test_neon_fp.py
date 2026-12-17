@@ -237,6 +237,231 @@ class TestNeonAndFpLifter(unittest.TestCase):
         nonleaf_fn = lift_arm64_text_to_c(nonleaf_text).c_functions[0]
         self.assertIn("uint64_t *x = caller_x;", nonleaf_fn)
 
+    def test_tier1_tier2_decode_coverage(self):
+        # Tier 1: ADC/SBC, AdvSIMD scalar SCVTF/UCVTF/FCVTZS/FCVTZU, fixed-point, scalar-by-elem, FCVT{M,P}*, FRINT*
+        tier1 = [
+            0x1A020020, 0xBA020020, 0x5A020020, 0xFA020020,  # adc/adcs/sbc/sbcs
+            0x5E21D821, 0x5E21D800, 0x7E21D800, 0x7E21D820,  # scvtf s1,s1; scvtf s0,s0; ucvtf s0,s0; ucvtf s0,s1
+            0x5E61D820, 0x7E61D820,                          # scvtf d0,d1; ucvtf d0,d1
+            0x5EA1B821, 0x7EE1B821,                          # fcvtzs s1,s1; fcvtzu d1,d1
+            0x1E18C020, 0x9E19C020, 0x1E02C020,              # fcvtzs w0,s1,#16; fcvtzu x0,s1,#16; scvtf s0,w1,#16
+            0x5F38FC20, 0x7F38E420,                          # fcvtzs s0,s1,#8; ucvtf s0,s1,#8
+            0x5F821820, 0x5F825820, 0x5FC29820,              # fmla s0,s1,v2.s[2]; fmls; fmul d0,d1,v2.d[1]
+            0x1E300020, 0x1E280020, 0x1E290020,              # fcvtms/fcvtps/fcvtpu
+            0x1E254020, 0x1E264020, 0x1E24C020,              # frintm/frinta/frintp scalar
+            0x4E219820, 0x6E218820, 0x4EA18820,              # frintm/frinta/frintp vector
+        ]
+        for w in tier1:
+            self._dec(w)
+
+        # Tier 2: CMTST, XTN/XTN2, LD1/LD2/ST2/LD3/LD4/ST4, FMOV vec, CM*, SMAX/SMIN/UMIN, SHLL/SHLL2, MVNI/ORR/BIC
+        tier2 = [
+            0x6EA28C20, 0x4EA28C20, 0x5EE28C20,
+            0x0E612820, 0x4E612820,
+            0x4D408020, 0x4DC08020,
+            0x4C408020, 0x4C008020, 0x4C404020, 0x4C400020, 0x4C000020,
+            0x4F07F400, 0x6F07F400,
+            0x2EA23420, 0x4EA23420, 0x4EA23C20, 0x4EA0A820,
+            0x4EA26420, 0x4EA26C20, 0x6EA26C20,
+            0x2E213820, 0x6E213820,
+            0x6F000400, 0x4F001400, 0x6F001400,
+        ]
+        for w in tier2:
+            self._dec(w)
+
+        # SSHLL2 must write _t.w[_i], never out-of-bounds _t.w[4 + _i]
+        sshll2_4s = self._dec(0x4F10A420)  # sshll2 v0.4s, v1.8h, #0
+        self.assertIn("_t.w[_i]", sshll2_4s)
+        self.assertNotIn("_t.w[4 + _i]", sshll2_4s)
+
+    def test_compiled_tier1_tier2_execution(self):
+        from tests.test_lifter_sysreg import _compile_and_run_lifted_c
+        from scripts.patch_libgame_overrides import extract_lifted_fn_definition
+
+        # Fn 1: boot dimensions + scalar FP conversions + rounding + scalar-by-elem + ADC/SBC
+        fn1_words = [
+            0x5E21D821,  # scvtf s1, s1  (1280 -> 1280.0f)
+            0x5E21D800,  # scvtf s0, s0  (720 -> 720.0f)
+            0x7E21D842,  # ucvtf s2, s2  (0x80000000u -> 2147483648.0f)
+            0x5E61D863,  # scvtf d3, d3  (-42 -> -42.0)
+            0x1E18C084,  # fcvtzs w4, s4, #16  (3.25f -> 3.25 * 65536 = 212992)
+            0x9E19C085,  # fcvtzu x5, s4, #16  (3.25f -> 212992)
+            0x1E02C0C5,  # scvtf s5, w6, #16   (0x00018000 -> 1.5f)
+            0x1E3000E7,  # fcvtms w7, s7       (-1.3f -> -2)
+            0x1E2800E8,  # fcvtps w8, s7       (-1.3f -> -1)
+            0x1E290109,  # fcvtpu w9, s8       (2.2f -> 3)
+            0x1E2540EA,  # frintm s10, s7      (-1.3f -> -2.0f)
+            0x1E26410B,  # frinta s11, s8      (2.5f -> 3.0f)
+            0x1E24C10C,  # frintp s12, s8      (2.5f -> 3.0f)
+            0x5F8E19AD,  # fmla s13, s13, v14.s[2]
+            0x5F8E59F1,  # fmls s17, s15, v14.s[2]
+            0x5FCF9A10,  # fmul d16, d16, v15.d[1]
+            # 128-bit add (X11:X10) + (X13:X12) -> (X15:X14) via ADDS + ADC
+            0xAB0C014E,  # adds x14, x10, x12
+            0x9A0D016F,  # adc  x15, x11, x13
+            # 128-bit sub (X17:X16) - (X19:X18) -> (X21:X20) via SUBS + SBC
+            0xEB120214,  # subs x20, x16, x18
+            0xDA130235,  # sbc  x21, x17, x19
+            0xD65F03C0,  # ret
+        ]
+
+        # Fn 2: Tier 2 NEON vector ops + LD2/ST2 + LD4/ST4 + LD1 lane post-index
+        fn2_words = [
+            0x4EA28C30,  # cmtst v16.4s, v1.4s, v2.4s
+            0x2EA23431,  # cmhi  v17.2s, v1.2s, v2.2s
+            0x4EA23432,  # cmgt  v18.4s, v1.4s, v2.4s
+            0x6EA28C33,  # cmeq  v19.4s, v1.4s, v2.4s
+            0x4EA23C34,  # cmge  v20.4s, v1.4s, v2.4s
+            0x4EA0A835,  # cmlt  v21.4s, v1.4s, #0
+            0x4EA26436,  # smax  v22.4s, v1.4s, v2.4s
+            0x4EA26C37,  # smin  v23.4s, v1.4s, v2.4s
+            0x6EA26C38,  # umin  v24.4s, v1.4s, v2.4s
+            0x0E612839,  # xtn   v25.4h, v1.4s
+            0x4E612859,  # xtn2  v25.8h, v2.4s
+            0x2E21387A,  # shll  v26.8h, v3.8b, #8
+            0x6E21387B,  # shll2 v27.8h, v3.16b, #8
+            0x4F07F41C,  # fmov  v28.4s, #-0.5f
+            0x6F00041D,  # mvni  v29.4s, #0 (0xFFFFFFFF)
+            0x4F00343D,  # orr   v29.4s, #1, lsl #8 (no-op on 0xFFFFFFFF -> test below on v30)
+            0x4F00143E,  # orr   v30.4s, #1
+            0x4C408804,  # ld2 {v4.4s, v5.4s}, [x0]
+            0x4C008824,  # st2 {v4.4s, v5.4s}, [x1]
+            0x4C400846,  # ld4 {v6.4s, v7.4s, v8.4s, v9.4s}, [x2]
+            0x4C000866,  # st4 {v6.4s, v7.4s, v8.4s, v9.4s}, [x3]
+            0x4DDF908A,  # ld1 {v10.s}[3], [x4], #4
+            0xD65F03C0,  # ret
+        ]
+
+        b1 = struct.pack(f"<{len(fn1_words)}I", *fn1_words)
+        b2 = struct.pack(f"<{len(fn2_words)}I", *fn2_words)
+        sym1, cfn1 = extract_lifted_fn_definition(lift_arm64_text_to_c(b1, base_pc=0x7100003000).c_functions[0])
+        sym2, cfn2 = extract_lifted_fn_definition(lift_arm64_text_to_c(b2, base_pc=0x7100004000).c_functions[0])
+
+        harness = f"""
+#ifdef _MSC_VER
+#include <intrin.h>
+#define __thread __declspec(thread)
+#define __attribute__(x)
+#define __builtin_trap() abort()
+static __inline int __builtin_popcount(unsigned v) {{ return (int)__popcnt(v); }}
+#endif
+#include "recomp_host_api.h"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef RECOMP_VREG_DEFINED
+#define RECOMP_VREG_DEFINED
+typedef union __attribute__((aligned(16))) {{
+  uint8_t b[16]; uint16_t h[8]; uint32_t w[4]; uint64_t d[2];
+  int8_t sb[16]; int16_t sh[8]; int32_t sw[4]; int64_t sd[2];
+  float f[4]; double df[2];
+}} recomp_vreg_t;
+#endif
+
+__thread uint64_t recomp_xaddr = ~0ULL, recomp_xval = 0, recomp_tpidr_el0 = 0x6FFE0000ULL;
+__thread recomp_vreg_t recomp_v[32];
+uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp) {{
+  (void)api; (void)pc; (void)x; (void)sp;
+  return 0;
+}}
+
+{cfn1}
+
+{cfn2}
+
+int main(void) {{
+  static uint8_t arena[4096];
+  memset(arena, 0, sizeof(arena));
+  RecompHostAPI_v1 api;
+  memset(&api, 0, sizeof(api));
+  api.abi_version = RECOMP_HOST_ABI_VERSION_1;
+  api.struct_size = (uint32_t)sizeof(api);
+  api.guest_base = arena;
+  api.guest_arena_size = sizeof(arena);
+
+  uint64_t regs[32];
+  memset(regs, 0, sizeof(regs));
+  memset(recomp_v, 0, sizeof(recomp_v));
+
+  recomp_v[1].w[0] = 1280u;
+  recomp_v[0].w[0] = 720u;
+  recomp_v[2].w[0] = 0x80000000u;
+  recomp_v[3].sd[0] = -42LL;
+  recomp_v[4].f[0] = 3.25f;
+  regs[6] = 0x00018000ULL;
+  recomp_v[7].f[0] = -1.3f;
+  recomp_v[8].f[0] = 2.5f;
+  recomp_v[13].f[0] = 1.5f;
+  recomp_v[15].f[0] = 10.0f;
+  recomp_v[17].f[0] = 4.0f;
+  recomp_v[14].f[2] = 4.0f;
+  recomp_v[16].df[0] = 3.0;
+  recomp_v[15].df[1] = 2.5;
+  // 128-bit add: 0x1_FFFFFFFFFFFFFFFF + 0x2_0000000000000001 = 0x4_0000000000000000
+  regs[10] = 0xFFFFFFFFFFFFFFFFULL; regs[11] = 1ULL;
+  regs[12] = 1ULL; regs[13] = 2ULL;
+  // 128-bit sub: 0x5_0000000000000001 - 0x2_0000000000000005 = 0x2_FFFFFFFFFFFFFFFC
+  regs[16] = 1ULL; regs[17] = 5ULL;
+  regs[18] = 5ULL; regs[19] = 2ULL;
+
+  {sym1}(&api, regs, 0xF00ULL);
+  if (recomp_v[1].f[0] != 1280.0f) return 1;
+  if (recomp_v[0].f[0] != 720.0f) return 2;
+  if (recomp_v[2].f[0] != 2147483648.0f) return 3;
+  if (recomp_v[3].df[0] != -42.0) return 4;
+  if (regs[4] != 212992ULL || regs[5] != 212992ULL) return 5;
+  if (recomp_v[5].f[0] != 1.5f) return 6;
+  if ((int32_t)regs[7] != -2 || (int32_t)regs[8] != -1 || regs[9] != 3ULL) return 7;
+  if (recomp_v[10].f[0] != -2.0f || recomp_v[11].f[0] != 3.0f || recomp_v[12].f[0] != 3.0f) return 8;
+  // fmla: 1.5 + 1.5*4.0 = 7.5; fmls: 4.0 - 10.0*4.0 = -36.0; fmul d16: 3.0*2.5 = 7.5
+  if (recomp_v[13].f[0] != 7.5f || recomp_v[17].f[0] != -36.0f || recomp_v[16].df[0] != 7.5) return 9;
+  if (regs[14] != 0ULL || regs[15] != 4ULL) return 10;
+  if (regs[20] != 0xFFFFFFFFFFFFFFFCULL || regs[21] != 2ULL) return 11;
+
+  // Test fn2
+  memset(regs, 0, sizeof(regs));
+  memset(recomp_v, 0, sizeof(recomp_v));
+  recomp_v[1].sw[0] = -5; recomp_v[1].sw[1] = 10; recomp_v[1].sw[2] = 0; recomp_v[1].sw[3] = 7;
+  recomp_v[2].sw[0] = 3;  recomp_v[2].sw[1] = 10; recomp_v[2].sw[2] = 1; recomp_v[2].sw[3] = 4;
+  for (int i = 0; i < 16; i++) recomp_v[3].b[i] = (uint8_t)(i + 1);
+  recomp_v[30].w[0] = 0x10; recomp_v[30].w[1] = 0x20; recomp_v[30].w[2] = 0x30; recomp_v[30].w[3] = 0x40;
+
+  // Interleaved 2-struct at 0x100 -> out at 0x200
+  uint32_t *ld2_in = (uint32_t *)(arena + 0x100);
+  for (uint32_t i = 0; i < 4; i++) {{ ld2_in[2*i] = 100u + i; ld2_in[2*i + 1] = 200u + i; }}
+  // Interleaved 4-struct at 0x300 -> out at 0x400
+  uint32_t *ld4_in = (uint32_t *)(arena + 0x300);
+  for (uint32_t i = 0; i < 16; i++) ld4_in[i] = 1000u + i;
+  // Single lane at 0x500
+  *(uint32_t *)(arena + 0x500) = 0xCAFEBABEu;
+  regs[0] = 0x100ULL; regs[1] = 0x200ULL; regs[2] = 0x300ULL; regs[3] = 0x400ULL; regs[4] = 0x500ULL;
+
+  {sym2}(&api, regs, 0xF00ULL);
+  if (recomp_v[16].w[0] != 0xFFFFFFFFu || recomp_v[16].w[2] != 0u) return 20;
+  if (recomp_v[17].w[0] != 0xFFFFFFFFu || recomp_v[17].w[1] != 0u) return 21; // cmhi: -5u > 3u
+  if (recomp_v[18].w[0] != 0u || recomp_v[18].w[3] != 0xFFFFFFFFu) return 22; // cmgt signed
+  if (recomp_v[19].w[1] != 0xFFFFFFFFu || recomp_v[19].w[0] != 0u) return 23; // cmeq
+  if (recomp_v[20].w[1] != 0xFFFFFFFFu || recomp_v[20].w[2] != 0u) return 24; // cmge
+  if (recomp_v[21].w[0] != 0xFFFFFFFFu || recomp_v[21].w[1] != 0u) return 25; // cmlt #0
+  if (recomp_v[22].sw[0] != 3 || recomp_v[23].sw[0] != -5 || recomp_v[24].w[0] != 3u) return 26;
+  if (recomp_v[25].h[0] != (uint16_t)-5 || recomp_v[25].h[4] != 3u) return 27; // xtn + xtn2
+  if (recomp_v[26].h[0] != 0x0100u || recomp_v[27].h[0] != 0x0900u) return 28; // shll + shll2
+  if (recomp_v[28].f[0] != -0.5f || recomp_v[28].f[3] != -0.5f) return 29;
+  if (recomp_v[29].w[0] != 0xFFFFFFFFu || recomp_v[30].w[0] != 0x11u) return 30;
+  uint32_t *ld2_out = (uint32_t *)(arena + 0x200);
+  for (uint32_t i = 0; i < 8; i++) if (ld2_out[i] != ld2_in[i]) return 31;
+  uint32_t *ld4_out = (uint32_t *)(arena + 0x400);
+  for (uint32_t i = 0; i < 16; i++) if (ld4_out[i] != ld4_in[i]) return 32;
+  if (recomp_v[10].w[3] != 0xCAFEBABEu || regs[4] != 0x504ULL) return 33;
+  return 0;
+}}
+"""
+        res = _compile_and_run_lifted_c(harness)
+        self.assertEqual(res.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

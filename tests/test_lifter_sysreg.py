@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from a64_lifter import (  # noqa: E402
     decode_a64_instruction,
     find_bitops_functions,
+    find_fpsimd_functions,
     find_jumptable_targets,
     find_tpidr_functions,
     lift_arm64_text_to_c,
@@ -563,6 +564,29 @@ class BitopsExtrNeonTests(unittest.TestCase):
             targets_extr,
             [base + 0x08, base + 0x10, base + 0x18, base + 0x20],
         )
+
+    def test_find_fpsimd_functions_and_patch_modes(self):
+        base = 0x7100C61B60
+        words = [
+            0xD2800000, 0xD65F03C0,  # +0x00: plain mov; ret (excluded)
+            0x5E21D821, 0xD65F03C0,  # +0x08: scvtf s1, s1; ret
+            0x7E21D800, 0xD65F03C0,  # +0x10: ucvtf s0, s0; ret
+            0x5F821820, 0xD65F03C0,  # +0x18: fmla s0, s1, v2.s[2]; ret
+            0x9A0D016F, 0xD65F03C0,  # +0x20: adc x15, x11, x13; ret
+            0x4EA28C30, 0xD65F03C0,  # +0x28: cmtst v16.4s, v1.4s, v2.4s; ret
+            0x0E612839, 0xD65F03C0,  # +0x30: xtn v25.4h, v1.4s; ret
+            0x4C408804, 0xD65F03C0,  # +0x38: ld2 {v4.4s, v5.4s}, [x0]; ret
+            0x4F07F41C, 0xD65F03C0,  # +0x40: fmov v28.4s, #-0.5; ret
+            0x4D408020, 0xD65F03C0,  # +0x48: existing no-wb ld1 {v0.s}[2], [x1]; ret (excluded)
+        ]
+        raw = b"".join(struct.pack("<I", w) for w in words)
+        starts = [base + i * 8 for i in range(10)]
+        expected = [base + i * 8 for i in range(1, 9)]
+        self.assertEqual(find_fpsimd_functions(raw, base, starts), expected)
+        targets_fpsimd, _ = find_target_pcs_for_module(raw, base, b"", 0, starts, {"fpsimd"})
+        self.assertEqual(targets_fpsimd, expected)
+        targets_alias, _ = find_target_pcs_for_module(raw, base, b"", 0, starts, {"fp_simd"})
+        self.assertEqual(targets_alias, expected)
 
     def test_compiled_sha1_empty_and_bitops_execution(self):
         sha1_bytes = _build_sha1_arm64_insns()
