@@ -434,7 +434,7 @@ int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int wi
     memcpy(&sdl_cw, &s_cw, sizeof(sdl_cw));
     memcpy(&sdl_exts, &s_ex, sizeof(sdl_exts));
     memcpy(&sdl_surf, &s_vs, sizeof(sdl_surf));
-    if (!sdl_init || !sdl_cw || !sdl_exts || !sdl_surf || !sdl_init(0x00000020u)) {
+    if (!sdl_init || !sdl_cw || !sdl_exts || !sdl_surf || !sdl_init(0x00002020u)) {
         dlclose(sdl);
         return -1;
     }
@@ -717,6 +717,95 @@ cleanup:
     return rc;
 }
 
+typedef bool (*pfn_SDL_PollEvent)(void *event);
+typedef uint32_t *(*pfn_SDL_GetGamepads)(int *count);
+typedef void *(*pfn_SDL_OpenGamepad)(uint32_t instance_id);
+typedef void (*pfn_SDL_CloseGamepad)(void *gamepad);
+typedef bool (*pfn_SDL_GetGamepadButton)(void *gamepad, int button);
+typedef int16_t (*pfn_SDL_GetGamepadAxis)(void *gamepad, int axis);
+typedef void (*pfn_SDL_free)(void *mem);
+
+int edenvk_poll_events_and_gamepad(
+    EdenVkContext *ctx,
+    uint64_t *out_buttons,
+    int32_t *out_lx,
+    int32_t *out_ly,
+    int32_t *out_rx,
+    int32_t *out_ry
+) {
+    if (out_buttons) *out_buttons = 0;
+    if (out_lx) *out_lx = 0;
+    if (out_ly) *out_ly = 0;
+    if (out_rx) *out_rx = 0;
+    if (out_ry) *out_ry = 0;
+    if (!ctx || !ctx->sdl_lib) return 0;
+
+    pfn_SDL_PollEvent poll_ev = NULL;
+    void *s_pe = dlsym(ctx->sdl_lib, "SDL_PollEvent");
+    memcpy(&poll_ev, &s_pe, sizeof(poll_ev));
+
+    int should_quit = 0;
+    if (poll_ev) {
+        uint8_t ev[128];
+        memset(ev, 0, sizeof(ev));
+        while (poll_ev(ev)) {
+            uint32_t ev_type = 0;
+            memcpy(&ev_type, ev, 4);
+            if (ev_type == 0x100u) should_quit = 1; /* SDL_EVENT_QUIT */
+        }
+    }
+
+    if (!ctx->sdl_gamepad) {
+        pfn_SDL_GetGamepads get_gps = NULL;
+        pfn_SDL_OpenGamepad open_gp = NULL;
+        pfn_SDL_free sdl_free = NULL;
+        void *s_gg = dlsym(ctx->sdl_lib, "SDL_GetGamepads");
+        void *s_og = dlsym(ctx->sdl_lib, "SDL_OpenGamepad");
+        void *s_fr = dlsym(ctx->sdl_lib, "SDL_free");
+        memcpy(&get_gps, &s_gg, sizeof(get_gps));
+        memcpy(&open_gp, &s_og, sizeof(open_gp));
+        memcpy(&sdl_free, &s_fr, sizeof(sdl_free));
+        if (get_gps && open_gp) {
+            int cnt = 0;
+            uint32_t *ids = get_gps(&cnt);
+            if (ids) {
+                if (cnt > 0) ctx->sdl_gamepad = open_gp(ids[0]);
+                if (sdl_free) sdl_free(ids);
+            }
+        }
+    }
+
+    if (ctx->sdl_gamepad) {
+        pfn_SDL_GetGamepadButton get_btn = NULL;
+        pfn_SDL_GetGamepadAxis get_ax = NULL;
+        void *s_gb = dlsym(ctx->sdl_lib, "SDL_GetGamepadButton");
+        void *s_ga = dlsym(ctx->sdl_lib, "SDL_GetGamepadAxis");
+        memcpy(&get_btn, &s_gb, sizeof(get_btn));
+        memcpy(&get_ax, &s_ga, sizeof(get_ax));
+        if (get_btn && out_buttons) {
+            /* Map SDL_GamepadButton -> Switch HidNpadButton bits */
+            static const struct { int sdl_b; int sw_bit; } map[] = {
+                {0, 1}, {1, 0}, {2, 3}, {3, 2},   /* A/B/X/Y */
+                {4, 11}, {6, 10}, {7, 4}, {8, 5}, /* Minus/Plus/L3/R3 */
+                {9, 6}, {10, 7},                  /* L/R */
+                {11, 13}, {12, 15}, {13, 12}, {14, 14} /* DPad U/D/L/R */
+            };
+            uint64_t mask = 0;
+            for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+                if (get_btn(ctx->sdl_gamepad, map[i].sdl_b)) mask |= (1ULL << map[i].sw_bit);
+            }
+            *out_buttons = mask;
+        }
+        if (get_ax) {
+            if (out_lx) *out_lx = (int32_t)get_ax(ctx->sdl_gamepad, 0);
+            if (out_ly) *out_ly = -(int32_t)get_ax(ctx->sdl_gamepad, 1);
+            if (out_rx) *out_rx = (int32_t)get_ax(ctx->sdl_gamepad, 2);
+            if (out_ry) *out_ry = -(int32_t)get_ax(ctx->sdl_gamepad, 3);
+        }
+    }
+    return should_quit;
+}
+
 void edenvk_destroy_device(EdenVkContext *ctx) {
     if (!ctx) return;
     if (ctx->vk_lib && ctx->instance) {
@@ -760,6 +849,12 @@ void edenvk_destroy_device(EdenVkContext *ctx) {
         }
     }
     if (ctx->sdl_lib) {
+        if (ctx->sdl_gamepad) {
+            pfn_SDL_CloseGamepad sdl_cg = NULL;
+            void *s_cg = dlsym(ctx->sdl_lib, "SDL_CloseGamepad");
+            memcpy(&sdl_cg, &s_cg, sizeof(sdl_cg));
+            if (sdl_cg) sdl_cg(ctx->sdl_gamepad);
+        }
         if (ctx->sdl_window) {
             pfn_SDL_DestroyWindow sdl_dw = NULL;
             void *s_dw = dlsym(ctx->sdl_lib, "SDL_DestroyWindow");

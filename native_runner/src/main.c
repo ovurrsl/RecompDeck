@@ -339,6 +339,10 @@ int main(int argc, char **argv) {
         if (edenvk_init_windowed_swapchain(&vctx, "RecompDeck", 1280, 800) != 0) {
             return 1;
         }
+        uint64_t btns = 0;
+        int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+        (void)edenvk_poll_events_and_gamepad(&vctx, &btns, &lx, &ly, &rx, &ry);
+        hle_hid_write_buttons(btns, lx, ly, rx, ry);
         int prc = edenvk_present_solid_color(&vctx, 0.1f, 0.4f, 0.8f);
         edenvk_destroy_device(&vctx);
         return prc == 0 ? 0 : 1;
