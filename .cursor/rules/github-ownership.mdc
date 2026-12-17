@@ -1,5 +1,5 @@
 ---
-description: Kod Antigravity; GitHub tek sahibi Grok
+description: Kod Antigravity; GitHub Grok; handoff.json ile otomatik koordinasyon
 alwaysApply: true
 ---
 
@@ -7,35 +7,29 @@ alwaysApply: true
 
 | Rol | Sorumluluk |
 |-----|------------|
-| **Google Antigravity** | **Kod tarafı** — özellik, bugfix, refaktör, test, lokal derleme |
-| **Grok** (bu sohbet) | **Yalnızca GitHub** — push, PR, merge, repo ayarları, CI/Bugbot remote |
-| Cursor IDE / CLI | Antigravity’ye yardımcı lokal düzenleme olabilir; **push / gh yok** |
+| **Google Antigravity** | **Kod** — bitince `.agent/handoff.json` → `ready_for_github` |
+| **Grok** (bu sohbet) | **GitHub** — handoff’u işler; kullanıcıya sormadan PR/merge |
+| Cursor IDE / CLI | Lokal yardım OK; **push / gh yok** |
 
-## Grok YAPMAZ (kod)
+Protokol: `.agent/skills/github-handoff/SKILL.md`  
+Şablon: `.agent/handoff.example.json` (canlı dosya gitignore)
 
-- Yeni özellik / bugfix / refaktör / test yazmak
-- `native_runner/`, `py_modules/`, `build/` uygulama koduna dokunmak
-- Kullanıcı açıkça “şu dosyayı düzelt” demedikçe kod PR’si üretmek
+## Grok — handoff tick / wake
 
-İstisna: bu kural / `PLAN.md` / saf GitHub meta dosyaları.
+`.agent/handoff.json` içinde `status == "ready_for_github"` görünce:
 
-## Grok yapar (GitHub)
+1. `git status` / diff oku (kullanıcıya sorma)
+2. `branch` alanına göre dal aç, commit at (özet = `summary`)
+3. push → `gh pr create` (`title`, `summary`, `test_plan`)
+4. `merge: true` ise squash-merge (CI kırmızıysa `blocked` yaz, kullanıcıya kısa not)
+5. handoff’u `pr_open` veya `merged` + `pr_url` yap
 
-- Lokal veya Antigravity çıktısını: branch → commit (istenirse) → `gh pr create` → merge
-- Branch protection, merge stratejisi, Actions, Dependabot, secret varlık kontrolü
-- PR çakışması / CI / Bugbot yorumlarını **remote üzerinden** yönetmek
+Kod yazma / feature fix **yok** (bu kural ve handoff meta hariç).
 
 ## Diğer ajanlar YAPMAZ
 
-- `git push` / force-push / remote branch silme
-- `gh pr|release|api` ile repo ayarı
-- `main`’e doğrudan commit
-
-## Kullanıcı tetikleri
-
-- “GitHub’a al” / “PR aç” / “merge et” → Grok
-- Kod işi → Antigravity
+`git push`, force-push, `gh pr|api` ayar, `main`’e çıplak commit.
 
 ## Asla repoya girmez
 
-`prod.keys`, firmware, ROM, `libgame*.so`, NSO/NCA blob, Deck `~/botw` dump’ları.
+`prod.keys`, firmware, ROM, `libgame*.so`, NSO/NCA, Deck dump.

@@ -14,3 +14,6 @@ native_runner/build_obj/
 *.so
 *.o
 *.zip
+
+# Live Antigravity→Grok handoff (schema: handoff.example.json)
+.agent/handoff.json
