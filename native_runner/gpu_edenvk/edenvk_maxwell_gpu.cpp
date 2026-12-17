@@ -68,6 +68,12 @@ constexpr u64 EncodeLdc32(u32 dst_reg, u32 cbuf_index, u32 offset) noexcept {
            (u64(offset & 0xFFFFu) << 20) | (u64(kRegZ) << 8) | u64(dst_reg & 0xFFu);
 }
 
+constexpr u64 EncodeTexs2dRgba(u32 dest_a, u32 dest_b, u32 u_reg, u32 v_reg, u32 cbuf_word_off) noexcept {
+    return (0xD850ULL << 48) | (u64(cbuf_word_off & 0x1FFFu) << 36) |
+           (u64(dest_b & 0xFFu) << 28) | (u64(v_reg & 0xFFu) << 20) |
+           kPredTrue | (u64(u_reg & 0xFFu) << 8) | u64(dest_a & 0xFFu);
+}
+
 constexpr u64 EncodeExitUnconditional() noexcept {
     return (0xE300ULL << 48) | kPredTrue | 15ULL; /* FlowTest::T == 15 */
 }
@@ -166,6 +172,14 @@ struct UboSlotMap {
     VkShaderStageFlags vk_stage = 0;
 };
 
+struct TexSlotMap {
+    uint32_t binding = 0;
+    uint32_t stage_idx = 0;
+    uint32_t cbuf_index = 0;
+    uint32_t cbuf_offset = 0;
+    VkShaderStageFlags vk_stage = 0;
+};
+
 struct CachedPipeline {
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -174,8 +188,18 @@ struct CachedPipeline {
     VkShaderModule fs_module = VK_NULL_HANDLE;
     VkDescriptorSet desc_set = VK_NULL_HANDLE;
     std::vector<UboSlotMap> ubo_slots;
+    std::vector<TexSlotMap> tex_slots;
     uint32_t vs_words = 0;
     uint32_t fs_words = 0;
+};
+
+struct CachedTexture {
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation alloc = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    uint32_t width = 0;
+    uint32_t height = 0;
 };
 
 struct ShaderStageState {
@@ -242,6 +266,7 @@ struct EdenVkMaxwellGpu {
     VmaAllocationInfo ubo_info{};
 
     std::unordered_map<uint64_t, CachedPipeline> pipeline_cache;
+    std::unordered_map<uint64_t, CachedTexture> texture_cache;
     std::vector<uint8_t> last_frame_rgba;
 
     /* Maxwell 3D latched state */
@@ -256,6 +281,23 @@ struct EdenVkMaxwellGpu {
     bool depth_test_enable = false;
     bool depth_write_enable = false;
     uint32_t depth_func = 1u; /* LESS */
+
+    bool blend_enable = false;
+    uint32_t blend_color_op = 1u;
+    uint32_t blend_color_src = 1u;
+    uint32_t blend_color_dst = 0u;
+    uint32_t blend_alpha_op = 1u;
+    uint32_t blend_alpha_src = 1u;
+    uint32_t blend_alpha_dst = 0u;
+
+    bool cull_enable = false;
+    uint32_t front_face = 0x0901u; /* CCW */
+    uint32_t cull_face = 0x0405u;  /* BACK */
+
+    uint64_t tic_addr = 0;
+    uint32_t tic_limit = 0;
+    uint64_t tsc_addr = 0;
+    uint32_t tsc_limit = 0;
 
     uint64_t shader_region = 0;
     std::array<ShaderStageState, 6> stages{};
@@ -551,6 +593,327 @@ static VkCompareOp MapMaxwellCompareOp(uint32_t val) noexcept {
     }
 }
 
+static VkBlendFactor MapMaxwellBlendFactor(uint32_t val) noexcept {
+    switch (val & 0xFFFFu) {
+    case 0x0000u:
+    case 0x4000u:
+        return VK_BLEND_FACTOR_ZERO;
+    case 0x0001u:
+    case 0x4001u:
+        return VK_BLEND_FACTOR_ONE;
+    case 0x0300u:
+    case 0x4300u:
+        return VK_BLEND_FACTOR_SRC_COLOR;
+    case 0x0301u:
+    case 0x4301u:
+        return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+    case 0x0302u:
+    case 0x4302u:
+        return VK_BLEND_FACTOR_SRC_ALPHA;
+    case 0x0303u:
+    case 0x4303u:
+        return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    case 0x0304u:
+    case 0x4304u:
+        return VK_BLEND_FACTOR_DST_ALPHA;
+    case 0x0305u:
+    case 0x4305u:
+        return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+    case 0x0306u:
+    case 0x4306u:
+        return VK_BLEND_FACTOR_DST_COLOR;
+    case 0x0307u:
+    case 0x4307u:
+        return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+    default:
+        return VK_BLEND_FACTOR_ONE;
+    }
+}
+
+static VkBlendOp MapMaxwellBlendOp(uint32_t val) noexcept {
+    switch (val) {
+    case 2u: return VK_BLEND_OP_SUBTRACT;
+    case 3u: return VK_BLEND_OP_REVERSE_SUBTRACT;
+    case 4u: return VK_BLEND_OP_MIN;
+    case 5u: return VK_BLEND_OP_MAX;
+    case 1u:
+    default:
+        return VK_BLEND_OP_ADD;
+    }
+}
+
+static VkCullModeFlags MapMaxwellCullMode(bool enabled, uint32_t face) noexcept {
+    if (!enabled) {
+        return VK_CULL_MODE_NONE;
+    }
+    switch (face) {
+    case 0x0404u: return VK_CULL_MODE_FRONT_BIT;
+    case 0x0408u: return VK_CULL_MODE_FRONT_AND_BACK;
+    case 0x0405u:
+    default:
+        return VK_CULL_MODE_BACK_BIT;
+    }
+}
+
+static VkFrontFace MapMaxwellFrontFace(uint32_t face) noexcept {
+    return face == 0x0900u ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+}
+
+static VkSamplerAddressMode MapMaxwellWrapMode(uint32_t mode) noexcept {
+    switch (mode & 7u) {
+    case 0u: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    case 1u: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+    case 2u:
+    default:
+        return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    }
+}
+
+static void DestroyCachedTexture(VkDevice dev, VmaAllocator alloc, CachedTexture &tex) {
+    if (tex.sampler) vkDestroySampler(dev, tex.sampler, nullptr);
+    if (tex.view) vkDestroyImageView(dev, tex.view, nullptr);
+    if (tex.image && alloc) vmaDestroyImage(alloc, tex.image, tex.alloc);
+    tex = {};
+}
+
+static const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx, uint32_t tsc_idx) {
+    if (!gpu || gpu->tic_addr == 0) {
+        return nullptr;
+    }
+    if (gpu->tic_limit != 0u && tic_idx >= gpu->tic_limit) {
+        return nullptr;
+    }
+    const uint64_t tic_off = static_cast<uint64_t>(tic_idx) * 32ULL;
+    if (gpu->tic_addr > UINT64_MAX - tic_off) {
+        return nullptr;
+    }
+    const uint64_t tic_va = gpu->tic_addr + tic_off;
+    if (!RangeOk(gpu, tic_va, 32ULL)) {
+        return nullptr;
+    }
+
+    uint32_t tic[8]{};
+    std::memcpy(tic, gpu->guest_base + tic_va, sizeof(tic));
+    const uint64_t tex_va = (static_cast<uint64_t>(tic[2] & 0xFFFFu) << 32) | static_cast<uint64_t>(tic[1]);
+    const uint32_t width = (tic[4] & 0xFFFFu) + 1u;
+    const uint32_t height = (tic[5] & 0xFFFFu) + 1u;
+    if (tex_va == 0 || width == 0 || height == 0 || width > 4096u || height > 4096u) {
+        return nullptr;
+    }
+    const uint64_t row_bytes = static_cast<uint64_t>(width) * 4ULL;
+    const uint64_t pitch = tic[3] ? static_cast<uint64_t>(tic[3]) : row_bytes;
+    if (pitch < row_bytes || height > UINT64_MAX / pitch) {
+        return nullptr;
+    }
+    const uint64_t total_guest_bytes = static_cast<uint64_t>(height) * pitch;
+    if (!RangeOk(gpu, tex_va, total_guest_bytes)) {
+        return nullptr;
+    }
+
+    uint32_t tsc[8]{};
+    bool has_tsc = false;
+    if (gpu->tsc_addr != 0) {
+        if (gpu->tsc_limit != 0u && tsc_idx >= gpu->tsc_limit) {
+            return nullptr;
+        }
+        const uint64_t tsc_off = static_cast<uint64_t>(tsc_idx) * 32ULL;
+        if (gpu->tsc_addr > UINT64_MAX - tsc_off || !RangeOk(gpu, gpu->tsc_addr + tsc_off, 32ULL)) {
+            return nullptr;
+        }
+        std::memcpy(tsc, gpu->guest_base + gpu->tsc_addr + tsc_off, sizeof(tsc));
+        has_tsc = true;
+    }
+
+    uint64_t key = 14695981039346656037ULL;
+    key = HashMix64(key, tic, sizeof(tic));
+    key = HashMix64(key, tsc, sizeof(tsc));
+    const uint64_t packed_bytes = static_cast<uint64_t>(height) * row_bytes;
+    for (uint32_t y = 0; y < height; y++) {
+        key = HashMix64(key, gpu->guest_base + tex_va + static_cast<uint64_t>(y) * pitch,
+                        static_cast<size_t>(row_bytes));
+    }
+
+    auto it = gpu->texture_cache.find(key);
+    if (it != gpu->texture_cache.end()) {
+        return &it->second;
+    }
+
+    VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
+    VkQueue queue = static_cast<VkQueue>(gpu->vk_ctx->graphics_queue);
+
+    VkBuffer src_buf = VK_NULL_HANDLE;
+    VmaAllocation src_alloc = VK_NULL_HANDLE;
+    VmaAllocationInfo src_info{};
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = packed_bytes;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VmaAllocationCreateInfo vaci{};
+    vaci.usage = VMA_MEMORY_USAGE_AUTO;
+    vaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                 VMA_ALLOCATION_CREATE_HOST_ACCESS_ALLOW_TRANSFER_INSTEAD_BIT |
+                 VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    vaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    if (vmaCreateBuffer(gpu->allocator, &bci, &vaci, &src_buf, &src_alloc, &src_info) != VK_SUCCESS) {
+        return nullptr;
+    }
+    if (!src_info.pMappedData) {
+        vmaDestroyBuffer(gpu->allocator, src_buf, src_alloc);
+        return nullptr;
+    }
+
+    uint8_t *dst_px = static_cast<uint8_t *>(src_info.pMappedData);
+    for (uint32_t y = 0; y < height; y++) {
+        std::memcpy(dst_px + static_cast<size_t>(y) * row_bytes,
+                    gpu->guest_base + tex_va + static_cast<uint64_t>(y) * pitch,
+                    static_cast<size_t>(row_bytes));
+    }
+    vmaFlushAllocation(gpu->allocator, src_alloc, 0, VK_WHOLE_SIZE);
+
+    CachedTexture tex{};
+    tex.width = width;
+    tex.height = height;
+
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {width, height, 1u};
+    ici.mipLevels = 1u;
+    ici.arrayLayers = 1u;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo ivaci{};
+    ivaci.usage = VMA_MEMORY_USAGE_AUTO;
+    if (vmaCreateImage(gpu->allocator, &ici, &ivaci, &tex.image, &tex.alloc, nullptr) != VK_SUCCESS) {
+        vmaDestroyBuffer(gpu->allocator, src_buf, src_alloc);
+        return nullptr;
+    }
+
+    bool upload_ok = false;
+    do {
+        if (vkResetFences(dev, 1u, &gpu->fence) != VK_SUCCESS ||
+            vkResetCommandPool(dev, gpu->cmd_pool, 0u) != VK_SUCCESS) {
+            break;
+        }
+        VkCommandBufferBeginInfo cbi{};
+        cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vkBeginCommandBuffer(gpu->cmd_buf, &cbi) != VK_SUCCESS) {
+            break;
+        }
+
+        VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        VkImageMemoryBarrier b1{};
+        b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b1.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b1.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1.image = tex.image;
+        b1.subresourceRange = rng;
+        vkCmdPipelineBarrier(gpu->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &b1);
+
+        VkBufferImageCopy reg{};
+        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+        reg.imageExtent = {width, height, 1u};
+        vkCmdCopyBufferToImage(gpu->cmd_buf, src_buf, tex.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &reg);
+
+        VkImageMemoryBarrier b2{};
+        b2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b2.image = tex.image;
+        b2.subresourceRange = rng;
+        vkCmdPipelineBarrier(gpu->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &b2);
+
+        if (vkEndCommandBuffer(gpu->cmd_buf) != VK_SUCCESS) {
+            break;
+        }
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0u, nullptr, nullptr, 1u, &gpu->cmd_buf, 0u, nullptr};
+        if (vkQueueSubmit(queue, 1u, &si, gpu->fence) != VK_SUCCESS) {
+            break;
+        }
+        if (vkWaitForFences(dev, 1u, &gpu->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            (void)vkQueueWaitIdle(queue);
+            break;
+        }
+        upload_ok = true;
+    } while (false);
+
+    vmaDestroyBuffer(gpu->allocator, src_buf, src_alloc);
+    if (!upload_ok) {
+        DestroyCachedTexture(dev, gpu->allocator, tex);
+        return nullptr;
+    }
+
+    VkImageViewCreateInfo ivci{};
+    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image = tex.image;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    if (vkCreateImageView(dev, &ivci, nullptr, &tex.view) != VK_SUCCESS) {
+        DestroyCachedTexture(dev, gpu->allocator, tex);
+        return nullptr;
+    }
+
+    VkSamplerCreateInfo sci{};
+    sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sci.magFilter = (tsc[1] & 3u) == 2u ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    sci.minFilter = ((tsc[1] >> 4) & 3u) == 2u ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.addressModeU = MapMaxwellWrapMode(has_tsc ? (tsc[0] & 7u) : 2u);
+    sci.addressModeV = MapMaxwellWrapMode(has_tsc ? ((tsc[0] >> 3) & 7u) : 2u);
+    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.maxLod = 1.0f;
+    if (vkCreateSampler(dev, &sci, nullptr, &tex.sampler) != VK_SUCCESS) {
+        DestroyCachedTexture(dev, gpu->allocator, tex);
+        return nullptr;
+    }
+
+    auto [inserted, _] = gpu->texture_cache.emplace(key, tex);
+    return &inserted->second;
+}
+
+static void RecordStageDescriptors(
+    uint32_t stage_idx,
+    VkShaderStageFlags vk_stage,
+    const Shader::Info &info,
+    u32 base_binding,
+    std::vector<UboSlotMap> &ubo_slots,
+    std::vector<TexSlotMap> &tex_slots
+) {
+    u32 b = base_binding;
+    for (const auto &desc : info.constant_buffer_descriptors) {
+        for (u32 c = 0; c < desc.count; c++) {
+            ubo_slots.push_back({b++, stage_idx, desc.index + c, vk_stage});
+        }
+    }
+    for (const auto &desc : info.storage_buffers_descriptors) {
+        b += desc.count;
+    }
+    b += static_cast<u32>(info.texture_buffer_descriptors.size());
+    b += static_cast<u32>(info.image_buffer_descriptors.size());
+    for (const auto &desc : info.texture_descriptors) {
+        tex_slots.push_back({b++, stage_idx, desc.cbuf_index, desc.cbuf_offset, vk_stage});
+    }
+}
+
 static const CachedPipeline *GetOrCompileGraphicsPipeline(
     EdenVkMaxwellGpu *gpu,
     uint64_t vs_va,
@@ -570,10 +933,12 @@ static const CachedPipeline *GetOrCompileGraphicsPipeline(
     }
 
     const VkCompareOp depth_op = MapMaxwellCompareOp(gpu->depth_func);
+    const VkCullModeFlags cull_mode = MapMaxwellCullMode(gpu->cull_enable, gpu->cull_face);
+    const VkFrontFace front_face = MapMaxwellFrontFace(gpu->front_face);
     uint64_t key = 14695981039346656037ULL;
     key = HashMix64(key, gpu->guest_base + vs_va, static_cast<size_t>(vs_avail));
     key = HashMix64(key, gpu->guest_base + fs_va, static_cast<size_t>(fs_avail));
-    uint32_t state_words[7] = {
+    uint32_t state_words[16] = {
         static_cast<uint32_t>(topology),
         stride,
         gpu->target_w,
@@ -581,6 +946,15 @@ static const CachedPipeline *GetOrCompileGraphicsPipeline(
         gpu->depth_test_enable ? 1u : 0u,
         gpu->depth_write_enable ? 1u : 0u,
         static_cast<uint32_t>(depth_op),
+        gpu->blend_enable ? 1u : 0u,
+        gpu->blend_color_op,
+        gpu->blend_color_src,
+        gpu->blend_color_dst,
+        gpu->blend_alpha_op,
+        gpu->blend_alpha_src,
+        gpu->blend_alpha_dst,
+        static_cast<uint32_t>(cull_mode),
+        static_cast<uint32_t>(front_face),
     };
     key = HashMix64(key, state_words, sizeof(state_words));
 
@@ -607,6 +981,7 @@ static const CachedPipeline *GetOrCompileGraphicsPipeline(
     std::vector<uint32_t> fs_spirv;
     Shader::VaryingState vs_loads{};
     std::vector<UboSlotMap> ubo_slots;
+    std::vector<TexSlotMap> tex_slots;
 
     try {
         Shader::Profile profile{};
@@ -632,13 +1007,8 @@ static const CachedPipeline *GetOrCompileGraphicsPipeline(
         vs_rt.previous_stage_stores.mask.set();
         vs_rt.generic_input_types.fill(Shader::AttributeType::Float);
         Shader::Backend::Bindings shared_bindings{};
-        uint32_t cur_binding = shared_bindings.unified;
-        for (const auto &desc : vs_program.info.constant_buffer_descriptors) {
-            for (u32 c = 0; c < desc.count; c++) {
-                ubo_slots.push_back({cur_binding, 0u, desc.index + c, VK_SHADER_STAGE_VERTEX_BIT});
-                cur_binding++;
-            }
-        }
+        RecordStageDescriptors(0u, VK_SHADER_STAGE_VERTEX_BIT, vs_program.info,
+                               shared_bindings.unified, ubo_slots, tex_slots);
         vs_spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, vs_rt, vs_program, shared_bindings);
 
         MaxwellGraphicsEnv fs_env{Shader::Stage::Fragment, fs_sph, fs_words};
@@ -654,13 +1024,8 @@ static const CachedPipeline *GetOrCompileGraphicsPipeline(
         fs_rt.previous_stage_stores = vs_program.info.stores;
         fs_rt.generic_input_types.fill(Shader::AttributeType::Float);
         fs_rt.color_output_types.fill(Shader::AttributeType::Float);
-        cur_binding = shared_bindings.unified;
-        for (const auto &desc : fs_program.info.constant_buffer_descriptors) {
-            for (u32 c = 0; c < desc.count; c++) {
-                ubo_slots.push_back({cur_binding, 4u, desc.index + c, VK_SHADER_STAGE_FRAGMENT_BIT});
-                cur_binding++;
-            }
-        }
+        RecordStageDescriptors(4u, VK_SHADER_STAGE_FRAGMENT_BIT, fs_program.info,
+                               shared_bindings.unified, ubo_slots, tex_slots);
         fs_spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, fs_rt, fs_program, shared_bindings);
     } catch (const std::exception &ex) {
         std::fprintf(stderr, "[edenvk] Maxwell graphics shader recompile failed: %s\n", ex.what());
@@ -676,6 +1041,7 @@ static const CachedPipeline *GetOrCompileGraphicsPipeline(
     cached.vs_words = static_cast<uint32_t>(vs_spirv.size());
     cached.fs_words = static_cast<uint32_t>(fs_spirv.size());
     cached.ubo_slots = std::move(ubo_slots);
+    cached.tex_slots = std::move(tex_slots);
 
     auto cleanup_cached = [&]() {
         if (cached.pipeline) vkDestroyPipeline(dev, cached.pipeline, nullptr);
@@ -704,13 +1070,21 @@ static const CachedPipeline *GetOrCompileGraphicsPipeline(
         return nullptr;
     }
 
-    if (!cached.ubo_slots.empty()) {
+    if (!cached.ubo_slots.empty() || !cached.tex_slots.empty()) {
         std::vector<VkDescriptorSetLayoutBinding> layout_bindings;
-        layout_bindings.reserve(cached.ubo_slots.size());
+        layout_bindings.reserve(cached.ubo_slots.size() + cached.tex_slots.size());
         for (const auto &slot : cached.ubo_slots) {
             VkDescriptorSetLayoutBinding b{};
             b.binding = slot.binding;
             b.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            b.descriptorCount = 1u;
+            b.stageFlags = slot.vk_stage;
+            layout_bindings.push_back(b);
+        }
+        for (const auto &slot : cached.tex_slots) {
+            VkDescriptorSetLayoutBinding b{};
+            b.binding = slot.binding;
+            b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             b.descriptorCount = 1u;
             b.stageFlags = slot.vk_stage;
             layout_bindings.push_back(b);
@@ -800,8 +1174,8 @@ static const CachedPipeline *GetOrCompileGraphicsPipeline(
     VkPipelineRasterizationStateCreateInfo rs_ci{};
     rs_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rs_ci.polygonMode = VK_POLYGON_MODE_FILL;
-    rs_ci.cullMode = VK_CULL_MODE_NONE;
-    rs_ci.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs_ci.cullMode = cull_mode;
+    rs_ci.frontFace = front_face;
     rs_ci.lineWidth = 1.0f;
 
     VkPipelineMultisampleStateCreateInfo ms_ci{};
@@ -815,6 +1189,13 @@ static const CachedPipeline *GetOrCompileGraphicsPipeline(
     ds_ci.depthCompareOp = depth_op;
 
     VkPipelineColorBlendAttachmentState cb_att{};
+    cb_att.blendEnable = gpu->blend_enable ? VK_TRUE : VK_FALSE;
+    cb_att.srcColorBlendFactor = MapMaxwellBlendFactor(gpu->blend_color_src);
+    cb_att.dstColorBlendFactor = MapMaxwellBlendFactor(gpu->blend_color_dst);
+    cb_att.colorBlendOp = MapMaxwellBlendOp(gpu->blend_color_op);
+    cb_att.srcAlphaBlendFactor = MapMaxwellBlendFactor(gpu->blend_alpha_src);
+    cb_att.dstAlphaBlendFactor = MapMaxwellBlendFactor(gpu->blend_alpha_dst);
+    cb_att.alphaBlendOp = MapMaxwellBlendOp(gpu->blend_alpha_op);
     cb_att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                             VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
 
@@ -964,11 +1345,13 @@ static int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed
             return -1;
         }
 
-        if (!pipe->ubo_slots.empty()) {
+        if (!pipe->ubo_slots.empty() || !pipe->tex_slots.empty()) {
             std::vector<VkDescriptorBufferInfo> buf_infos;
+            std::vector<VkDescriptorImageInfo> img_infos;
             std::vector<VkWriteDescriptorSet> writes;
             buf_infos.reserve(pipe->ubo_slots.size());
-            writes.reserve(pipe->ubo_slots.size());
+            img_infos.reserve(pipe->tex_slots.size());
+            writes.reserve(pipe->ubo_slots.size() + pipe->tex_slots.size());
 
             uint8_t *ubo_base = static_cast<uint8_t *>(gpu->ubo_info.pMappedData);
             for (size_t s = 0; s < pipe->ubo_slots.size(); s++) {
@@ -994,7 +1377,37 @@ static int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed
                 w.pBufferInfo = &buf_infos.back();
                 writes.push_back(w);
             }
-            vmaFlushAllocation(gpu->allocator, gpu->ubo_alloc, 0, VK_WHOLE_SIZE);
+            if (!pipe->ubo_slots.empty()) {
+                vmaFlushAllocation(gpu->allocator, gpu->ubo_alloc, 0, VK_WHOLE_SIZE);
+            }
+
+            /* Resolve & upload all textures before recording the draw command buffer */
+            for (const auto &slot : pipe->tex_slots) {
+                uint32_t raw_handle = 0u;
+                if (slot.stage_idx < gpu->cbufs.size() && slot.cbuf_index < gpu->cbufs[slot.stage_idx].size()) {
+                    const auto &cb = gpu->cbufs[slot.stage_idx][slot.cbuf_index];
+                    if (cb.enabled && cb.addr != 0 && static_cast<uint64_t>(slot.cbuf_offset) + 4ULL <= cb.size &&
+                        cb.addr <= UINT64_MAX - slot.cbuf_offset &&
+                        RangeOk(gpu, cb.addr + slot.cbuf_offset, 4ULL)) {
+                        std::memcpy(&raw_handle, gpu->guest_base + cb.addr + slot.cbuf_offset, 4u);
+                    }
+                }
+                const uint32_t tic_idx = raw_handle & 0xFFFFFu;
+                const uint32_t tsc_idx = (raw_handle >> 20) & 0xFFFu;
+                const CachedTexture *tex = GetOrUploadTexture(gpu, tic_idx, tsc_idx);
+                if (!tex) {
+                    return -1;
+                }
+                img_infos.push_back({tex->sampler, tex->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+                VkWriteDescriptorSet w{};
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.dstSet = pipe->desc_set;
+                w.dstBinding = slot.binding;
+                w.descriptorCount = 1u;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                w.pImageInfo = &img_infos.back();
+                writes.push_back(w);
+            }
             vkUpdateDescriptorSets(dev, static_cast<uint32_t>(writes.size()), writes.data(), 0u, nullptr);
         }
     }
@@ -1173,6 +1586,45 @@ static int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t v
     case 0x04C3u:
         gpu->depth_func = value;
         return 0;
+    case 0x04D7u:
+        gpu->blend_enable = (value & 1u) != 0u;
+        return 0;
+    case 0x04DCu:
+        gpu->blend_color_op = value;
+        return 0;
+    case 0x04DDu:
+        gpu->blend_color_src = value;
+        return 0;
+    case 0x04DEu:
+        gpu->blend_color_dst = value;
+        return 0;
+    case 0x04DFu:
+        gpu->blend_alpha_op = value;
+        return 0;
+    case 0x04E0u:
+        gpu->blend_alpha_src = value;
+        return 0;
+    case 0x04E2u:
+        gpu->blend_alpha_dst = value;
+        return 0;
+    case 0x0557u:
+        gpu->tsc_addr = (gpu->tsc_addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32);
+        return 0;
+    case 0x0558u:
+        gpu->tsc_addr = (gpu->tsc_addr & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value);
+        return 0;
+    case 0x0559u:
+        gpu->tsc_limit = value;
+        return 0;
+    case 0x055Du:
+        gpu->tic_addr = (gpu->tic_addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32);
+        return 0;
+    case 0x055Eu:
+        gpu->tic_addr = (gpu->tic_addr & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value);
+        return 0;
+    case 0x055Fu:
+        gpu->tic_limit = value;
+        return 0;
     case 0x0582u:
         gpu->shader_region = (gpu->shader_region & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32);
         return 0;
@@ -1205,6 +1657,15 @@ static int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t v
     case 0x05F8u:
         gpu->index_count = value;
         return ExecuteRenderPass(gpu, true, true);
+    case 0x0646u:
+        gpu->cull_enable = (value & 1u) != 0u;
+        return 0;
+    case 0x0647u:
+        gpu->front_face = value;
+        return 0;
+    case 0x0648u:
+        gpu->cull_face = value;
+        return 0;
     case 0x0674u:
         gpu->clear_pending = true;
         return 0;
@@ -1369,13 +1830,16 @@ extern "C" EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(
         return nullptr;
     }
 
-    VkDescriptorPoolSize pool_sz{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 256u};
+    std::array<VkDescriptorPoolSize, 2> pool_sizes{{
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 256u},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128u},
+    }};
     VkDescriptorPoolCreateInfo dp_ci{};
     dp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dp_ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     dp_ci.maxSets = 64u;
-    dp_ci.poolSizeCount = 1u;
-    dp_ci.pPoolSizes = &pool_sz;
+    dp_ci.poolSizeCount = static_cast<uint32_t>(pool_sizes.size());
+    dp_ci.pPoolSizes = pool_sizes.data();
     if (vkCreateDescriptorPool(device, &dp_ci, nullptr, &gpu->desc_pool) != VK_SUCCESS) {
         edenvk_maxwell_gpu_destroy(gpu);
         return nullptr;
@@ -1430,12 +1894,17 @@ extern "C" void edenvk_maxwell_gpu_destroy(EdenVkMaxwellGpu *gpu) {
         }
         for (auto &[_, cached] : gpu->pipeline_cache) {
             if (cached.pipeline) vkDestroyPipeline(dev, cached.pipeline, nullptr);
+            if (cached.desc_set && gpu->desc_pool) vkFreeDescriptorSets(dev, gpu->desc_pool, 1u, &cached.desc_set);
             if (cached.layout) vkDestroyPipelineLayout(dev, cached.layout, nullptr);
             if (cached.dsl) vkDestroyDescriptorSetLayout(dev, cached.dsl, nullptr);
             if (cached.vs_module) vkDestroyShaderModule(dev, cached.vs_module, nullptr);
             if (cached.fs_module) vkDestroyShaderModule(dev, cached.fs_module, nullptr);
         }
         gpu->pipeline_cache.clear();
+        for (auto &[_, tex] : gpu->texture_cache) {
+            DestroyCachedTexture(dev, gpu->allocator, tex);
+        }
+        gpu->texture_cache.clear();
         if (gpu->desc_pool) vkDestroyDescriptorPool(dev, gpu->desc_pool, nullptr);
         DestroyRenderTarget(gpu);
         if (gpu->vb_buf && gpu->allocator) vmaDestroyBuffer(gpu->allocator, gpu->vb_buf, gpu->vb_alloc);
@@ -1680,7 +2149,7 @@ extern "C" int edenvk_run_maxwell_draw_selftest(EdenVkContext *vk_ctx) {
         EncodeExitUnconditional(),
         0ULL,
     };
-    std::memcpy(scratch.data() + 0x1050, fs_words.data(), sizeof(vs_words));
+    std::memcpy(scratch.data() + 0x1050, fs_words.data(), sizeof(fs_words));
 
     struct Vertex {
         float pos[4];
@@ -1761,7 +2230,6 @@ extern "C" int edenvk_run_maxwell_3d_selftest(EdenVkContext *vk_ctx) {
     constexpr size_t kScratchSize = 256u * 1024u;
     std::vector<uint8_t> scratch(kScratchSize, 0u);
 
-    /* VertexB SPH + pass-through position at 0x0000 */
     Shader::ProgramHeader vs_sph{};
     vs_sph.common0.sph_type.Assign(1u);
     vs_sph.common0.version.Assign(3u);
@@ -1776,7 +2244,6 @@ extern "C" int edenvk_run_maxwell_3d_selftest(EdenVkContext *vk_ctx) {
     };
     std::memcpy(scratch.data() + 0x0050, vs_words.data(), sizeof(vs_words));
 
-    /* Fragment SPH + LDC c[1][0..C] -> FragColor0 at 0x1000 */
     Shader::ProgramHeader fs_sph{};
     fs_sph.common0.sph_type.Assign(1u);
     fs_sph.common0.version.Assign(3u);
@@ -1796,7 +2263,6 @@ extern "C" int edenvk_run_maxwell_3d_selftest(EdenVkContext *vk_ctx) {
     };
     std::memcpy(scratch.data() + 0x1050, fs_words.data(), sizeof(fs_words));
 
-    /* 3 quads (4 vec4 vertices each) at 0x2000, 0x2100, 0x2200 */
     const float q_far[16] = {
         -0.8f, -0.8f, 0.75f, 1.0f,
          0.8f, -0.8f, 0.75f, 1.0f,
@@ -1822,7 +2288,6 @@ extern "C" int edenvk_run_maxwell_3d_selftest(EdenVkContext *vk_ctx) {
     const uint16_t u16_idx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
     std::memcpy(scratch.data() + 0x2400, u16_idx, sizeof(u16_idx));
 
-    /* 3 Fragment UBO1 colors at 0x3000, 0x3100, 0x3200 */
     const float ubo_green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
     const float ubo_red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
     const float ubo_yellow[4] = {1.0f, 1.0f, 0.0f, 1.0f};
@@ -1848,25 +2313,22 @@ extern "C" int edenvk_run_maxwell_3d_selftest(EdenVkContext *vk_ctx) {
         pb_imm(0x0674u, 0x3Fu),
         pb_imm(0x048Cu, 1u),
         pb_imm(0x04B3u, 1u),
-        pb_imm(0x04C3u, 0x0201u), /* LESS */
+        pb_imm(0x04C3u, 0x0201u),
         pb_inc(0x0582u, 2u), 0u, 0u,
         pb_inc(0x0810u, 2u), 0x11u, 0x0000u,
         pb_inc(0x0850u, 2u), 0x51u, 0x1000u,
 
-        /* Draw 1: Far Green @ 0x2000, UBO1 @ 0x3000 */
         pb_inc(0x08E0u, 3u), 256u, 0u, 0x3000u,
         pb_imm(0x0924u, (1u << 4) | 1u),
         pb_inc(0x0700u, 4u), 16u, 0u, 0x2000u, sizeof(q_far),
         pb_imm(0x0585u, 4u),
         pb_inc(0x05F2u, 7u), 0u, 0x2400u, 0u, sizeof(u16_idx), 1u, 0u, 6u,
 
-        /* Draw 2: Near Red @ 0x2100, UBO1 @ 0x3100 */
         pb_inc(0x08E0u, 3u), 256u, 0u, 0x3100u,
         pb_imm(0x0924u, (1u << 4) | 1u),
         pb_inc(0x0700u, 4u), 16u, 0u, 0x2100u, sizeof(q_near),
         pb_inc(0x05F2u, 7u), 0u, 0x2400u, 0u, sizeof(u16_idx), 1u, 0u, 6u,
 
-        /* Draw 3: Behind Yellow @ 0x2200, UBO1 @ 0x3200 (must be depth-rejected!) */
         pb_inc(0x08E0u, 3u), 256u, 0u, 0x3200u,
         pb_imm(0x0924u, (1u << 4) | 1u),
         pb_inc(0x0700u, 4u), 16u, 0u, 0x2200u, sizeof(q_behind),
@@ -1905,6 +2367,189 @@ extern "C" int edenvk_run_maxwell_3d_selftest(EdenVkContext *vk_ctx) {
                 bg[0], bg[1], bg[2], bg[3],
                 far_px[0], far_px[1], far_px[2], far_px[3],
                 near_px[0], near_px[1], near_px[2], near_px[3]
+            );
+        }
+    }
+
+    edenvk_maxwell_gpu_destroy(gpu);
+    return rc;
+}
+
+extern "C" int edenvk_run_maxwell_tex_selftest(EdenVkContext *vk_ctx) {
+    if (!vk_ctx || !vk_ctx->device || !vk_ctx->graphics_queue) {
+        return -1;
+    }
+
+    constexpr size_t kScratchSize = 256u * 1024u;
+    std::vector<uint8_t> scratch(kScratchSize, 0u);
+
+    Shader::ProgramHeader vs_sph{};
+    vs_sph.common0.sph_type.Assign(1u);
+    vs_sph.common0.version.Assign(3u);
+    vs_sph.common0.shader_type.Assign(1u);
+    std::memcpy(scratch.data() + 0x0000, &vs_sph, sizeof(vs_sph));
+
+    const std::array<u64, 8> vs_words = {
+        kMaxwellCtrlNoDep,
+        EncodeAld128(0u, 0x80u),
+        EncodeAld128(4u, 0x90u),
+        EncodeAst128(0x70u, 0u),
+        kMaxwellCtrlNoDep,
+        EncodeAst128(0x80u, 4u),
+        EncodeExitUnconditional(),
+        0ULL,
+    };
+    std::memcpy(scratch.data() + 0x0050, vs_words.data(), sizeof(vs_words));
+
+    Shader::ProgramHeader fs_sph{};
+    fs_sph.common0.sph_type.Assign(1u);
+    fs_sph.common0.version.Assign(3u);
+    fs_sph.common0.shader_type.Assign(5u);
+    fs_sph.ps.omap.target = 0xFu;
+    fs_sph.ps.imap_generic_vector[0].raw = 0xFFu;
+    std::memcpy(scratch.data() + 0x1000, &fs_sph, sizeof(fs_sph));
+
+    const std::array<u64, 8> fs_words = {
+        kMaxwellCtrlNoDep,
+        EncodeIpa(4u, 32u),
+        EncodeIpa(5u, 33u),
+        EncodeTexs2dRgba(0u, 2u, 4u, 5u, 0u),
+        kMaxwellCtrlNoDep,
+        EncodeExitUnconditional(),
+        0ULL,
+        0ULL,
+    };
+    std::memcpy(scratch.data() + 0x1050, fs_words.data(), sizeof(fs_words));
+
+    /* 2x2 RGBA8 texture at 0x5000: (0,0)=Red, (1,0)=Green, (0,1)=Blue, (1,1)=SemiWhite */
+    const uint8_t tex_pixels[16] = {
+        255u, 0u, 0u, 255u,
+        0u, 255u, 0u, 255u,
+        0u, 0u, 255u, 255u,
+        255u, 255u, 255u, 128u,
+    };
+    std::memcpy(scratch.data() + 0x5000, tex_pixels, sizeof(tex_pixels));
+
+    /* TIC[0] at 0x4000 (tex_va=0x5000, 2x2, pitch=8) + TSC[0] at 0x4100 (Nearest, Clamp) */
+    const uint32_t tic0[8] = {0u, 0x5000u, 0u, 8u, 1u, 1u, 0u, 0u};
+    const uint32_t tsc0[8] = {(2u << 3) | 2u, (1u << 4) | 1u, 0u, 0u, 0u, 0u, 0u, 0u};
+    std::memcpy(scratch.data() + 0x4000, tic0, sizeof(tic0));
+    std::memcpy(scratch.data() + 0x4100, tsc0, sizeof(tsc0));
+
+    /* Fragment c[0][0] handle = 0 (TIC 0, TSC 0) */
+    const uint32_t c0_handles[4] = {0u, 0u, 0u, 0u};
+    std::memcpy(scratch.data() + 0x3000, c0_handles, sizeof(c0_handles));
+
+    /* Front-facing CCW fullscreen quad + back-facing CW quad */
+    struct TexVert {
+        float pos[4];
+        float uv[4];
+    };
+    const std::array<TexVert, 4> q_front = {{
+        {{-1.0f, -1.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 0.0f}},
+        {{-1.0f,  1.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 0.0f}},
+        {{ 1.0f,  1.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 0.0f, 0.0f}},
+        {{ 1.0f, -1.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f, 0.0f}},
+    }};
+    const std::array<TexVert, 4> q_culled = {{
+        {{-1.0f, -1.0f, 0.0f, 1.0f}, {0.75f, 0.25f, 0.0f, 0.0f}},
+        {{-1.0f,  0.0f, 0.0f, 1.0f}, {0.75f, 0.25f, 0.0f, 0.0f}},
+        {{ 0.0f,  0.0f, 0.0f, 1.0f}, {0.75f, 0.25f, 0.0f, 0.0f}},
+        {{ 0.0f, -1.0f, 0.0f, 1.0f}, {0.75f, 0.25f, 0.0f, 0.0f}},
+    }};
+    std::memcpy(scratch.data() + 0x2000, q_front.data(), sizeof(q_front));
+    std::memcpy(scratch.data() + 0x2100, q_culled.data(), sizeof(q_culled));
+
+    const uint16_t idx_ccw[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+    const uint16_t idx_cw[6] = {0u, 2u, 1u, 0u, 3u, 2u};
+    std::memcpy(scratch.data() + 0x2400, idx_ccw, sizeof(idx_ccw));
+    std::memcpy(scratch.data() + 0x2420, idx_cw, sizeof(idx_cw));
+
+    auto pb_inc = [](uint32_t method, uint32_t count) -> uint32_t {
+        return (1u << 29) | ((count & 0x1FFFu) << 16) | (method & 0x1FFFu);
+    };
+    auto pb_imm = [](uint32_t method, uint32_t val) -> uint32_t {
+        return (4u << 29) | ((val & 0x1FFFu) << 16) | (method & 0x1FFFu);
+    };
+    auto fbits = [](float f) -> uint32_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof(u));
+        return u;
+    };
+
+    const uint32_t pushbuf[] = {
+        pb_inc(0x0200u, 5u), 0u, 0x10000u, 64u, 64u, 0xC7u,
+        pb_inc(0x0360u, 4u), fbits(0.0f), fbits(0.0f), fbits(0.0f), fbits(1.0f),
+        pb_imm(0x0674u, 0x3Fu),
+
+        pb_imm(0x04D7u, 1u),
+        pb_imm(0x04DCu, 1u),
+        pb_imm(0x04DDu, 0x0302u), /* SRC_ALPHA */
+        pb_imm(0x04DEu, 0x0303u), /* ONE_MINUS_SRC_ALPHA */
+        pb_imm(0x04DFu, 1u),
+        pb_imm(0x04E0u, 0x0302u),
+        pb_imm(0x04E2u, 0x0303u),
+
+        pb_imm(0x0646u, 1u),
+        pb_imm(0x0647u, 0x0901u), /* CCW */
+        pb_imm(0x0648u, 0x0405u), /* BACK */
+
+        pb_inc(0x0557u, 3u), 0u, 0x4100u, 1u,
+        pb_inc(0x055Du, 3u), 0u, 0x4000u, 1u,
+        pb_inc(0x0582u, 2u), 0u, 0u,
+        pb_inc(0x0810u, 2u), 0x11u, 0x0000u,
+        pb_inc(0x0850u, 2u), 0x51u, 0x1000u,
+        pb_inc(0x08E0u, 3u), 256u, 0u, 0x3000u,
+        pb_imm(0x0924u, (0u << 4) | 1u),
+
+        /* Draw 1: CCW textured fullscreen quad */
+        pb_inc(0x0700u, 4u), 32u, 0u, 0x2000u, sizeof(q_front),
+        pb_imm(0x0585u, 4u),
+        pb_inc(0x05F2u, 7u), 0u, 0x2400u, 0u, sizeof(idx_ccw), 1u, 0u, 6u,
+
+        /* Draw 2: CW back-facing quad over top-left (must be culled) */
+        pb_inc(0x0700u, 4u), 32u, 0u, 0x2100u, sizeof(q_culled),
+        pb_inc(0x05F2u, 7u), 0u, 0x2420u, 0u, sizeof(idx_cw), 1u, 0u, 6u,
+    };
+
+    EdenVkMaxwellGpu *gpu = edenvk_maxwell_gpu_create(vk_ctx, scratch.data(), kScratchSize, nullptr);
+    if (!gpu) {
+        return -1;
+    }
+
+    int rc = -1;
+    if (edenvk_maxwell_gpu_submit(gpu, pushbuf, sizeof(pushbuf)) == 0 &&
+        edenvk_maxwell_gpu_present(gpu, 0u) == 0) {
+        const uint8_t *rt = scratch.data() + 0x10000u;
+        const uint8_t *tl = rt + (16u * 64u + 16u) * 4u;
+        const uint8_t *tr = rt + (16u * 64u + 48u) * 4u;
+        const uint8_t *bl = rt + (48u * 64u + 16u) * 4u;
+        const uint8_t *br = rt + (48u * 64u + 48u) * 4u;
+        auto diff = [](uint8_t a, uint8_t b) { return a > b ? (a - b) : (b - a); };
+        const bool br_blend_ok = (diff(br[0], 128u) <= 4 && diff(br[1], 128u) <= 4 && diff(br[2], 128u) <= 4);
+        if (PixelNear(tl, 255u, 0u, 0u, 255u) &&
+            PixelNear(tr, 0u, 255u, 0u, 255u) &&
+            PixelNear(bl, 0u, 0u, 255u, 255u) &&
+            br_blend_ok) {
+            std::printf(
+                "MAXWELL_TEX_BLEND_CULL_OK vs_words=%u fs_words=%u tl=%u,%u,%u,%u tr=%u,%u,%u,%u bl=%u,%u,%u,%u br=%u,%u,%u,%u gpu=%s\n",
+                gpu->last_vs_spirv_words,
+                gpu->last_fs_spirv_words,
+                tl[0], tl[1], tl[2], tl[3],
+                tr[0], tr[1], tr[2], tr[3],
+                bl[0], bl[1], bl[2], bl[3],
+                br[0], br[1], br[2], br[3],
+                vk_ctx->gpu_name
+            );
+            rc = 0;
+        } else {
+            std::fprintf(
+                stderr,
+                "[edenvk] tex/blend/cull mismatch tl=%u,%u,%u,%u tr=%u,%u,%u,%u bl=%u,%u,%u,%u br=%u,%u,%u,%u\n",
+                tl[0], tl[1], tl[2], tl[3],
+                tr[0], tr[1], tr[2], tr[3],
+                bl[0], bl[1], bl[2], bl[3],
+                br[0], br[1], br[2], br[3]
             );
         }
     }

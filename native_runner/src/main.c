@@ -385,6 +385,7 @@ int main(int argc, char **argv) {
     int gpu_maxwell_test = 0;
     int gpu_draw_test = 0;
     int gpu_3d_test = 0;
+    int gpu_tex_test = 0;
     int audio_test = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -404,6 +405,8 @@ int main(int argc, char **argv) {
             gpu_draw_test = 1;
         } else if (strcmp(argv[i], "--gpu-3d-test") == 0) {
             gpu_3d_test = 1;
+        } else if (strcmp(argv[i], "--gpu-tex-test") == 0) {
+            gpu_tex_test = 1;
         } else if (strcmp(argv[i], "--audio-test") == 0) {
             audio_test = 1;
         }
@@ -413,15 +416,16 @@ int main(int argc, char **argv) {
         return deck_audio_out_selftest() == 0 ? 0 : 1;
     }
 
-    if (gpu_compute_test || gpu_maxwell_test || gpu_draw_test || gpu_3d_test) {
+    if (gpu_compute_test || gpu_maxwell_test || gpu_draw_test || gpu_3d_test || gpu_tex_test) {
         EdenVkContext vctx;
         if (edenvk_init_device(&vctx) != 0) {
             return 1;
         }
-        int grc = gpu_3d_test ? edenvk_run_maxwell_3d_selftest(&vctx)
-                              : (gpu_draw_test ? edenvk_run_maxwell_draw_selftest(&vctx)
-                                               : (gpu_maxwell_test ? edenvk_run_maxwell_recomp_selftest(&vctx)
-                                                                   : edenvk_run_vma_sirit_compute_selftest(&vctx)));
+        int grc = gpu_tex_test ? edenvk_run_maxwell_tex_selftest(&vctx)
+                               : (gpu_3d_test ? edenvk_run_maxwell_3d_selftest(&vctx)
+                                              : (gpu_draw_test ? edenvk_run_maxwell_draw_selftest(&vctx)
+                                                               : (gpu_maxwell_test ? edenvk_run_maxwell_recomp_selftest(&vctx)
+                                                                                   : edenvk_run_vma_sirit_compute_selftest(&vctx))));
         edenvk_destroy_device(&vctx);
         return grc == 0 ? 0 : 1;
     }

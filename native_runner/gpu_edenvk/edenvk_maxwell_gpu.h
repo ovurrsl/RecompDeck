@@ -33,6 +33,10 @@ int edenvk_run_maxwell_draw_selftest(EdenVkContext *vk_ctx);
    render pass preservation, and U16 indexed drawing (DRAW_ELEMENTS) on AMD RADV. */
 int edenvk_run_maxwell_3d_selftest(EdenVkContext *vk_ctx);
 
+/* Texture + Blend + Cull Self-test: verifies TIC/TSC texture pool upload, TEXS 2D sampling,
+   alpha blending, and back-face culling on AMD RADV. */
+int edenvk_run_maxwell_tex_selftest(EdenVkContext *vk_ctx);
+
 #ifdef __cplusplus
 }
 #endif

@@ -246,6 +246,21 @@ int main(void) {
         self.assertEqual(res.returncode, 0, f"--gpu-3d-test failed: {combined}")
         self.assertIn("MAXWELL_3D_DEPTH_UBO_OK", combined)
 
+    @unittest.skipIf(sys.platform == "win32", "Linux/SteamOS runtime probe only")
+    def test_maxwell_texture_blend_cull_selftest(self):
+        runner = RUNNER_DIR / "deck-recomp-runner"
+        if not runner.is_file():
+            self.skipTest("deck-recomp-runner not built yet")
+        res = subprocess.run(
+            [str(runner), "--gpu-tex-test"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        combined = (res.stdout or "") + (res.stderr or "")
+        self.assertEqual(res.returncode, 0, f"--gpu-tex-test failed: {combined}")
+        self.assertIn("MAXWELL_TEX_BLEND_CULL_OK", combined)
+
 
 if __name__ == "__main__":
     unittest.main()
