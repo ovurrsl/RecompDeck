@@ -156,6 +156,8 @@ static EdenVkContext g_guest_vk_ctx;
 static bool g_guest_vk_init_tried = false;
 static bool g_guest_vk_ready = false;
 static EdenVkMaxwellGpu *g_guest_maxwell_gpu = NULL;
+static bool g_windowed_mode = false;
+static char g_window_title[128] = "RecompDeck";
 
 static bool host_guest_range_ok_cb(uint64_t addr, uint64_t len) {
     return hle_is_guest_range_mapped(addr, len) != 0;
@@ -169,14 +171,31 @@ static EdenVkMaxwellGpu *host_ensure_guest_maxwell_gpu(void) {
         return NULL;
     }
     g_guest_vk_init_tried = true;
-    if (edenvk_init_device(&g_guest_vk_ctx) == 0) {
-        g_guest_vk_ready = true;
+    int vk_rc = -1;
+    if (g_windowed_mode) {
+        vk_rc = edenvk_init_windowed_swapchain(&g_guest_vk_ctx, g_window_title, 1280, 800);
+        if (vk_rc == 0) {
+            fprintf(stderr, "[deck-recomp-runner] live windowed Vulkan swapchain ready (1280x800, gpu=%s)\n",
+                    g_guest_vk_ctx.gpu_name);
+        } else {
+            fprintf(stderr, "[deck-recomp-runner] windowed swapchain unavailable; falling back to headless RADV\n");
+            vk_rc = edenvk_init_device(&g_guest_vk_ctx);
+        }
+    } else {
+        vk_rc = edenvk_init_device(&g_guest_vk_ctx);
+    }
+    if (vk_rc == 0) {
         g_guest_maxwell_gpu = edenvk_maxwell_gpu_create(
             &g_guest_vk_ctx,
             g_runner_guest_base,
             GUEST_ARENA_SIZE,
             host_guest_range_ok_cb
         );
+        if (g_guest_maxwell_gpu) {
+            g_guest_vk_ready = true;
+        } else {
+            edenvk_destroy_device(&g_guest_vk_ctx);
+        }
     }
     return g_guest_maxwell_gpu;
 }
@@ -208,9 +227,26 @@ static int host_nvn_submit_commands(const void *cmd_buf, size_t cmd_size) {
 }
 
 static int host_nvn_present_frame(uint32_t swapchain_idx) {
+    uint64_t btns = 0;
+    int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+    int poll_rc = 0;
+    bool have_win = false;
+
     pthread_mutex_lock(&g_guest_gpu_mtx);
+    (void)host_ensure_guest_maxwell_gpu();
+    have_win = g_guest_vk_ready && g_guest_vk_ctx.sdl_window != NULL;
+    if (have_win) {
+        poll_rc = edenvk_poll_events_and_gamepad(&g_guest_vk_ctx, &btns, &lx, &ly, &rx, &ry);
+    }
     int rc = g_guest_maxwell_gpu ? edenvk_maxwell_gpu_present(g_guest_maxwell_gpu, swapchain_idx) : 0;
     pthread_mutex_unlock(&g_guest_gpu_mtx);
+
+    if (have_win) {
+        hle_hid_write_buttons(btns, lx, ly, rx, ry);
+        if (poll_rc != 0) {
+            g_should_exit = 1;
+        }
+    }
     if (rc != 0) {
         return rc;
     }
@@ -409,6 +445,19 @@ int main(int argc, char **argv) {
             gpu_tex_test = 1;
         } else if (strcmp(argv[i], "--audio-test") == 0) {
             audio_test = 1;
+        } else if (strcmp(argv[i], "--windowed") == 0) {
+            g_windowed_mode = true;
+        }
+    }
+    {
+        const char *win_env = getenv("RECOMPDECK_WINDOWED");
+        if (win_env && win_env[0] != '\0' && strcmp(win_env, "0") != 0) {
+            g_windowed_mode = true;
+        }
+        if (title_id && title_id[0] != '\0') {
+            snprintf(g_window_title, sizeof(g_window_title), "RecompDeck - %s", title_id);
+        } else {
+            snprintf(g_window_title, sizeof(g_window_title), "RecompDeck");
         }
     }
 
