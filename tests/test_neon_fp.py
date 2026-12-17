@@ -344,6 +344,7 @@ class TestNeonAndFpLifter(unittest.TestCase):
 #define __attribute__(x)
 #define __builtin_trap() abort()
 static __inline int __builtin_popcount(unsigned v) {{ return (int)__popcnt(v); }}
+static __inline int __builtin_clz(unsigned v) {{ unsigned long _idx = 0; _BitScanReverse(&_idx, v); return 31 - (int)_idx; }}
 #endif
 #include "recomp_host_api.h"
 #include <math.h>
@@ -456,6 +457,278 @@ int main(void) {{
   uint32_t *ld4_out = (uint32_t *)(arena + 0x400);
   for (uint32_t i = 0; i < 16; i++) if (ld4_out[i] != ld4_in[i]) return 32;
   if (recomp_v[10].w[3] != 0xCAFEBABEu || regs[4] != 0x504ULL) return 33;
+  return 0;
+}}
+"""
+        res = _compile_and_run_lifted_c(harness)
+        self.assertEqual(res.returncode, 0)
+
+    def test_tail_p0_p1_dsp_decode_coverage(self):
+        # Verify exact #80 / P0 / P1 / DSP opcodes decode cleanly (no unhandled)
+        opcodes = [
+            # FRSQRTE / FRECPE (vec 2S/4S/2D + scalar S/D) & scalar FRECPS/FRSQRTS
+            0x2EA1D820, 0x6EA1D8C1, 0x6EE1D820, 0x7EA1D820, 0x7EE1D820,
+            0x0EA1D820, 0x4EA1DA33, 0x4EE1D820, 0x5EA1D820, 0x5EE1D820,
+            0x5E22FC20, 0x5EA2FC20, 0x5E62FC20, 0x5EE2FC20,
+            # FMAXP / FMINP (vec & scalar), FMAXV / FMINV, scalar FADDP
+            0x2E22F421, 0x6E22F421, 0x6E62F421, 0x2EA4F480, 0x6EA4F480, 0x6EE4F480,
+            0x7E30F843, 0x7E70F843, 0x7EB0F843, 0x7EF0F843,
+            0x6E30F843, 0x6EB0F843, 0x6E30C843, 0x6EB0C843,
+            0x7E30D8A1, 0x7E70D8A1,
+            # USRA (scalar D + vec), SSRA, SRSHR, URSHR
+            0x7F601525, 0x6F60148F, 0x2F081420, 0x5F601525, 0x4F202420, 0x6F202420,
+            # FABD (vec & scalar)
+            0x6EA1D401, 0x2EA1D401, 0x6EE1D401, 0x7EA0D580, 0x7EE0D580,
+            # SQXTN / SQXTN2 / SQXTUN / UQXTN
+            0x0E614801, 0x4E614801, 0x2E212820, 0x6E212820, 0x2E214820, 0x6E614820,
+            # CLZ vec, SQADD/UQADD/SQSUB/UQSUB (vec & scalar), SMAXP/SMINP/UMAXP/UMINP
+            0x2E204820, 0x6EA04820,
+            0x4EA20C20, 0x6EA20C20, 0x4EA22C20, 0x6EA22C20, 0x5EE20C20, 0x7EE20C20, 0x5EE22C20,
+            0x4EA2A420, 0x4EA2AC20, 0x6EA2A420, 0x6EA2AC20,
+            # UMULL / SMULL / UMLAL / SMLAL indexed & SSHLL2
+            0x2F82A020, 0x0F82A020, 0x6F42A020, 0x4F42A020, 0x2F822020, 0x0F422020, 0x4F10A420,
+            # PRFM / PRFUM, LDR Wt/Xt/LDRSW #label, scalar ADD/SUB D
+            0xF9802120, 0xF8811120, 0xF8A26820, 0xD8000040,
+            0x180013C4, 0x58000084, 0x98000084,
+            0x5EE08420, 0x7EE08420,
+            # DSP: SHADD / SHSUB / UHADD / UHSUB, SQDMULH / SQRDMULH (vec, scalar, indexed), REV32, MLA/MLS (vec & idx)
+            0x4EA20420, 0x4EA22420, 0x6EA20420, 0x6EA22420,
+            0x4EA2B420, 0x6EA2B420, 0x5EA2B420, 0x7EA2B420,
+            0x4F82C020, 0x5F82C020, 0x4F42D020, 0x5F42D020,
+            0x2E200820, 0x6E600820, 0x4EA29420, 0x6EA29420, 0x6F820020, 0x6F824020,
+        ]
+        for w in opcodes:
+            self._dec(w)
+
+        self.assertEqual(self._dec(0xF9802120), "/* prfm no-op */")
+        self.assertEqual(self._dec(0xF8811120), "/* prfum no-op */")
+        self.assertEqual(self._dec(0xD8000040), "/* prfm no-op */")
+        ldr_w = decode_a64_instruction(0x18000044, 0x7100001000, [])
+        self.assertEqual(ldr_w, "x[4] = (uint64_t)(*(const uint32_t *)(gb + 0x7100001008ULL));")
+
+    def test_compiled_tail_p0_p1_dsp_execution(self):
+        from tests.test_lifter_sysreg import _compile_and_run_lifted_c
+        from scripts.patch_libgame_overrides import extract_lifted_fn_definition
+
+        # Fn 1: Newton-Raphson convergence for FRSQRTE+FRSQRTS and FRECPE+FRECPS, plus edge cases & FP reductions
+        #   v0.4s = [9.0f, 16.0f, 0.0f, -4.0f]
+        #   v3.4s = [4.0f, 0.25f, -0.0f, 2.0f]
+        #   v10.4s = [1.5f, -9.0f, 7.25f, 3.0f], v11.4s = [2.0f, 5.0f, -1.0f, 8.0f]
+        fn1_words = [
+            # 1/sqrt(v0) using 2 Newton-Raphson steps:
+            0x6EA1D801,  # frsqrte v1.4s, v0.4s
+            0x6E21DC22,  # fmul    v2.4s, v1.4s, v1.4s
+            0x4EA2FC02,  # frsqrts v2.4s, v0.4s, v2.4s
+            0x6E22DC21,  # fmul    v1.4s, v1.4s, v2.4s
+            # 1/v3 using FRECPE + FRECPS:
+            0x4EA1D864,  # frecpe  v4.4s, v3.4s
+            0x4E24FC65,  # frecps  v5.4s, v3.4s, v4.4s
+            0x6E25DC84,  # fmul    v4.4s, v4.4s, v5.4s
+            # Scalar FRSQRTE + FRECPE:
+            0x7EA1D806,  # frsqrte s6, s0
+            0x5EE1D8E7,  # frecpe  d7, d7
+            # FMAXP / FMINP / FMAXV / FMINV / scalar FADDP / FABD:
+            0x6E2BF548,  # fmaxp   v8.4s, v10.4s, v11.4s
+            0x6EABF549,  # fminp   v9.4s, v10.4s, v11.4s
+            0x6E30F94C,  # fmaxv   s12, v10.4s
+            0x6EB0F94D,  # fminv   s13, v10.4s
+            0x7E30D94E,  # faddp   s14, v10.2s
+            0x7E70D9EF,  # faddp   d15, v15.2d
+            0x6EABD550,  # fabd    v16.4s, v10.4s, v11.4s
+            0x7EABD551,  # fabd    s17, s10, s11
+            0x7EB0F972,  # fminp   s18, v11.2s
+            0x7E30F973,  # fmaxp   s19, v11.2s
+            0xD65F03C0,  # ret
+        ]
+
+        # Fn 2: Integer/DSP/P1: USRA, SQXTN/SQXTN2/SQXTUN, CLZ, SQADD/UQADD/SQSUB, SMAXP/SMINP/UMAXP,
+        #       SMULL/UMULL idx, SSHLL2, PRFM, LDR Wt #label, ADD D, SHADD/SHSUB, SQDMULH/SQRDMULH, REV32, MLA
+        # Place at base_pc=0x200 so LDR W4, #label at pc=0x200+19*4 reads literal at 0x200+25*4 (inside arena)
+        fn2_words = [
+            0x7F601420,  # 0:  usra d0, d1, #0x20
+            0x6F601442,  # 1:  usra v2.2d, v2.2d, #0x20 (accumulates into itself)
+            0x0E614864,  # 2:  sqxtn v4.4h, v3.4s
+            0x4E614884,  # 3:  sqxtn2 v4.8h, v4_src=v4? wait Rn=4 -> use v5: 0x4E6148A4
+            0x2E2128C6,  # 4:  sqxtun v6.8b, v6.8h -> Rn=6, Rd=6
+            0x6EA048E7,  # 5:  clz v7.4s, v7.4s
+            0x4EA90D08,  # 6:  sqadd v8.4s, v8.4s, v9.4s
+            0x6EA90D4A,  # 7:  uqadd v10.4s, v10.4s, v9.4s
+            0x5EE92D0B,  # 8:  sqsub d11, d8, d9 -> Wait: d11=v11, d8=v8, d9=v9 (let's test INT64_MIN - 1 on d11)
+            0x4EA9A50C,  # 9:  smaxp v12.4s, v8.4s, v9.4s
+            0x4EA9AD0D,  # 10: sminp v13.4s, v8.4s, v9.4s
+            0x6EA9A50E,  # 11: umaxp v14.4s, v8.4s, v9.4s
+            0x2F80A1AF,  # 12: umull v15.2d, v13.2s, v0.s[0] -> Wait: use v16/v17 below
+            0x4F10A610,  # 13: sshll2 v16.4s, v16.8h, #0
+            0x5EE18400,  # 14: add d0, d0, d1
+            0x4EA90631,  # 15: shadd v17.4s, v17.4s, v9.4s
+            0x4EA92652,  # 16: shsub v18.4s, v18.4s, v9.4s
+            0x5EA9B673,  # 17: sqdmulh s19, s19, s9
+            0x6EA9B694,  # 18: sqrdmulh v20.4s, v20.4s, v9.4s
+            0x4F89C295,  # 19: sqdmulh v21.4s, v20.4s, v9.s[0] -> wait idx/reg below
+            0x2E200AB6,  # 20: rev32 v22.8b, v21.8b
+            0x4EA996B7,  # 21: mla v23.4s, v21.4s, v9.4s
+            0xF9802120,  # 22: prfm pldl1keep, [x9, #0x40] (must not fault even with x9=0)
+            0xF8811120,  # 23: prfum pldl1keep, [x9, #0x11]
+            0x18000044,  # 24: ldr w4, #0x8 (reads word at index 26 -> 0x200 + 26*4 = 0x268)
+            0xD65F03C0,  # 25: ret
+            0xDEADBEEF,  # 26: literal data for ldr w4
+        ]
+        # Fix exact registers in fn2_words cleanly:
+        fn2_words[3] = 0x4E6148A4   # sqxtn2 v4.8h, v5.4s
+        fn2_words[8] = 0x5EE92D6B   # sqsub d11, d11, d9
+        fn2_words[12] = 0x2F80A18F  # umull v15.2d, v12.2s, v0.s[0]
+        fn2_words[19] = 0x4F89C2B5  # sqdmulh v21.4s, v21.4s, v9.s[0]
+        fn2_words[20] = 0x2E200AF6  # rev32 v22.8b, v23.8b
+        fn2_words[21] = 0x4EA996F7  # mla v23.4s, v23.4s, v9.4s
+
+        b1 = struct.pack(f"<{len(fn1_words)}I", *fn1_words)
+        b2 = struct.pack(f"<{len(fn2_words)}I", *fn2_words)
+        sym1, cfn1 = extract_lifted_fn_definition(lift_arm64_text_to_c(b1, base_pc=0x7100005000).c_functions[0])
+        sym2, cfn2 = extract_lifted_fn_definition(lift_arm64_text_to_c(b2, base_pc=0x200).c_functions[0])
+
+        harness = f"""
+#ifdef _MSC_VER
+#include <intrin.h>
+#define __thread __declspec(thread)
+#define __attribute__(x)
+#define __builtin_trap() abort()
+static __inline int __builtin_popcount(unsigned v) {{ return (int)__popcnt(v); }}
+static __inline int __builtin_clz(unsigned v) {{ unsigned long _idx = 0; _BitScanReverse(&_idx, v); return 31 - (int)_idx; }}
+#endif
+#include "recomp_host_api.h"
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef RECOMP_VREG_DEFINED
+#define RECOMP_VREG_DEFINED
+typedef union __attribute__((aligned(16))) {{
+  uint8_t b[16]; uint16_t h[8]; uint32_t w[4]; uint64_t d[2];
+  int8_t sb[16]; int16_t sh[8]; int32_t sw[4]; int64_t sd[2];
+  float f[4]; double df[2];
+}} recomp_vreg_t;
+#endif
+
+__thread uint64_t recomp_xaddr = ~0ULL, recomp_xval = 0, recomp_tpidr_el0 = 0x6FFE0000ULL;
+__thread recomp_vreg_t recomp_v[32];
+uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp) {{
+  (void)api; (void)pc; (void)x; (void)sp;
+  return 0;
+}}
+
+{cfn1}
+
+{cfn2}
+
+int main(void) {{
+  static uint8_t arena[4096];
+  memset(arena, 0, sizeof(arena));
+  // Write literal at 0x268 (0x200 + 26*4) for LDR W4, #label in fn2
+  *(uint32_t *)(arena + 0x268) = 0xCAFE1234u;
+
+  RecompHostAPI_v1 api;
+  memset(&api, 0, sizeof(api));
+  api.abi_version = RECOMP_HOST_ABI_VERSION_1;
+  api.struct_size = (uint32_t)sizeof(api);
+  api.guest_base = arena;
+  api.guest_arena_size = sizeof(arena);
+
+  uint64_t regs[32];
+  memset(regs, 0, sizeof(regs));
+  memset(recomp_v, 0, sizeof(recomp_v));
+
+  // Test fn1 (FP estimates, Newton-Raphson convergence, reductions, FABD)
+  recomp_v[0].f[0] = 9.0f; recomp_v[0].f[1] = 16.0f; recomp_v[0].f[2] = 0.0f; recomp_v[0].f[3] = -4.0f;
+  recomp_v[3].f[0] = 4.0f; recomp_v[3].f[1] = 0.25f; recomp_v[3].f[2] = -0.0f; recomp_v[3].f[3] = 2.0f;
+  recomp_v[7].df[0] = 5.0;
+  recomp_v[10].f[0] = 1.5f; recomp_v[10].f[1] = -9.0f; recomp_v[10].f[2] = 7.25f; recomp_v[10].f[3] = 3.0f;
+  recomp_v[11].f[0] = 2.0f; recomp_v[11].f[1] = 5.0f;  recomp_v[11].f[2] = -1.0f; recomp_v[11].f[3] = 8.0f;
+  recomp_v[15].df[0] = 1.25; recomp_v[15].df[1] = 2.75;
+
+  {sym1}(&api, regs, 0xF00ULL);
+  if (fabsf(recomp_v[1].f[0] - (1.0f / 3.0f)) > 1e-5f) return 1;
+  if (fabsf(recomp_v[1].f[1] - 0.25f) > 1e-5f) return 2;
+  if (!isinf(recomp_v[1].f[2]) || signbit(recomp_v[1].f[2])) return 3;
+  if (!isnan(recomp_v[1].f[3])) return 4;
+  if (fabsf(recomp_v[4].f[0] - 0.25f) > 1e-5f) return 5;
+  if (fabsf(recomp_v[4].f[1] - 4.0f) > 1e-5f) return 6;
+  if (!isinf(recomp_v[4].f[2]) || !signbit(recomp_v[4].f[2])) return 7;
+  if (fabsf(recomp_v[6].f[0] - (1.0f / 3.0f)) > 1e-5f) return 8;
+  if (fabs(recomp_v[7].df[0] - 0.2) > 1e-12) return 9;
+  if (recomp_v[8].f[0] != 1.5f || recomp_v[8].f[1] != 7.25f || recomp_v[8].f[2] != 5.0f || recomp_v[8].f[3] != 8.0f) return 10;
+  if (recomp_v[9].f[0] != -9.0f || recomp_v[9].f[1] != 3.0f || recomp_v[9].f[2] != 2.0f || recomp_v[9].f[3] != -1.0f) return 11;
+  if (recomp_v[12].f[0] != 7.25f || recomp_v[13].f[0] != -9.0f) return 12;
+  if (recomp_v[14].f[0] != -7.5f || recomp_v[15].df[0] != 4.0) return 13;
+  if (recomp_v[16].f[0] != 0.5f || recomp_v[16].f[1] != 14.0f || recomp_v[17].f[0] != 0.5f) return 14;
+  if (recomp_v[18].f[0] != 2.0f || recomp_v[19].f[0] != 5.0f) return 15;
+
+  // Also check NaN propagation in FMAXV / FMAXP
+  recomp_v[10].f[2] = NAN;
+  {sym1}(&api, regs, 0xF00ULL);
+  if (!isnan(recomp_v[12].f[0]) || !isnan(recomp_v[13].f[0]) || !isnan(recomp_v[8].f[1])) return 16;
+
+  // Test fn2 (USRA, SQXTN/SQXTN2/SQXTUN, CLZ, SQADD/UQADD/SQSUB, SMAXP/SMINP/UMAXP, UMULL, SSHLL2, ADD D, DSP, PRFM, LDR Wt)
+  memset(regs, 0, sizeof(regs));
+  memset(recomp_v, 0, sizeof(recomp_v));
+  recomp_v[0].d[0] = 10ULL;
+  recomp_v[1].d[0] = 0x0000000500000002ULL; // >> 32 = 5 -> usra d0 += 5 = 15, then add d0, d0, d1
+  recomp_v[2].d[0] = 0x0000000300000000ULL; recomp_v[2].d[1] = 0x0000000700000001ULL;
+  recomp_v[3].sw[0] = -40000; recomp_v[3].sw[1] = 40000; recomp_v[3].sw[2] = 100; recomp_v[3].sw[3] = -100;
+  recomp_v[5].sw[0] = 32767;  recomp_v[5].sw[1] = -32768; recomp_v[5].sw[2] = 50000; recomp_v[5].sw[3] = -50000;
+  recomp_v[6].sh[0] = -5; recomp_v[6].sh[1] = 300; recomp_v[6].sh[2] = 0; recomp_v[6].sh[3] = 255;
+  recomp_v[6].sh[4] = 100; recomp_v[6].sh[5] = -1; recomp_v[6].sh[6] = 256; recomp_v[6].sh[7] = 12;
+  recomp_v[7].w[0] = 0u; recomp_v[7].w[1] = 1u; recomp_v[7].w[2] = 0x80000000u; recomp_v[7].w[3] = 0x000F0000u;
+  recomp_v[8].sw[0] = INT32_MAX; recomp_v[8].sw[1] = INT32_MIN; recomp_v[8].sw[2] = 10; recomp_v[8].sw[3] = -5;
+  recomp_v[9].sw[0] = 1;         recomp_v[9].sw[1] = -1;        recomp_v[9].sw[2] = 20; recomp_v[9].sw[3] = 3;
+  recomp_v[10].w[0] = 0xFFFFFF00u; recomp_v[10].w[1] = 10u; recomp_v[10].w[2] = 0x80000000u; recomp_v[10].w[3] = 5u;
+  recomp_v[11].sd[0] = INT64_MAX; // sqsub d11, d11, d9 (d9.sd[0] = -4294967295LL) -> saturates to INT64_MAX
+  recomp_v[16].sh[4] = -1; recomp_v[16].sh[5] = 2; recomp_v[16].sh[6] = -3; recomp_v[16].sh[7] = 4;
+  recomp_v[17].sw[0] = -3; recomp_v[17].sw[1] = INT32_MAX; recomp_v[17].sw[2] = 10; recomp_v[17].sw[3] = 0;
+  recomp_v[18].sw[0] = -3; recomp_v[18].sw[1] = INT32_MIN; recomp_v[18].sw[2] = 10; recomp_v[18].sw[3] = 0;
+  recomp_v[19].sw[0] = INT32_MIN; // with v9.sw[0]=1 -> -1; wait let's test v9.sw[0]=0x40000000 below? Keep v9.sw[0]=1
+  recomp_v[20].sw[0] = 0x40000000; recomp_v[20].sw[1] = INT32_MIN; recomp_v[20].sw[2] = 1; recomp_v[20].sw[3] = 0;
+  recomp_v[21].sw[0] = 0x40000000; recomp_v[21].sw[1] = 0x40000000;
+  recomp_v[23].w[0] = 0x11223344u; recomp_v[23].w[1] = 0x55667788u;
+
+  {sym2}(&api, regs, 0xF00ULL);
+  if (recomp_v[0].d[0] != 15ULL + 0x0000000500000002ULL) return 20;
+  if (recomp_v[2].d[0] != 0x0000000300000003ULL || recomp_v[2].d[1] != 0x0000000700000008ULL) return 21;
+  if (recomp_v[4].sh[0] != -32768 || recomp_v[4].sh[1] != 32767 || recomp_v[4].sh[6] != 32767 || recomp_v[4].sh[7] != -32768) return 22;
+  if (recomp_v[6].b[0] != 0 || recomp_v[6].b[1] != 255 || recomp_v[6].b[2] != 0 || recomp_v[6].b[3] != 255 || recomp_v[6].d[1] != 0ULL) return 23;
+  if (recomp_v[7].w[0] != 32u || recomp_v[7].w[1] != 31u || recomp_v[7].w[2] != 0u || recomp_v[7].w[3] != 12u) return 24;
+  if (recomp_v[8].sw[0] != INT32_MAX || recomp_v[8].sw[1] != INT32_MIN || recomp_v[8].sw[2] != 30) return 25;
+  if (recomp_v[10].w[0] != 0xFFFFFF01u || recomp_v[10].w[1] != 0xFFFFFFFFu) return 26;
+  // v12 (smaxp(v8, v9)): after sqadd, v8=[INT32_MAX, INT32_MIN, 30, -2], v9=[1, -1, 20, 3] -> [INT32_MAX, 30, 1, 20]
+  if (recomp_v[12].sw[0] != INT32_MAX || recomp_v[12].sw[1] != 30 || recomp_v[12].sw[2] != 1 || recomp_v[12].sw[3] != 20) return 27;
+  // v13 (sminp(v8, v9)): [INT32_MIN, -2, -1, 3]
+  if (recomp_v[13].sw[0] != INT32_MIN || recomp_v[13].sw[1] != -2 || recomp_v[13].sw[2] != -1 || recomp_v[13].sw[3] != 3) return 28;
+  // v14 (umaxp(v8, v9)): [0x80000000u, 0xFFFFFFFEu, 0xFFFFFFFFu, 20u]
+  if (recomp_v[14].w[0] != 0x80000000u || recomp_v[14].w[1] != 0xFFFFFFFEu || recomp_v[14].w[2] != 0xFFFFFFFFu || recomp_v[14].w[3] != 20u) return 29;
+  // v15 (umull v12.2s, v0.s[0]) where v0.w[0] = 15: [INT32_MAX*15, 30*15]
+  if (recomp_v[15].d[0] != (uint64_t)INT32_MAX * 15ULL || recomp_v[15].d[1] != 450ULL) return 30;
+  // v16 (sshll2 #0): [-1, 2, -3, 4]
+  if (recomp_v[16].sw[0] != -1 || recomp_v[16].sw[1] != 2 || recomp_v[16].sw[2] != -3 || recomp_v[16].sw[3] != 4) return 31;
+  // v17 (shadd): (-3+1)>>1=-1, (INT32_MAX + -1)>>1 = 0x3FFFFFFF
+  if (recomp_v[17].sw[0] != -1 || recomp_v[17].sw[1] != 0x3FFFFFFF) return 32;
+  // v18 (shsub): (-3-1)>>1=-2, (INT32_MIN - (-1))>>1 = -0x40000000
+  if (recomp_v[18].sw[0] != -2 || recomp_v[18].sw[1] != -0x40000000) return 33;
+  // v19 (sqdmulh s19, s19, s9): INT32_MIN * 1 -> -1
+  if (recomp_v[19].sw[0] != -1) return 34;
+  // v20 (sqrdmulh): 0x40000000 * 1 -> 1; INT32_MIN * -1 -> INT32_MAX? wait (-2^31 * -1 + 2^30)>>31 = (2^31+2^30)>>31 = 1
+  if (recomp_v[20].sw[0] != 1 || recomp_v[20].sw[1] != 1) return 35;
+  // v21 (sqdmulh idx v9.s[0]=1): 0x40000000 * 1 -> 0
+  if (recomp_v[21].sw[0] != 0) return 36;
+  // v23 (mla v23, v23, v9): lane0 = 0x11223344 + 0x11223344*1 = 0x22446688, lane1 = 0x55667788 + 0x55667788*(-1) = 0
+  if (recomp_v[23].w[0] != 0x22446688u || recomp_v[23].w[1] != 0u) return 37;
+  // v11 (sqsub d11, d11, d9): INT64_MAX - (-4294967295LL) saturates to INT64_MAX
+  if (recomp_v[11].sd[0] != INT64_MAX) return 40;
+  // v22 (rev32 v22.8b, v23.8b, executed before mla): byte-swaps [0x11223344u, 0x55667788u]
+  if (recomp_v[22].w[0] != 0x44332211u || recomp_v[22].w[1] != 0x88776655u || recomp_v[22].d[1] != 0ULL) return 38;
+  // x[4] (ldr w4, #label): 0xCAFE1234u zero-extended
+  if (regs[4] != 0xCAFE1234ULL) return 39;
   return 0;
 }}
 """

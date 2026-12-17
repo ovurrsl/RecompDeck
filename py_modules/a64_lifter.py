@@ -261,6 +261,22 @@ def decode_a64_instruction(
             return f"if (((({_reg_read(rt, True)}) >> {bit}) & 1ULL) {op} 0ULL) goto L_{target:010X};"
         return f"/* tb{'n' if is_nz else ''}z 0x{target:X} */"
 
+    # --- PC-relative Literal Loads: LDR Wt / LDR Xt / LDRSW Xt / PRFM #label ---
+    if (insn & 0x3F000000) == 0x18000000:
+        opc = (insn >> 30) & 3
+        rt = insn & 0x1F
+        addr = (pc + _sign_extend((insn >> 5) & 0x7FFFF, 19) * 4) & 0xFFFFFFFFFFFFFFFF
+        if opc == 3:  # PRFM <prfop>, #label
+            return "/* prfm no-op */"
+        if rt == 31:
+            return "/* ldr literal xzr */"
+        if opc == 0:  # LDR Wt, #label
+            return f"x[{rt}] = (uint64_t)(*(const uint32_t *)(gb + 0x{addr:X}ULL));"
+        if opc == 1:  # LDR Xt, #label
+            return f"x[{rt}] = *(const uint64_t *)(gb + 0x{addr:X}ULL);"
+        # opc == 2: LDRSW Xt, #label
+        return f"x[{rt}] = (uint64_t)(int64_t)(*(const int32_t *)(gb + 0x{addr:X}ULL));"
+
     # --- PC-relative ADR / ADRP ---
     if (insn & 0x1F000000) == 0x10000000:
         is_adrp = bool((insn >> 31) & 1)
@@ -766,6 +782,12 @@ def decode_a64_instruction(
                 f"__atomic_compare_exchange_n(_p, &_e, ({ct}){_reg_read(rt, size == 3)}, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); "
                 + (f"x[{rs}] = (uint64_t)_e; " if rs != 31 else "") + "}")
 
+    # --- Prefetch memory hints: PRFM (imm / reg) and PRFUM (unscaled) ---
+    if (insn & 0xFFC00000) == 0xF9800000 or (insn & 0xFFE00C00) == 0xF8A00800:
+        return "/* prfm no-op */"
+    if (insn & 0xFFE00C00) == 0xF8800000:
+        return "/* prfum no-op */"
+
     # --- Single LDR/STR family: register-offset, unscaled (LDUR), pre/post-index; incl. LDRSB/H/W ---
     # (V=0 required: FP/SIMD unscaled loads share this space and are handled below)
     if (insn & 0x3F200000) == 0x38000000 or (insn & 0x3F200C00) == 0x38200800:
@@ -922,7 +944,64 @@ _ADVSIMD_2REG_FP_TABLE = {
     (1, 0x1A, 1): ("fcvt", "ceil", False),
     (0, 0x1B, 1): ("fcvt", "trunc", True),
     (1, 0x1B, 1): ("fcvt", "trunc", False),
+    (0, 0x1D, 1): ("frecpe", "", False),
+    (1, 0x1D, 1): ("frsqrte", "", False),
 }
+
+
+def _emit_fp_minmax_body(x_var: str, y_var: str, is_max: bool, is_nan_num: bool) -> str:
+    """Return C99 NaN-aware min/max expression over pre-evaluated floats/doubles `x_var`, `y_var`."""
+    cmp_op = ">" if is_max else "<"
+    z_pref = f"!signbit({x_var})" if is_max else f"signbit({x_var})"
+    sel = f"(({x_var} {cmp_op} {y_var} || ({x_var} == {y_var} && {z_pref})) ? {x_var} : {y_var})"
+    if is_nan_num:
+        return f"(isnan({x_var}) ? {y_var} : (isnan({y_var}) ? {x_var} : {sel}))"
+    return f"((isnan({x_var}) || isnan({y_var})) ? ({x_var} + {y_var}) : {sel})"
+
+
+def _emit_sqdmulh_body(a_expr: str, b_expr: str, size: int, is_rounding: bool) -> str:
+    """Return C99 statements computing signed saturating doubling multiply high into `_r`."""
+    smin = "INT16_MIN" if size == 1 else "INT32_MIN"
+    smax = "INT16_MAX" if size == 1 else "INT32_MAX"
+    ct = "uint16_t" if size == 1 else "uint32_t"
+    sh = "15" if size == 1 else "31"
+    rnd = " + 16384LL" if (is_rounding and size == 1) else (" + 1073741824LL" if is_rounding else "")
+    return (
+        f"int64_t _a = (int64_t)({a_expr}), _b = (int64_t)({b_expr}); "
+        f"{ct} _r = ({ct})((_a == {smin} && _b == {smin}) ? {smax} : (((_a * _b){rnd}) >> {sh}));"
+    )
+
+
+def _emit_sat_addsub_body(a_expr: str, b_expr: str, size: int, is_sub: bool, is_unsigned: bool) -> str:
+    """Return C99 statements computing saturating add/sub into `uint64_t _res` without signed UB."""
+    if size == 3:
+        if is_unsigned:
+            if is_sub:
+                return f"uint64_t _a = {a_expr}, _b = {b_expr}; uint64_t _res = (_a < _b) ? 0ULL : (_a - _b);"
+            return f"uint64_t _a = {a_expr}, _s = _a + {b_expr}; uint64_t _res = (_s < _a) ? UINT64_MAX : _s;"
+        if is_sub:
+            return (
+                f"int64_t _a = {a_expr}, _b = {b_expr}; uint64_t _d = (uint64_t)_a - (uint64_t)_b; "
+                f"uint64_t _res = ((((uint64_t)_a ^ (uint64_t)_b) & ((uint64_t)_a ^ _d)) >> 63) "
+                f"? (_a < 0 ? (uint64_t)INT64_MIN : (uint64_t)INT64_MAX) : _d;"
+            )
+        return (
+            f"int64_t _a = {a_expr}, _b = {b_expr}; uint64_t _s = (uint64_t)_a + (uint64_t)_b; "
+            f"uint64_t _res = ((~((uint64_t)_a ^ (uint64_t)_b) & ((uint64_t)_a ^ _s)) >> 63) "
+            f"? (_a < 0 ? (uint64_t)INT64_MIN : (uint64_t)INT64_MAX) : _s;"
+        )
+    if is_unsigned:
+        umax = {0: "0xFFULL", 1: "0xFFFFULL", 2: "0xFFFFFFFFULL"}[size]
+        if is_sub:
+            return f"uint64_t _a = (uint64_t)({a_expr}), _b = (uint64_t)({b_expr}); uint64_t _res = (_a < _b) ? 0ULL : (_a - _b);"
+        return f"uint64_t _s = (uint64_t)({a_expr}) + (uint64_t)({b_expr}); uint64_t _res = (_s > {umax}) ? {umax} : _s;"
+    smin = {0: "-128LL", 1: "-32768LL", 2: "(-2147483647LL - 1LL)"}[size]
+    smax = {0: "127LL", 1: "32767LL", 2: "2147483647LL"}[size]
+    op = "-" if is_sub else "+"
+    return (
+        f"int64_t _s = (int64_t)({a_expr}) {op} (int64_t)({b_expr}); "
+        f"uint64_t _res = (_s > {smax}) ? (uint64_t){smax} : (_s < {smin} ? (uint64_t){smin} : (uint64_t)_s);"
+    )
 
 
 def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
@@ -1374,9 +1453,13 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
                         f"_t.{dfld}[_i] = ({src_expr} << {shift}); recomp_v[{rd}] = _t; }}"
                     )
 
-    # --- NEON Float Vector 3-same: FADD, FSUB, FMUL, FDIV, FMLA, FMLS, FMAX, FMIN ---
+    # --- NEON Float Vector 3-same: FADD, FSUB, FMUL, FDIV, FMLA, FMLS, FMAX/NM, FMIN/NM, FABD, FMAXP/NMP, FMINP/NMP ---
     mask_fv3 = insn & 0xBFA0FC00
-    if mask_fv3 in (0x0E20D400, 0x0EA0D400, 0x2E20DC00, 0x2E20FC00, 0x0E20CC00, 0x0EA0CC00, 0x0E20F400, 0x0EA0F400):
+    if mask_fv3 in (
+        0x0E20D400, 0x0EA0D400, 0x2E20DC00, 0x2E20FC00, 0x0E20CC00, 0x0EA0CC00,
+        0x0E20F400, 0x0EA0F400, 0x0E20C400, 0x0EA0C400, 0x2EA0D400,
+        0x2E20F400, 0x2EA0F400, 0x2E20C400, 0x2EA0C400,
+    ):
         q = (insn >> 30) & 1
         sz = (insn >> 22) & 1  # 0=float, 1=double
         if sz == 1 and not q:
@@ -1385,7 +1468,20 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
         rn = (insn >> 5) & 0x1F
         rd = insn & 0x1F
         fld = "df" if sz else "f"
+        ct = "double" if sz else "float"
         lanes = 2 if sz else (4 if q else 2)
+        if mask_fv3 in (0x2E20F400, 0x2EA0F400, 0x2E20C400, 0x2EA0C400):  # FMAXP / FMINP / FMAXNMP / FMINNMP
+            is_max = mask_fv3 in (0x2E20F400, 0x2E20C400)
+            is_nm = mask_fv3 in (0x2E20C400, 0x2EA0C400)
+            mm_expr = _emit_fp_minmax_body("_x", "_y", is_max, is_nm)
+            half = lanes >> 1
+            return (
+                f"{{ recomp_vreg_t _t = {{0}}; "
+                f"for (int _i = 0; _i < {half}; _i++) {{ "
+                f"{{ {ct} _x = recomp_v[{rn}].{fld}[2*_i], _y = recomp_v[{rn}].{fld}[2*_i+1]; _t.{fld}[_i] = {mm_expr}; }} "
+                f"{{ {ct} _x = recomp_v[{rm}].{fld}[2*_i], _y = recomp_v[{rm}].{fld}[2*_i+1]; _t.{fld}[_i+{half}] = {mm_expr}; }} }} "
+                f"recomp_v[{rd}] = _t; }}"
+            )
         a, b, d = f"recomp_v[{rn}].{fld}[_i]", f"recomp_v[{rm}].{fld}[_i]", f"recomp_v[{rd}].{fld}[_i]"
         if mask_fv3 == 0x0E20D400:
             expr = f"({a} + {b})"
@@ -1399,13 +1495,69 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
             expr = f"({d} + {a} * {b})"
         elif mask_fv3 == 0x0EA0CC00:
             expr = f"({d} - {a} * {b})"
-        elif mask_fv3 == 0x0E20F400:
-            expr = f"{'fmax' if sz else 'fmaxf'}({a}, {b})"
+        elif mask_fv3 == 0x2EA0D400:  # FABD
+            expr = f"{'fabs' if sz else 'fabsf'}({a} - {b})"
         else:
-            expr = f"{'fmin' if sz else 'fminf'}({a}, {b})"
+            is_max = mask_fv3 in (0x0E20F400, 0x0E20C400)
+            is_nm = mask_fv3 in (0x0E20C400, 0x0EA0C400)
+            mm_expr = _emit_fp_minmax_body("_x", "_y", is_max, is_nm)
+            return (
+                f"{{ recomp_vreg_t _t = {{0}}; for (int _i = 0; _i < {lanes}; _i++) {{ "
+                f"{ct} _x = {a}, _y = {b}; _t.{fld}[_i] = {mm_expr}; }} recomp_v[{rd}] = _t; }}"
+            )
         return (
             f"{{ recomp_vreg_t _t = {{0}}; for (int _i = 0; _i < {lanes}; _i++) "
             f"_t.{fld}[_i] = {expr}; recomp_v[{rd}] = _t; }}"
+        )
+
+    # --- Scalar AdvSIMD FABD: Sd, Sn, Sm / Dd, Dn, Dm ---
+    if (insn & 0xFFA0FC00) == 0x7EA0D400:
+        sz = (insn >> 22) & 1
+        rm = (insn >> 16) & 0x1F
+        rn = (insn >> 5) & 0x1F
+        rd = insn & 0x1F
+        fld = "df" if sz else "f"
+        fn = "fabs" if sz else "fabsf"
+        return (
+            f"{{ recomp_vreg_t _t = {{0}}; "
+            f"_t.{fld}[0] = {fn}(recomp_v[{rn}].{fld}[0] - recomp_v[{rm}].{fld}[0]); "
+            f"recomp_v[{rd}] = _t; }}"
+        )
+
+    # --- Scalar Pairwise FP: FADDP / FMAXP / FMINP / FMAXNMP / FMINNMP ---
+    if (insn & 0xFFBFFC00) in (0x7E30D800, 0x7E30F800, 0x7EB0F800, 0x7E30C800, 0x7EB0C800):
+        sz = (insn >> 22) & 1
+        rn = (insn >> 5) & 0x1F
+        rd = insn & 0x1F
+        fld = "df" if sz else "f"
+        ct = "double" if sz else "float"
+        k_sp = insn & 0xFFBFFC00
+        if k_sp == 0x7E30D800:  # FADDP
+            return (
+                f"{{ recomp_vreg_t _t = {{0}}; "
+                f"_t.{fld}[0] = recomp_v[{rn}].{fld}[0] + recomp_v[{rn}].{fld}[1]; "
+                f"recomp_v[{rd}] = _t; }}"
+            )
+        is_max = k_sp in (0x7E30F800, 0x7E30C800)
+        is_nm = k_sp in (0x7E30C800, 0x7EB0C800)
+        mm_expr = _emit_fp_minmax_body("_x", "_y", is_max, is_nm)
+        return (
+            f"{{ {ct} _x = recomp_v[{rn}].{fld}[0], _y = recomp_v[{rn}].{fld}[1]; "
+            f"recomp_vreg_t _t = {{0}}; _t.{fld}[0] = {mm_expr}; recomp_v[{rd}] = _t; }}"
+        )
+
+    # --- NEON Across-Lanes FP: FMAXV / FMINV / FMAXNMV / FMINNMV (4S -> S) ---
+    if (insn & 0xFFFFFC00) in (0x6E30F800, 0x6EB0F800, 0x6E30C800, 0x6EB0C800):
+        rn = (insn >> 5) & 0x1F
+        rd = insn & 0x1F
+        k_av = insn & 0xFFFFFC00
+        is_max = k_av in (0x6E30F800, 0x6E30C800)
+        is_nm = k_av in (0x6E30C800, 0x6EB0C800)
+        mm_expr = _emit_fp_minmax_body("_r", "_v", is_max, is_nm)
+        return (
+            f"{{ float _r = recomp_v[{rn}].f[0]; "
+            f"for (int _i = 1; _i < 4; _i++) {{ float _v = recomp_v[{rn}].f[_i]; _r = {mm_expr}; }} "
+            f"recomp_vreg_t _t = {{0}}; _t.f[0] = _r; recomp_v[{rd}] = _t; }}"
         )
 
     # --- NEON Float Vector 2-reg misc: FABS, FNEG, FSQRT ---
@@ -1612,22 +1764,25 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
             f"recomp_vreg_t _t = {{0}}; memcpy(&_t, _cat + {imm4}, {nb}); recomp_v[{rd}] = _t; }}"
         )
 
-    # --- NEON & Scalar Indexed Float: FMLA, FMLS, FMUL, FMULX (S/D and Vd, Vn, Vm.S/D[idx]) ---
-    if (insn & 0x9F800400) == 0x0F800000 or (insn & 0xDF800400) == 0x5F800000:
+    # --- NEON & Scalar Indexed Element: Float (FMLA/FMLS/FMUL/FMULX) & Int (MLA/MLS/MUL/SMULL/UMULL/SMLAL/UMLAL/SQDMULH/SQRDMULH) ---
+    if (insn & 0x9F000400) == 0x0F000000 or (insn & 0xDF000400) == 0x5F000000:
         is_scalar = ((insn >> 28) & 1) == 1
         q = 1 if is_scalar else ((insn >> 30) & 1)
         u = (insn >> 29) & 1
-        sz = (insn >> 22) & 1
+        size = (insn >> 22) & 3
         l_bit = (insn >> 21) & 1
         m_bit = (insn >> 20) & 1
-        rm = (m_bit << 4) | ((insn >> 16) & 0xF)
+        rm_lo = (insn >> 16) & 0xF
         opcode = (insn >> 12) & 0xF
         h_bit = (insn >> 11) & 1
         rn = (insn >> 5) & 0x1F
         rd = insn & 0x1F
-        if sz == 1 and (not q or l_bit):
-            return None
-        if (u, opcode) in ((0, 1), (0, 5), (0, 9), (1, 9)):
+        # 1) Indexed Float (bit 23 == 1 -> size in 2..3, sz = bit 22)
+        if size in (2, 3) and (u, opcode) in ((0, 1), (0, 5), (0, 9), (1, 9)):
+            sz = size & 1
+            if sz == 1 and (not q or l_bit):
+                return None
+            rm = (m_bit << 4) | rm_lo
             fld = "df" if sz else "f"
             idx = h_bit if sz else ((h_bit << 1) | l_bit)
             ct = "double" if sz else "float"
@@ -1654,6 +1809,47 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
                 f"{{ {ct} _s = recomp_v[{rm}].{fld}[{idx}]; recomp_vreg_t _t = {{0}}; "
                 f"for (int _i = 0; _i < {lanes}; _i++) _t.{fld}[_i] = {expr}; recomp_v[{rd}] = _t; }}"
             )
+        # 2) Indexed Integer (size in 1..2 -> H or S)
+        if size in (1, 2):
+            rm = rm_lo if size == 1 else ((m_bit << 4) | rm_lo)
+            idx = ((h_bit << 2) | (l_bit << 1) | m_bit) if size == 1 else ((h_bit << 1) | l_bit)
+            if (u, opcode) in ((0, 0xC), (0, 0xD)):  # SQDMULH / SQRDMULH (vector & scalar)
+                is_rnd = opcode == 0xD
+                sfld = "sh" if size == 1 else "sw"
+                ufld = "h" if size == 1 else "w"
+                lanes = 1 if is_scalar else ((16 if q else 8) >> size)
+                body = _emit_sqdmulh_body(f"recomp_v[{rn}].{sfld}[_i]", "_s", size, is_rnd)
+                return (
+                    f"{{ int64_t _s = (int64_t)recomp_v[{rm}].{sfld}[{idx}]; recomp_vreg_t _t = {{0}}; "
+                    f"for (int _i = 0; _i < {lanes}; _i++) {{ {body} _t.{ufld}[_i] = _r; }} recomp_v[{rd}] = _t; }}"
+                )
+            if not is_scalar and (u, opcode) in ((1, 0x0), (1, 0x4), (0, 0x8)):  # MLA / MLS / MUL
+                fld = "h" if size == 1 else "w"
+                lanes = (16 if q else 8) >> size
+                if opcode == 0x0:
+                    expr = f"(recomp_v[{rd}].{fld}[_i] + recomp_v[{rn}].{fld}[_i] * _s)"
+                elif opcode == 0x4:
+                    expr = f"(recomp_v[{rd}].{fld}[_i] - recomp_v[{rn}].{fld}[_i] * _s)"
+                else:
+                    expr = f"(recomp_v[{rn}].{fld}[_i] * _s)"
+                ct = "uint16_t" if size == 1 else "uint32_t"
+                return (
+                    f"{{ {ct} _s = recomp_v[{rm}].{fld}[{idx}]; recomp_vreg_t _t = {{0}}; "
+                    f"for (int _i = 0; _i < {lanes}; _i++) _t.{fld}[_i] = ({ct}){expr}; recomp_v[{rd}] = _t; }}"
+                )
+            if not is_scalar and opcode in (0x2, 0xA):  # SMLAL/UMLAL (0x2) & SMULL/UMULL (0xA)
+                sfld = ("h" if u else "sh") if size == 1 else ("w" if u else "sw")
+                dfld = "w" if size == 1 else "d"
+                dt = "uint32_t" if size == 1 else "uint64_t"
+                cast = "uint64_t" if u else "int64_t"
+                lanes = 8 >> size
+                off = lanes if q else 0
+                prod = f"(({cast})recomp_v[{rn}].{sfld}[{off} + _i] * _s)"
+                expr = f"(recomp_v[{rd}].{dfld}[_i] + ({dt}){prod})" if opcode == 0x2 else f"({dt}){prod}"
+                return (
+                    f"{{ {cast} _s = ({cast})recomp_v[{rm}].{sfld}[{idx}]; recomp_vreg_t _t = {{0}}; "
+                    f"for (int _i = 0; _i < {lanes}; _i++) _t.{dfld}[_i] = {expr}; recomp_v[{rd}] = _t; }}"
+                )
 
     # --- NEON Pairwise FADDP / ADDP ---
     if (insn & 0xBFA0FC00) == 0x2E20D400:  # FADDP
@@ -1730,7 +1926,7 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
         return f"x[{rd}] = (uint64_t){res};" if is64 else f"x[{rd}] = (uint64_t)(uint32_t){res};"
 
     # --- NEON REV64 / REV32 / REV16 (vector, element reversal within container) ---
-    if (insn & 0xBF3FFC00) == 0x0E200800 and ((insn >> 12) & 0x1F) in (0, 1):
+    if (insn & 0x9F3FFC00) == 0x0E200800 and ((insn >> 12) & 0x1F) in (0, 1):
         q = (insn >> 30) & 1
         u = (insn >> 29) & 1
         size = (insn >> 22) & 3
@@ -2037,12 +2233,25 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
         sfld = {0: "sb", 1: "sh", 2: "sw", 3: "sd"}[size]
         ct = {0: "uint8_t", 1: "uint16_t", 2: "uint32_t", 3: "uint64_t"}[size]
         lanes = 1 if is_scalar else ((16 if q else 8) >> size)
-        if opcode == 0x00:  # SSHR / USHR
+        if opcode in (0x00, 0x02, 0x04, 0x06):  # SSHR/USHR (0), SSRA/USRA (2), SRSHR/URSHR (4), SRSRA/URSRA (6)
             sh = 2 * esize - immhb
+            is_acc = (opcode & 2) != 0
+            is_rnd = (opcode & 4) != 0
             if u:
-                val = "0" if sh >= esize else f"(recomp_v[{rn}].{fld}[_i] >> {sh})"
+                base_sh = "0ULL" if sh >= esize else f"((uint64_t)recomp_v[{rn}].{fld}[_i] >> {sh})"
+                if is_rnd:
+                    rnd_b = f"(((uint64_t)recomp_v[{rn}].{fld}[_i] >> {sh - 1}) & 1ULL)" if 1 <= sh <= esize else "0ULL"
+                    val = f"({base_sh} + {rnd_b})"
+                else:
+                    val = base_sh
             else:
-                val = f"(recomp_v[{rn}].{sfld}[_i] >> {min(sh, esize - 1)})"
+                base_sh = f"((int64_t)recomp_v[{rn}].{sfld}[_i] >> {min(sh, esize - 1)})"
+                if is_rnd and 1 <= sh <= esize:
+                    val = f"({base_sh} + (((int64_t)recomp_v[{rn}].{sfld}[_i] >> {sh - 1}) & 1LL))"
+                else:
+                    val = base_sh
+            if is_acc:
+                val = f"(recomp_v[{rd}].{fld}[_i] + ({ct}){val})"
         elif opcode == 0x0A and not u:  # SHL
             sh = immhb - esize
             val = f"(recomp_v[{rn}].{fld}[_i] << {sh})"
@@ -2081,32 +2290,35 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
             f"_t.{mfld}[_i] = (recomp_v[{rn}].{fld}[_i] {op} {rhs}) ? {ones} : 0; recomp_v[{rd}] = _t; }}"
         )
 
-    # --- NEON FRECPS / FRSQRTS (fused Newton-Raphson steps; exact, unlike FRECPE/FRSQRTE) ---
-    if (insn & 0xBF20FC00) == 0x0E20FC00:
-        q = (insn >> 30) & 1
+    # --- NEON & Scalar FRECPS / FRSQRTS (fused Newton-Raphson step) ---
+    if (insn & 0xBF20FC00) == 0x0E20FC00 or (insn & 0xDF20FC00) == 0x5E20FC00:
+        is_scalar = ((insn >> 28) & 1) == 1
+        q = 1 if is_scalar else ((insn >> 30) & 1)
         sz = (insn >> 22) & 1
-        if sz == 1 and not q:
+        if not is_scalar and sz == 1 and not q:
             return None
         is_rsqrts = (insn >> 23) & 1
         rm = (insn >> 16) & 0x1F
         rn = (insn >> 5) & 0x1F
         rd = insn & 0x1F
         fld = "df" if sz else "f"
-        lanes = 2 if sz else (4 if q else 2)
+        ct = "double" if sz else "float"
+        lanes = 1 if is_scalar else (2 if sz else (4 if q else 2))
         fma = "fma" if sz else "fmaf"
-        a, b = f"recomp_v[{rn}].{fld}[_i]", f"recomp_v[{rm}].{fld}[_i]"
-        two, three, half = ("2.0", "3.0", "0.5") if sz else ("2.0f", "3.0f", "0.5f")
-        # ARM definitions (Newton-Raphson steps, a = current estimate):
-        #   FRECPS(a,b)  = a * (2 - a*b)
-        #   FRSQRTS(a,b) = a * (3 - b*a*a) * 0.5
+        two, three, half, zero = ("2.0", "3.0", "0.5", "0.0") if sz else ("2.0f", "3.0f", "0.5f", "0.0f")
+        # ARM definitions (FPRecipStepFused / FPRSqrtStepFused):
+        #   FRECPS(a,b)  = 2 - a*b   (2.0 if {a,b} == {0, Inf})
+        #   FRSQRTS(a,b) = (3 - a*b) * 0.5  (1.5 if {a,b} == {0, Inf})
+        inf_zero = f"((_a == {zero} && isinf(_b)) || (_b == {zero} && isinf(_a)))"
         expr = (
-            f"({a} * {fma}(-({a} * {a}), {b}, {three}) * {half})"
+            f"({inf_zero} ? ({three} * {half}) : ({fma}(-(_a), _b, {three}) * {half}))"
             if is_rsqrts
-            else f"({a} * {fma}(-({a}), {b}, {two}))"
+            else f"({inf_zero} ? {two} : {fma}(-(_a), _b, {two}))"
         )
         return (
-            f"{{ recomp_vreg_t _t = {{0}}; for (int _i = 0; _i < {lanes}; _i++) "
-            f"_t.{fld}[_i] = {expr}; recomp_v[{rd}] = _t; }}"
+            f"{{ recomp_vreg_t _t = {{0}}; for (int _i = 0; _i < {lanes}; _i++) {{ "
+            f"{ct} _a = recomp_v[{rn}].{fld}[_i], _b = recomp_v[{rm}].{fld}[_i]; "
+            f"_t.{fld}[_i] = {expr}; }} recomp_v[{rd}] = _t; }}"
         )
 
     # --- CRC32B/H/W/X and CRC32CB/CH/CW/CX ---
@@ -2188,7 +2400,7 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
         opcode = (insn >> 12) & 0x1F
         rn = (insn >> 5) & 0x1F
         rd = insn & 0x1F
-        # 1) FP conversions and rounding (SCVTF/UCVTF, FCVT{N,P,M,Z,A}{S,U}, FRINT*)
+        # 1) FP conversions, rounding, and reciprocal/rsqrt estimates (FRECPE/FRSQRTE)
         fp_spec = _ADVSIMD_2REG_FP_TABLE.get((u, opcode, (size >> 1) & 1))
         if fp_spec is not None:
             kind, arg, signed = fp_spec
@@ -2199,6 +2411,20 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
                 ifld = "d" if sz else "w"
                 sifld = "sd" if sz else "sw"
                 fct = "double" if sz else "float"
+                if kind in ("frecpe", "frsqrte"):
+                    zero = "0.0" if sz else "0.0f"
+                    one = "1.0" if sz else "1.0f"
+                    csign = "copysign" if sz else "copysignf"
+                    sq = "sqrt" if sz else "sqrtf"
+                    rhs = (
+                        f"(_v == {zero} ? {csign}(INFINITY, _v) : ({one} / _v))"
+                        if kind == "frecpe"
+                        else f"(_v == {zero} ? {csign}(INFINITY, _v) : (_v < {zero} ? NAN : ({one} / {sq}(_v))))"
+                    )
+                    return (
+                        f"{{ recomp_vreg_t _t = {{0}}; for (int _i = 0; _i < {lanes}; _i++) {{ "
+                        f"{fct} _v = recomp_v[{rn}].{ffld}[_i]; _t.{ffld}[_i] = {rhs}; }} recomp_v[{rd}] = _t; }}"
+                    )
                 if kind == "frint":
                     rfn = arg + ("" if sz else "f")
                     return (
@@ -2229,17 +2455,47 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
                     f"{{ recomp_vreg_t _t = {{0}}; "
                     f"_t.{mfld}[0] = (recomp_v[{rn}].{ffld}[0] {scmp} 0.0) ? {ones} : 0; recomp_v[{rd}] = _t; }}"
                 )
-        # 3) XTN / XTN2
-        if not is_scalar and u == 0 and opcode == 0x12 and size in (0, 1, 2):
+        # 3) XTN / XTN2, SQXTUN / SQXTUN2, SQXTN / SQXTN2, UQXTN / UQXTN2
+        if opcode in (0x12, 0x14) and size in (0, 1, 2) and not (is_scalar and u == 0 and opcode == 0x12):
             sfld = {0: "h", 1: "w", 2: "d"}[size]
+            ssfld = {0: "sh", 1: "sw", 2: "sd"}[size]
             dfld = {0: "b", 1: "h", 2: "w"}[size]
             dt = {0: "uint8_t", 1: "uint16_t", 2: "uint32_t"}[size]
-            lanes = 8 >> size
-            init = f"recomp_v[{rd}]" if q else "{0}"
-            dst_off = lanes if q else 0
+            lanes = 1 if is_scalar else (8 >> size)
+            init = f"recomp_v[{rd}]" if (not is_scalar and q) else "{0}"
+            dst_off = lanes if (not is_scalar and q) else 0
+            if opcode == 0x12 and u == 0:  # XTN / XTN2
+                expr = f"({dt})recomp_v[{rn}].{sfld}[_i]"
+            elif opcode == 0x12 and u == 1:  # SQXTUN / SQXTUN2 (signed -> unsigned clamp)
+                umax = {0: "255LL", 1: "65535LL", 2: "4294967295LL"}[size]
+                expr = f"{{ int64_t _v = (int64_t)recomp_v[{rn}].{ssfld}[_i]; _t.{dfld}[{dst_off} + _i] = ({dt})(_v < 0 ? 0LL : (_v > {umax} ? {umax} : _v)); }}"
+            elif opcode == 0x14 and u == 0:  # SQXTN / SQXTN2 (signed -> signed clamp)
+                smin = {0: "-128LL", 1: "-32768LL", 2: "(-2147483647LL - 1LL)"}[size]
+                smax = {0: "127LL", 1: "32767LL", 2: "2147483647LL"}[size]
+                expr = f"{{ int64_t _v = (int64_t)recomp_v[{rn}].{ssfld}[_i]; _t.{dfld}[{dst_off} + _i] = ({dt})(int64_t)(_v < {smin} ? {smin} : (_v > {smax} ? {smax} : _v)); }}"
+            else:  # UQXTN / UQXTN2 (unsigned -> unsigned clamp)
+                umax = {0: "255ULL", 1: "65535ULL", 2: "4294967295ULL"}[size]
+                expr = f"{{ uint64_t _v = (uint64_t)recomp_v[{rn}].{sfld}[_i]; _t.{dfld}[{dst_off} + _i] = ({dt})(_v > {umax} ? {umax} : _v); }}"
+            if opcode == 0x12 and u == 0:
+                return (
+                    f"{{ recomp_vreg_t _t = {init}; for (int _i = 0; _i < {lanes}; _i++) "
+                    f"_t.{dfld}[{dst_off} + _i] = {expr}; recomp_v[{rd}] = _t; }}"
+                )
             return (
-                f"{{ recomp_vreg_t _t = {init}; for (int _i = 0; _i < {lanes}; _i++) "
-                f"_t.{dfld}[{dst_off} + _i] = ({dt})recomp_v[{rn}].{sfld}[_i]; recomp_v[{rd}] = _t; }}"
+                f"{{ recomp_vreg_t _t = {init}; for (int _i = 0; _i < {lanes}; _i++) {expr} "
+                f"recomp_v[{rd}] = _t; }}"
+            )
+        # 3b) CLZ vector (B/H/S)
+        if not is_scalar and u == 1 and opcode == 0x04 and size in (0, 1, 2):
+            fld = {0: "b", 1: "h", 2: "w"}[size]
+            ct = {0: "uint8_t", 1: "uint16_t", 2: "uint32_t"}[size]
+            esize = 8 << size
+            lanes = (16 if q else 8) >> size
+            return (
+                f"{{ recomp_vreg_t _t = {{0}}; for (int _i = 0; _i < {lanes}; _i++) {{ "
+                f"unsigned _v = (unsigned)recomp_v[{rn}].{fld}[_i]; "
+                f"_t.{fld}[_i] = ({ct})(_v ? (__builtin_clz(_v) - {32 - esize}) : {esize}); }} "
+                f"recomp_v[{rd}] = _t; }}"
             )
         # 4) SHLL / SHLL2
         if not is_scalar and u == 1 and opcode == 0x13 and size in (0, 1, 2):
@@ -2287,7 +2543,7 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
                 f"_t.b[_i] = (uint8_t)(~recomp_v[{rn}].b[_i]); recomp_v[{rd}] = _t; }}"
             )
 
-    # --- NEON & Scalar 3-same Integer: CMGT, CMGE, CMHI, CMHS, CMTST, CMEQ, SMAX, SMIN, UMAX, UMIN ---
+    # --- NEON & Scalar 3-same Integer: ADD/SUB D, SQADD/UQADD/SQSUB/UQSUB, SHADD/UHADD/SHSUB/UHSUB, MLA/MLS, SQDMULH/SQRDMULH, SMAXP/SMINP/UMAXP/UMINP, CM*, SMAX/SMIN/UMAX/UMIN ---
     if (insn & 0x9F200400) == 0x0E200400 or (insn & 0xDF200400) == 0x5E200400:
         is_scalar = ((insn >> 28) & 1) == 1
         q = 0 if is_scalar else ((insn >> 30) & 1)
@@ -2297,6 +2553,74 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
         opcode = (insn >> 11) & 0x1F
         rn = (insn >> 5) & 0x1F
         rd = insn & 0x1F
+        if is_scalar and size == 3 and opcode == 0x10:  # Scalar ADD/SUB Dd, Dn, Dm
+            op = "-" if u else "+"
+            return f"{{ recomp_vreg_t _t = {{0}}; _t.d[0] = recomp_v[{rn}].d[0] {op} recomp_v[{rm}].d[0]; recomp_v[{rd}] = _t; }}"
+        if opcode in (0x01, 0x05) and ((is_scalar and size in (0, 1, 2, 3)) or (not is_scalar and not (size == 3 and not q))):
+            lanes = 1 if is_scalar else ((16 if q else 8) >> size)
+            is_sub = opcode == 0x05
+            is_uns = u == 1
+            fld = ({0: "b", 1: "h", 2: "w", 3: "d"} if is_uns else {0: "sb", 1: "sh", 2: "sw", 3: "sd"})[size]
+            ufld = {0: "b", 1: "h", 2: "w", 3: "d"}[size]
+            ct = {0: "uint8_t", 1: "uint16_t", 2: "uint32_t", 3: "uint64_t"}[size]
+            body = _emit_sat_addsub_body(f"recomp_v[{rn}].{fld}[_i]", f"recomp_v[{rm}].{fld}[_i]", size, is_sub, is_uns)
+            return (
+                f"{{ recomp_vreg_t _t = {{0}}; for (int _i = 0; _i < {lanes}; _i++) {{ "
+                f"{body} _t.{ufld}[_i] = ({ct})_res; }} recomp_v[{rd}] = _t; }}"
+            )
+        if not is_scalar and size in (0, 1, 2) and opcode in (0x00, 0x04):  # SHADD/UHADD/SHSUB/UHSUB
+            lanes = (16 if q else 8) >> size
+            is_sub = opcode == 0x04
+            ufld = {0: "b", 1: "h", 2: "w"}[size]
+            sfld = {0: "sb", 1: "sh", 2: "sw"}[size]
+            ct = {0: "uint8_t", 1: "uint16_t", 2: "uint32_t"}[size]
+            op = "-" if is_sub else "+"
+            if u:
+                if is_sub:
+                    expr = f"({ct})(((int64_t)(uint64_t)recomp_v[{rn}].{ufld}[_i] - (int64_t)(uint64_t)recomp_v[{rm}].{ufld}[_i]) >> 1)"
+                else:
+                    expr = f"({ct})(((uint64_t)recomp_v[{rn}].{ufld}[_i] + (uint64_t)recomp_v[{rm}].{ufld}[_i]) >> 1)"
+            else:
+                expr = f"({ct})(((int64_t)recomp_v[{rn}].{sfld}[_i] {op} (int64_t)recomp_v[{rm}].{sfld}[_i]) >> 1)"
+            return (
+                f"{{ recomp_vreg_t _t = {{0}}; for (int _i = 0; _i < {lanes}; _i++) "
+                f"_t.{ufld}[_i] = {expr}; recomp_v[{rd}] = _t; }}"
+            )
+        if not is_scalar and size in (0, 1, 2) and opcode == 0x12:  # MLA / MLS
+            lanes = (16 if q else 8) >> size
+            fld = {0: "b", 1: "h", 2: "w"}[size]
+            ct = {0: "uint8_t", 1: "uint16_t", 2: "uint32_t"}[size]
+            op = "-" if u else "+"
+            return (
+                f"{{ recomp_vreg_t _t = {{0}}; for (int _i = 0; _i < {lanes}; _i++) "
+                f"_t.{fld}[_i] = ({ct})(recomp_v[{rd}].{fld}[_i] {op} (recomp_v[{rn}].{fld}[_i] * recomp_v[{rm}].{fld}[_i])); "
+                f"recomp_v[{rd}] = _t; }}"
+            )
+        if opcode == 0x16 and size in (1, 2):  # SQDMULH / SQRDMULH (vector & scalar)
+            lanes = 1 if is_scalar else ((16 if q else 8) >> size)
+            sfld = "sh" if size == 1 else "sw"
+            ufld = "h" if size == 1 else "w"
+            body = _emit_sqdmulh_body(f"recomp_v[{rn}].{sfld}[_i]", f"recomp_v[{rm}].{sfld}[_i]", size, u == 1)
+            return (
+                f"{{ recomp_vreg_t _t = {{0}}; for (int _i = 0; _i < {lanes}; _i++) {{ "
+                f"{body} _t.{ufld}[_i] = _r; }} recomp_v[{rd}] = _t; }}"
+            )
+        if not is_scalar and size in (0, 1, 2) and opcode in (0x14, 0x15):  # SMAXP/UMAXP/SMINP/UMINP
+            lanes = (16 if q else 8) >> size
+            half = lanes >> 1
+            is_min = opcode == 0x15
+            cmp_ = "<" if is_min else ">"
+            fld = ({0: "b", 1: "h", 2: "w"} if u else {0: "sb", 1: "sh", 2: "sw"})[size]
+            ufld = {0: "b", 1: "h", 2: "w"}[size]
+            ct = {0: "uint8_t", 1: "uint16_t", 2: "uint32_t"}[size]
+            ty = ct if u else {0: "int8_t", 1: "int16_t", 2: "int32_t"}[size]
+            return (
+                f"{{ recomp_vreg_t _t = {{0}}; for (int _i = 0; _i < {half}; _i++) {{ "
+                f"{ty} _a0 = recomp_v[{rn}].{fld}[2*_i], _a1 = recomp_v[{rn}].{fld}[2*_i+1]; "
+                f"_t.{ufld}[_i] = ({ct})((_a0 {cmp_} _a1) ? _a0 : _a1); "
+                f"{ty} _b0 = recomp_v[{rm}].{fld}[2*_i], _b1 = recomp_v[{rm}].{fld}[2*_i+1]; "
+                f"_t.{ufld}[_i+{half}] = ({ct})((_b0 {cmp_} _b1) ? _b0 : _b1); }} recomp_v[{rd}] = _t; }}"
+            )
         cmp_spec = {
             (0, 0x06): ("s", ">"),
             (0, 0x07): ("s", ">="),
@@ -2703,11 +3027,19 @@ def find_fpsimd_functions(
     n_words = len(text) // 4
     words = struct.unpack_from(f"<{n_words}I", text, 0)
     fp_int_extra_keys = set(_FP_INT_RMODE_TABLE) - {(3, 0), (3, 1)}
-    vec_2reg_new_opcs = {0x08, 0x09, 0x0A, 0x0B, 0x12, 0x13, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D}
-    vec_3same_new_opcs = {0x06, 0x07, 0x0C, 0x0D, 0x11}
+    vec_2reg_new_opcs = {0x04, 0x08, 0x09, 0x0A, 0x0B, 0x12, 0x13, 0x14, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D}
+    vec_3same_new_opcs = {0x00, 0x01, 0x04, 0x05, 0x06, 0x07, 0x0C, 0x0D, 0x11, 0x12, 0x14, 0x15, 0x16}
+    vec_idx_int_opcs = {0x0, 0x2, 0x4, 0x8, 0xA, 0xC, 0xD}
+    vec_fp3_new_masks = {0x2EA0D400, 0x2E20F400, 0x2EA0F400, 0x2E20C400, 0x2EA0C400, 0x0E20C400, 0x0EA0C400}
+    sca_pair_fp_masks = {0x7E30D800, 0x7E30F800, 0x7EB0F800, 0x7E30C800, 0x7EB0C800}
+    vec_across_fp_masks = {0x6E30F800, 0x6EB0F800, 0x6E30C800, 0x6EB0C800}
     for i, w in enumerate(words):
         hit = False
         if (w & 0x1FE0FC00) == 0x1A000000:  # ADC/ADCS/SBC/SBCS
+            hit = True
+        elif (w & 0x3F000000) == 0x18000000:  # LDR Wt/Xt/LDRSW/PRFM #label
+            hit = True
+        elif (w & 0xFFC00000) == 0xF9800000 or (w & 0xFFE00C00) in (0xF8800000, 0xF8A00800):  # PRFM/PRFUM
             hit = True
         elif (w & 0x7F200000) == 0x1E000000 and ((w >> 22) & 3) in (0, 1):  # GPR<->FP fixed-point
             hit = True
@@ -2717,20 +3049,30 @@ def find_fpsimd_functions(
         elif (w & 0x7F207C00) == 0x1E204000 and ((w >> 22) & 3) in (0, 1):  # Scalar FP FRINT*
             if ((w >> 15) & 0x3F) in _SCALAR_FRINT_TABLE:
                 hit = True
-        elif (w & 0xDF800400) == 0x5F800000:  # Scalar indexed float FMLA/FMLS/FMUL/FMULX
+        elif (w & 0xDF000400) == 0x5F000000:  # Scalar indexed float & SQDMULH/SQRDMULH
             hit = True
+        elif (w & 0x9F000400) == 0x0F000000 and ((w >> 12) & 0xF) in vec_idx_int_opcs:  # Vector int indexed
+            hit = True
+        elif (w & 0xBFA0FC00) in vec_fp3_new_masks or (w & 0xFFA0FC00) == 0x7EA0D400:  # FABD/FMAXP/FMINP/FMAXNM/FMINNM
+            hit = True
+        elif (w & 0xBF20FC00) == 0x0E20FC00 or (w & 0xDF20FC00) == 0x5E20FC00:  # FRECPS/FRSQRTS
+            hit = True
+        elif (w & 0xFFBFFC00) in sca_pair_fp_masks or (w & 0xFFFFFC00) in vec_across_fp_masks:
+            hit = True  # Scalar FADDP/FMAXP/FMINP & vector FMAXV/FMINV
         elif (w & 0xDF3E0C00) == 0x5E200800:  # AdvSIMD scalar 2-reg misc
             hit = True
-        elif (w & 0x9F3E0C00) == 0x0E200800:  # AdvSIMD vector 2-reg misc (new opcodes)
+        elif (w & 0x9F3E0C00) == 0x0E200800:  # AdvSIMD vector 2-reg misc (new opcodes + REV32)
             opc = (w >> 12) & 0x1F
-            if opc in vec_2reg_new_opcs or (((w >> 29) & 1) == 1 and opc == 0x05 and ((w >> 22) & 3) == 0):
+            u = (w >> 29) & 1
+            if opc in vec_2reg_new_opcs or (u == 1 and opc == 0x05 and ((w >> 22) & 3) == 0) or (u == 1 and opc == 0x00 and ((w >> 22) & 3) in (0, 1)):
                 hit = True
         elif ((w & 0x9F800400) == 0x0F000400 or (w & 0xDF800400) == 0x5F000400) and ((w >> 19) & 0xF) != 0:
             opc = (w >> 11) & 0x1F
-            if opc in (0x1C, 0x1F) or ((w >> 28) & 1) == 1:
+            if opc in (0x02, 0x04, 0x06, 0x14, 0x1C, 0x1F) or ((w >> 28) & 1) == 1:
                 hit = True
-        elif (w & 0x9F200400) == 0x0E200400 or (w & 0xDF200400) == 0x5E200400:  # 3-same CM*/SMAX/SMIN/UMAX/UMIN
-            if ((w >> 11) & 0x1F) in vec_3same_new_opcs:
+        elif (w & 0x9F200400) == 0x0E200400 or (w & 0xDF200400) == 0x5E200400:  # 3-same new opcodes + scalar ADD/SUB D
+            opc = (w >> 11) & 0x1F
+            if opc in vec_3same_new_opcs or ((w & 0xDFE0FC00) == 0x5EE08400):
                 hit = True
         elif (w & 0x9FF80C00) == 0x0F000400:  # FMOV/MVNI/ORR/BIC/MOVI(16b/MSL)
             op = (w >> 29) & 1
