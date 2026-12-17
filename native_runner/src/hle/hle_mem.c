@@ -152,6 +152,12 @@ static uint64_t hle_mem_map_range(uint32_t shm_h, uint64_t dst_va, uint64_t size
         return HLE_MEM_RESULT_INVALID_ADDR;
     }
 
+    /* Capture prior HID SHM pointer before updating g_hid_mapped_va or locking g_mem_mtx. */
+    const uint8_t *hid_src = NULL;
+    if (shm_h == HLE_HANDLE_HID_SHM && size >= HLE_HID_SHMEM_SIZE) {
+        hid_src = hle_get_hid_shared_mem();
+    }
+
     pthread_mutex_lock(&g_mem_mtx);
     uint8_t *gb = g_mem_guest_base;
     uint64_t arena_sz = g_mem_arena_size;
@@ -200,7 +206,13 @@ static uint64_t hle_mem_map_range(uint32_t shm_h, uint64_t dst_va, uint64_t size
     if (shm_h == HLE_HANDLE_TIME_SHM) {
         hle_mem_populate_time_shm(gb + dst_va);
     } else if (shm_h == HLE_HANDLE_HID_SHM && size >= HLE_HID_SHMEM_SIZE) {
-        memcpy(gb + dst_va, hle_get_hid_shared_mem(), HLE_HID_SHMEM_SIZE);
+        if (hid_src && hid_src != gb + dst_va) {
+            memcpy(gb + dst_va, hid_src, HLE_HID_SHMEM_SIZE);
+        }
+        if (size > HLE_HID_SHMEM_SIZE) {
+            memset(gb + dst_va + HLE_HID_SHMEM_SIZE, 0, (size_t)(size - HLE_HID_SHMEM_SIZE));
+        }
+        hle_hid_write_buttons(0ULL, 0, 0, 0, 0);
     } else {
         memset(gb + dst_va, 0, (size_t)size);
     }

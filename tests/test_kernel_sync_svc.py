@@ -1,0 +1,603 @@
+# SPDX-License-Identifier: MIT
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNNER_DIR = ROOT / "native_runner"
+
+OWNED_HLE_SRCS = [
+    str(RUNNER_DIR / "src" / "hle_kernel.c"),
+    str(RUNNER_DIR / "src" / "hle" / "hle_mem.c"),
+    str(RUNNER_DIR / "src" / "hle" / "hle_svc_am.c"),
+    str(RUNNER_DIR / "src" / "hle" / "hle_svc_sys.c"),
+]
+
+WIN_SHIM_H = r"""
+#ifndef TEST_WIN_POSIX_SHIM_H
+#define TEST_WIN_POSIX_SHIM_H
+
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <intrin.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <time.h>
+
+#define __attribute__(x)
+#define __thread __declspec(thread)
+
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 1
+#endif
+
+static inline int clock_gettime(int clk_id, struct timespec *tp) {
+    (void)clk_id;
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER cnt;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    tp->tv_sec = (time_t)(cnt.QuadPart / freq.QuadPart);
+    tp->tv_nsec = (long)(((cnt.QuadPart % freq.QuadPart) * 1000000000LL) / freq.QuadPart);
+    return 0;
+}
+
+static inline struct tm *gmtime_r(const time_t *timep, struct tm *result) {
+    return (gmtime_s(result, timep) == 0) ? result : NULL;
+}
+
+static inline int32_t win_atom_load_i32(const volatile int32_t *p) {
+    return (int32_t)_InterlockedOr((volatile long *)p, 0);
+}
+static inline uint32_t win_atom_load_u32(const volatile uint32_t *p) {
+    return (uint32_t)_InterlockedOr((volatile long *)p, 0);
+}
+static inline int win_atom_load_i(const volatile int *p) {
+    return (int)_InterlockedOr((volatile long *)p, 0);
+}
+static inline uint64_t win_atom_load_u64(const volatile uint64_t *p) {
+    return (uint64_t)_InterlockedOr64((volatile __int64 *)p, 0);
+}
+
+#define __atomic_load_n(ptr, memorder) \
+    ((void)(memorder), _Generic((ptr), \
+        int32_t *: win_atom_load_i32, \
+        volatile int32_t *: win_atom_load_i32, \
+        uint32_t *: win_atom_load_u32, \
+        volatile uint32_t *: win_atom_load_u32, \
+        uint64_t *: win_atom_load_u64, \
+        volatile uint64_t *: win_atom_load_u64, \
+        default: win_atom_load_i)((ptr)))
+
+static inline void win_atom_store_i32(volatile int32_t *p, int32_t v) {
+    (void)_InterlockedExchange((volatile long *)p, (long)v);
+}
+static inline void win_atom_store_u32(volatile uint32_t *p, uint32_t v) {
+    (void)_InterlockedExchange((volatile long *)p, (long)v);
+}
+static inline void win_atom_store_u64(volatile uint64_t *p, uint64_t v) {
+    (void)_InterlockedExchange64((volatile __int64 *)p, (__int64)v);
+}
+
+#define __atomic_store_n(ptr, val, memorder) \
+    do { (void)(memorder); _Generic((ptr), \
+        int32_t *: win_atom_store_i32, \
+        volatile int32_t *: win_atom_store_i32, \
+        uint32_t *: win_atom_store_u32, \
+        volatile uint32_t *: win_atom_store_u32, \
+        uint64_t *: win_atom_store_u64, \
+        volatile uint64_t *: win_atom_store_u64)((ptr), (val)); } while (0)
+
+static inline int win_atom_cas_i32(volatile int32_t *p, int32_t *exp, int32_t des) {
+    int32_t old = *exp;
+    int32_t prev = (int32_t)_InterlockedCompareExchange((volatile long *)p, (long)des, (long)old);
+    if (prev == old) return 1;
+    *exp = prev;
+    return 0;
+}
+static inline int win_atom_cas_u32(volatile uint32_t *p, uint32_t *exp, uint32_t des) {
+    uint32_t old = *exp;
+    uint32_t prev = (uint32_t)_InterlockedCompareExchange((volatile long *)p, (long)des, (long)old);
+    if (prev == old) return 1;
+    *exp = prev;
+    return 0;
+}
+
+#define __atomic_compare_exchange_n(ptr, exp, des, weak, sm, fm) \
+    ((void)(weak), (void)(sm), (void)(fm), _Generic((ptr), \
+        int32_t *: win_atom_cas_i32, \
+        volatile int32_t *: win_atom_cas_i32, \
+        default: win_atom_cas_u32)((ptr), (exp), (des)))
+
+static inline uint64_t win_atom_add_u64(volatile uint64_t *p, uint64_t v) {
+    return (uint64_t)_InterlockedExchangeAdd64((volatile __int64 *)p, (__int64)v) + v;
+}
+#define __atomic_add_fetch(ptr, val, memorder) \
+    ((void)(memorder), win_atom_add_u64((volatile uint64_t *)(ptr), (uint64_t)(val)))
+
+#define __atomic_thread_fence(memorder) do { (void)(memorder); MemoryBarrier(); } while (0)
+
+#ifndef __ATOMIC_RELAXED
+#define __ATOMIC_RELAXED 0
+#define __ATOMIC_ACQUIRE 2
+#define __ATOMIC_RELEASE 3
+#define __ATOMIC_SEQ_CST 5
+#endif
+
+#endif
+"""
+
+WIN_PTHREAD_H = r"""
+#ifndef TEST_WIN_PTHREAD_H
+#define TEST_WIN_PTHREAD_H
+
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 138
+#endif
+
+typedef uintptr_t pthread_t;
+
+typedef SRWLOCK pthread_mutex_t;
+typedef CONDITION_VARIABLE pthread_cond_t;
+typedef int pthread_condattr_t;
+typedef INIT_ONCE pthread_once_t;
+
+#define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
+#define PTHREAD_ONCE_INIT INIT_ONCE_STATIC_INIT
+
+typedef struct {
+    void *(*fn)(void *);
+    void *arg;
+} WinPthreadStart;
+
+static DWORD WINAPI win_pthread_tramp(LPVOID lp) {
+    WinPthreadStart *s = (WinPthreadStart *)lp;
+    void *(*fn)(void *) = s->fn;
+    void *arg = s->arg;
+    free(s);
+    (void)fn(arg);
+    return 0;
+}
+
+static inline int pthread_create(pthread_t *t, const void *attr, void *(*fn)(void *), void *arg) {
+    (void)attr;
+    WinPthreadStart *s = (WinPthreadStart *)malloc(sizeof(*s));
+    if (!s) return -1;
+    s->fn = fn;
+    s->arg = arg;
+    DWORD tid = 0;
+    HANDLE h = CreateThread(NULL, 0, win_pthread_tramp, s, 0, &tid);
+    if (!h) { free(s); return -1; }
+    *t = (pthread_t)h;
+    return 0;
+}
+
+static inline int pthread_join(pthread_t t, void **ret) {
+    (void)ret;
+    if (t) {
+        WaitForSingleObject((HANDLE)t, INFINITE);
+        CloseHandle((HANDLE)t);
+    }
+    return 0;
+}
+
+static inline pthread_t pthread_self(void) {
+    return (pthread_t)GetCurrentThread();
+}
+
+static inline int pthread_equal(pthread_t a, pthread_t b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    return GetThreadId((HANDLE)a) == GetThreadId((HANDLE)b);
+}
+
+static inline int pthread_mutex_lock(pthread_mutex_t *m) {
+    AcquireSRWLockExclusive(m);
+    return 0;
+}
+
+static inline int pthread_mutex_unlock(pthread_mutex_t *m) {
+    ReleaseSRWLockExclusive(m);
+    return 0;
+}
+
+static inline int pthread_condattr_init(pthread_condattr_t *a) { *a = 0; return 0; }
+static inline int pthread_condattr_setclock(pthread_condattr_t *a, int c) { (void)a; (void)c; return 0; }
+static inline int pthread_condattr_destroy(pthread_condattr_t *a) { (void)a; return 0; }
+static inline int pthread_cond_init(pthread_cond_t *c, const pthread_condattr_t *a) {
+    (void)a;
+    InitializeConditionVariable(c);
+    return 0;
+}
+
+static inline int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
+    return SleepConditionVariableSRW(c, m, INFINITE, 0) ? 0 : -1;
+}
+
+static inline int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs_ts) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t diff_ns = ((int64_t)abs_ts->tv_sec - (int64_t)now.tv_sec) * 1000000000LL +
+                      ((int64_t)abs_ts->tv_nsec - (int64_t)now.tv_nsec);
+    DWORD ms = 0;
+    if (diff_ns > 0) {
+        ms = (DWORD)((diff_ns + 999999LL) / 1000000LL);
+        if (ms == 0) ms = 1;
+    }
+    if (!SleepConditionVariableSRW(c, m, ms, 0)) {
+        if (GetLastError() == ERROR_TIMEOUT) return ETIMEDOUT;
+        return -1;
+    }
+    return 0;
+}
+
+static inline int pthread_cond_broadcast(pthread_cond_t *c) {
+    WakeAllConditionVariable(c);
+    return 0;
+}
+
+static BOOL CALLBACK win_once_cb(PINIT_ONCE o, PVOID p, PVOID *ctx) {
+    (void)o; (void)ctx;
+    void (*fn)(void) = (void (*)(void))p;
+    fn();
+    return TRUE;
+}
+
+static inline int pthread_once(pthread_once_t *o, void (*fn)(void)) {
+    InitOnceExecuteOnce(o, win_once_cb, (PVOID)fn, NULL);
+    return 0;
+}
+
+#endif
+"""
+
+WIN_MMAN_H = r"""
+#ifndef TEST_WIN_SYS_MMAN_H
+#define TEST_WIN_SYS_MMAN_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define PROT_NONE   0
+#define PROT_READ   1
+#define PROT_WRITE  2
+#define MAP_PRIVATE   0x02
+#define MAP_ANONYMOUS 0x20
+#define MAP_NORESERVE 0x4000
+#define MAP_FAILED  ((void *)(-1))
+
+static inline void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset) {
+    (void)addr; (void)flags; (void)fd; (void)offset;
+    DWORD alloc_type = (prot == PROT_NONE) ? MEM_RESERVE : (MEM_RESERVE | MEM_COMMIT);
+    DWORD win_prot = (prot == PROT_NONE) ? PAGE_NOACCESS : PAGE_READWRITE;
+    void *p = VirtualAlloc(NULL, length, alloc_type, win_prot);
+    return p ? p : MAP_FAILED;
+}
+
+static inline int mprotect(void *addr, size_t len, int prot) {
+    DWORD old_prot = 0;
+    if (prot == PROT_NONE) {
+        return VirtualProtect(addr, len, PAGE_NOACCESS, &old_prot) ? 0 : -1;
+    }
+    return VirtualAlloc(addr, len, MEM_COMMIT, PAGE_READWRITE) ? 0 : -1;
+}
+
+static inline int munmap(void *addr, size_t length) {
+    (void)length;
+    return VirtualFree(addr, 0, MEM_RELEASE) ? 0 : -1;
+}
+
+#endif
+"""
+
+WIN_UNISTD_H = r"""
+#ifndef TEST_WIN_UNISTD_H
+#define TEST_WIN_UNISTD_H
+#include <stdlib.h>
+#endif
+"""
+
+C_HARNESS = r"""
+#define _DEFAULT_SOURCE
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+/* Stub non-owned service families so only owned files need compiling. */
+int hle_svc_fs_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_vi_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_media_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+void hle_fs_reset_state(void) {}
+void hle_vi_reset(void) {}
+void hle_nvdrv_reset(void) {}
+
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+static uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; memcpy(&v, p, 8); return v; }
+
+typedef struct {
+    uint64_t addr_va;
+    uint32_t arb_type;
+    int32_t val;
+    int64_t timeout;
+    volatile int entering;
+    uint64_t rc;
+} WaitTask;
+
+static void *wait_worker(void *p) {
+    WaitTask *t = (WaitTask *)p;
+    __atomic_store_n(&t->entering, 1, __ATOMIC_RELEASE);
+    uint64_t r[8] = { t->addr_va, (uint64_t)t->arb_type, (uint64_t)(uint32_t)t->val, (uint64_t)t->timeout };
+    t->rc = hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r);
+    return NULL;
+}
+
+static void sleep_ms(uint64_t ms) {
+    uint64_t r[8] = { ms * 1000000ULL };
+    (void)hle_svc_dispatch(HLE_SVC_SLEEP_THREAD, r);
+}
+
+static void wait_until_entering(WaitTask *t) {
+    while (!__atomic_load_n(&t->entering, __ATOMIC_ACQUIRE)) {
+        sleep_ms(1);
+    }
+    sleep_ms(15);
+}
+
+int main(void) {
+    uint64_t arena_sz = HLE_GUEST_STACK_BASE + HLE_GUEST_STACK_REGION_SIZE + 0x10000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+    if (mprotect(arena + HLE_GUEST_STACK_BASE, (size_t)HLE_GUEST_STACK_REGION_SIZE,
+                 PROT_READ | PROT_WRITE) != 0) return 2;
+
+    hle_kernel_init(arena, arena_sz);
+
+    uint64_t r[8];
+    uint64_t arb_va = HLE_GUEST_STACK_BASE + 0x2000ULL;
+    int32_t *arb_p = (int32_t *)(arena + arb_va);
+
+    /* 1. SVC 0x34 validation & immediate checks */
+    *arb_p = 10;
+    memset(r, 0, sizeof(r)); r[0] = arb_va + 2ULL; r[1] = 0ULL; r[2] = 0ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xE601ULL) return 3;
+    memset(r, 0, sizeof(r)); r[0] = 0x12340000ULL; r[1] = 0ULL; r[2] = 0ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xE601ULL) return 4;
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 3ULL; r[2] = 0ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xE401ULL) return 5;
+
+    /* WaitIfLessThan: 10 >= 10 -> 0xFA01; 10 < 11 -> timeout 0xEA01 */
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 0ULL; r[2] = 10ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xFA01ULL) return 6;
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 0ULL; r[2] = 11ULL; r[3] = 3000000ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xEA01ULL) return 7;
+
+    /* DecrementAndWaitIfLessThan: 10 >= 10 -> 0xFA01 without decrement; 10 < 12 -> dec to 9 & timeout */
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 1ULL; r[2] = 10ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xFA01ULL || *arb_p != 10) return 8;
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 1ULL; r[2] = 12ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xEA01ULL || *arb_p != 9) return 9;
+
+    /* WaitIfEqual: 9 != 8 -> 0xFA01; 9 == 9 -> timeout 0xEA01 */
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 2ULL; r[2] = 8ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xFA01ULL) return 10;
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 2ULL; r[2] = 9ULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_FOR_ADDRESS, r) != 0xEA01ULL) return 11;
+
+    /* 2. SVC 0x35 SignalToAddress validation + 0-waiter transitions */
+    memset(r, 0, sizeof(r)); r[0] = arb_va + 1ULL; r[1] = 0ULL; r[2] = 0ULL; r[3] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_SIGNAL_TO_ADDRESS, r) != 0xE601ULL) return 12;
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 9ULL; r[2] = 0ULL; r[3] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_SIGNAL_TO_ADDRESS, r) != 0xE401ULL) return 13;
+
+    /* SignalAndIncrementIfEqual: mismatch -> 0xFA01; match -> value + 1 */
+    *arb_p = 1;
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 1ULL; r[2] = 2ULL; r[3] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_SIGNAL_TO_ADDRESS, r) != 0xFA01ULL || *arb_p != 1) return 14;
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 1ULL; r[2] = 1ULL; r[3] = (uint64_t)-1LL;
+    if (hle_svc_dispatch(HLE_SVC_SIGNAL_TO_ADDRESS, r) != 0ULL || *arb_p != 2) return 15;
+
+    /* SignalAndModifyByWaitingCountIfEqual with 0 waiters: 1 -> 2 */
+    *arb_p = 1;
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 2ULL; r[2] = 1ULL; r[3] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_SIGNAL_TO_ADDRESS, r) != 0ULL || *arb_p != 2) return 16;
+
+    /* 3. Multi-threaded WaitForAddress + SignalAndModifyByWaitingCountIfEqual (2 waiters, count=1) */
+    *arb_p = 1;
+    WaitTask t1 = { arb_va, 2u, 1, -1LL, 0, 999ULL };
+    WaitTask t2 = { arb_va, 2u, 1, -1LL, 0, 999ULL };
+    pthread_t p1, p2;
+    if (pthread_create(&p1, NULL, wait_worker, &t1) != 0) return 17;
+    if (pthread_create(&p2, NULL, wait_worker, &t2) != 0) return 18;
+    wait_until_entering(&t1);
+    wait_until_entering(&t2);
+
+    /* Wake 1 of 2 -> *arb_p stays 1 */
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 2ULL; r[2] = 1ULL; r[3] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_SIGNAL_TO_ADDRESS, r) != 0ULL || *arb_p != 1) return 19;
+    /* Wake remaining 1 -> *arb_p becomes 0 */
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 2ULL; r[2] = 1ULL; r[3] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_SIGNAL_TO_ADDRESS, r) != 0ULL || *arb_p != 0) return 20;
+    pthread_join(p1, NULL);
+    pthread_join(p2, NULL);
+    if (t1.rc != 0ULL || t2.rc != 0ULL) return 21;
+
+    /* Broadcast (count = -1) with Signal (type = 0) wakes all without touching *arb_p */
+    *arb_p = 7;
+    WaitTask t3 = { arb_va, 2u, 7, -1LL, 0, 999ULL };
+    WaitTask t4 = { arb_va, 2u, 7, -1LL, 0, 999ULL };
+    if (pthread_create(&p1, NULL, wait_worker, &t3) != 0) return 22;
+    if (pthread_create(&p2, NULL, wait_worker, &t4) != 0) return 23;
+    wait_until_entering(&t3);
+    wait_until_entering(&t4);
+    memset(r, 0, sizeof(r)); r[0] = arb_va; r[1] = 0ULL; r[2] = 0ULL; r[3] = (uint64_t)-1LL;
+    if (hle_svc_dispatch(HLE_SVC_SIGNAL_TO_ADDRESS, r) != 0ULL || *arb_p != 7) return 24;
+    pthread_join(p1, NULL);
+    pthread_join(p2, NULL);
+    if (t3.rc != 0ULL || t4.rc != 0ULL) return 25;
+
+    /* 4. SVC 0x15 / 0x51 / 0x52 TransferMemory */
+    uint64_t tmem_src = HLE_GUEST_STACK_BASE + 0x10000ULL;
+    uint64_t tmem_dst = 0x14000000ULL;
+    uint64_t tmem_sz = 0x4000ULL;
+    put_u32(arena + tmem_src, 0x11223344u);
+    memset(r, 0, sizeof(r)); r[1] = tmem_src; r[2] = tmem_sz; r[3] = 3ULL;
+    if (hle_svc_dispatch(HLE_SVC_CREATE_TRANSFER_MEMORY, r) != 0ULL) return 26;
+    uint32_t th = (uint32_t)r[1];
+    memset(r, 0, sizeof(r)); r[0] = th; r[1] = tmem_dst; r[2] = tmem_sz; r[3] = 3ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_TRANSFER_MEMORY, r) != 0ULL) return 27;
+    if (get_u32(arena + tmem_dst) != 0x11223344u) return 28;
+    put_u32(arena + tmem_dst + 4u, 0xAABBCCDDu);
+    memset(r, 0, sizeof(r)); r[0] = th; r[1] = tmem_dst; r[2] = tmem_sz;
+    if (hle_svc_dispatch(HLE_SVC_UNMAP_TRANSFER_MEMORY, r) != 0ULL) return 29;
+    if (get_u32(arena + tmem_src + 4u) != 0xAABBCCDDu) return 30;
+    memset(r, 0, sizeof(r)); r[0] = th;
+    (void)hle_svc_dispatch(HLE_SVC_CLOSE_HANDLE, r);
+
+    /* 5. IAudioController cmds 1 & 2 return 1.0f */
+    uint8_t tls[256];
+    for (uint32_t cmd = 1u; cmd <= 2u; cmd++) {
+        memset(tls, 0, sizeof(tls));
+        put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+        put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, cmd);
+        if (hle_ipc_handle_cmif(HLE_HANDLE_OE_AUDIO_CTRL, tls, sizeof(tls)) != 0) return 31;
+        float vol = 0.0f;
+        memcpy(&vol, tls + 32, 4);
+        if (vol != 1.0f) return 32;
+    }
+
+    /* 6. HID SHM map self-copy fix + single style bit on slot 0 */
+    uint64_t hid_va = 0x15000000ULL;
+    memset(r, 0, sizeof(r)); r[0] = HLE_HANDLE_HID_SHM; r[1] = hid_va; r[2] = HLE_HID_SHMEM_SIZE; r[3] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_SHARED_MEMORY, r) != 0ULL) return 33;
+    if (get_u32(arena + hid_va + 0x9A00u) != 1u) return 34;
+    if (get_u32(arena + hid_va + 0x9A00u + 8u * 0x5000u) != 2u) return 35;
+    memset(r, 0, sizeof(r)); r[0] = HLE_HANDLE_HID_SHM; r[1] = hid_va; r[2] = HLE_HID_SHMEM_SIZE;
+    if (hle_svc_dispatch(HLE_SVC_UNMAP_SHARED_MEMORY, r) != 0ULL) return 36;
+
+    /* 7. mm:u & HLE_HANDLE_STUB_SVC */
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 0x11u); put_u32(tls + 4, 2u); memcpy(tls + 8, "mm:u\0\0\0\0", 8);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_SM, tls, sizeof(tls)) != 0) return 37;
+    if (get_u32(tls + 12) != HLE_HANDLE_MM) return 38;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 0x11u); put_u32(tls + 4, 2u); memcpy(tls + 8, "foo:bar\0", 8);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_SM, tls, sizeof(tls)) != 0) return 39;
+    if (get_u32(tls + 12) != HLE_HANDLE_STUB_SVC) return 40;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 4u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_MM, tls, sizeof(tls)) != 0) return 41;
+    if (get_u32(tls + 32) != 1u) return 42;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 7u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_MM, tls, sizeof(tls)) != 0) return 43;
+    if (get_u32(tls + 32) != 0u) return 44;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 10u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 1u);
+    memcpy(tls + 32, "hid\0\0\0\0\0", 8);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_STUB_SVC, tls, sizeof(tls)) != 0) return 45;
+    if (get_u32(tls + 12) != 0u || get_u64(tls + 24) != 0ULL) return 46;
+
+    munmap(arena, (size_t)arena_sz);
+    printf("KERNEL_SYNC_SVC_OK\n");
+    return 0;
+}
+"""
+
+
+def _find_msvc_vcvars():
+    candidates = [
+        Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"),
+        Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"),
+        Path(r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"),
+        Path(r"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"),
+    ]
+    for p in candidates:
+        if p.exists():
+            return p
+    return None
+
+
+class TestKernelSyncAndSvc(unittest.TestCase):
+    def test_kernel_sync_transfer_audio_hid_mm_unit(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_kernel_sync.c"
+            c_file.write_text(C_HARNESS, encoding="utf-8")
+
+            if sys.platform == "win32":
+                vcvars = _find_msvc_vcvars()
+                if not vcvars and not shutil.which("cl"):
+                    self.skipTest("MSVC cl.exe not available on Windows")
+                inc_dir = tdp / "win_inc"
+                (inc_dir / "sys").mkdir(parents=True)
+                (inc_dir / "win_posix_shim.h").write_text(WIN_SHIM_H, encoding="utf-8")
+                (inc_dir / "pthread.h").write_text(WIN_PTHREAD_H, encoding="utf-8")
+                (inc_dir / "sys" / "mman.h").write_text(WIN_MMAN_H, encoding="utf-8")
+                (inc_dir / "unistd.h").write_text(WIN_UNISTD_H, encoding="utf-8")
+                exe_file = tdp / "test_kernel_sync.exe"
+                srcs = " ".join(f'"{s}"' for s in [str(c_file), *OWNED_HLE_SRCS])
+                cl_cmd = (
+                    f'cl /nologo /std:c11 /O2 /W3 /TC /FI"{inc_dir / "win_posix_shim.h"}" '
+                    f'/I"{inc_dir}" /I"{RUNNER_DIR / "include"}" /I"{RUNNER_DIR / "deck_hw"}" '
+                    f'/I"{RUNNER_DIR / "src"}" {srcs} /Fe:"{exe_file}"'
+                )
+                if vcvars:
+                    bat_file = tdp / "build.bat"
+                    bat_file.write_text(f'@echo off\r\ncd /d "{tdp}"\r\ncall "{vcvars}" >nul\r\nif errorlevel 1 exit /b 1\r\n{cl_cmd}\r\n', encoding="utf-8")
+                    subprocess.check_call(["cmd", "/c", str(bat_file)])
+                else:
+                    subprocess.check_call(["cmd", "/c", cl_cmd], cwd=str(tdp))
+                out = subprocess.check_output([str(exe_file)], text=True).strip()
+            else:
+                cc = shutil.which("gcc") or shutil.which("cc")
+                if not cc:
+                    self.skipTest("No C compiler available")
+                bin_file = tdp / "test_kernel_sync"
+                subprocess.check_call([
+                    cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *OWNED_HLE_SRCS,
+                    "-o", str(bin_file),
+                ])
+                out = subprocess.check_output([str(bin_file)], text=True).strip()
+
+            self.assertIn("KERNEL_SYNC_SVC_OK", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

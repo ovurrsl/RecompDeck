@@ -137,8 +137,16 @@ int hle_svc_am_dispatch(HleCmifCtx *ctx) {
         return 1;
     }
 
-    if (handle == HLE_HANDLE_OE_AUDIO_CTRL ||
-        handle == HLE_HANDLE_OE_DISPLAY_CTRL ||
+    if (handle == HLE_HANDLE_OE_AUDIO_CTRL) {
+        if (cmd_id == 1u || cmd_id == 2u) {
+            float vol = 1.0f;
+            memcpy(payload, &vol, 4);
+            *ctx->payload_sz = 4u;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_OE_DISPLAY_CTRL ||
         handle == HLE_HANDLE_OE_PROCESS_WIND ||
         handle == HLE_HANDLE_OE_LIB_CREATOR ||
         handle == HLE_HANDLE_OE_DEBUG_FUNCS) {
