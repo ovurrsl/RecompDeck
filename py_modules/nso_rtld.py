@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 DYN_RELATIVE = 0x101
 DYN_IMPORT_DATA = 0x401
@@ -363,3 +363,245 @@ def discover_extra_starts(
                 starts.add(module_base + v)
     starts.update(_plt_stub_starts(text, import_slots, module_base, text_mem_offset))
     return sorted(starts)
+
+
+DT_NULL = 0
+DT_PLTRELSZ = 2
+DT_HASH = 4
+DT_STRTAB = 5
+DT_SYMTAB = 6
+DT_RELA = 7
+DT_RELASZ = 8
+DT_STRSZ = 10
+DT_INIT = 12
+DT_JMPREL = 23
+DT_INIT_ARRAY = 25
+DT_INIT_ARRAYSZ = 27
+DT_RELRSZ = 35
+DT_RELR = 36
+DT_RELRENT = 37
+
+R_AARCH64_ABS64 = 257
+R_AARCH64_GLOB_DAT = 1025
+R_AARCH64_JUMP_SLOT = 1026
+R_AARCH64_RELATIVE = 1027
+
+_ELF_RELA = struct.Struct("<QQq")
+
+
+@dataclass
+class Mod0ElfRelocInfo:
+    """Authoritative ELF relocation and symbol metadata decoded via MOD0/.dynamic."""
+
+    base: int
+    dyn_tags: Dict[int, int] = field(default_factory=dict)
+    syms: List[DynSym] = field(default_factory=list)
+    relr_slots: List[int] = field(default_factory=list)
+    rela_entries: List[Tuple[int, int, int, int]] = field(default_factory=list)
+    init_pc: int = 0
+    init_array: Tuple[int, int] = (0, 0)
+
+
+def decode_elf_relr(image: bytes, relr_off: int, relr_size: int) -> List[int]:
+    """Decode ELF64 SHT_RELR relative relocation bitmaps into module offsets."""
+    if relr_off < 0 or relr_size <= 0 or relr_off + relr_size > len(image):
+        return []
+    slots: List[int] = []
+    where = 0
+    limit = relr_off + (relr_size & ~7)
+    for off in range(relr_off, limit, 8):
+        (entry,) = struct.unpack_from("<Q", image, off)
+        if (entry & 1) == 0:
+            where = entry
+            slots.append(where)
+            where += 8
+        else:
+            bits = entry >> 1
+            for bit in range(63):
+                if (bits >> bit) & 1:
+                    slots.append(where + bit * 8)
+            where += 63 * 8
+    return slots
+
+
+def _reconstruct_module_image(
+    text: bytes,
+    rodata: bytes,
+    data: bytes,
+    rodata_mem_offset: int,
+    data_mem_offset: int,
+) -> bytes:
+    max_end = max(len(text), rodata_mem_offset + len(rodata), data_mem_offset + len(data))
+    img = bytearray(max_end)
+    img[0 : len(text)] = text
+    if rodata:
+        img[rodata_mem_offset : rodata_mem_offset + len(rodata)] = rodata
+    if data:
+        img[data_mem_offset : data_mem_offset + len(data)] = data
+    return bytes(img)
+
+
+def _decode_dyn_tags(img: bytes, dyn_off: int) -> Dict[int, int]:
+    tags: Dict[int, int] = {}
+    off = dyn_off
+    while off >= 0 and off + 16 <= len(img):
+        tag, val = struct.unpack_from("<qQ", img, off)
+        off += 16
+        if tag == DT_NULL:
+            break
+        tags[tag] = val
+    return tags
+
+
+def _decode_dynsyms(img: bytes, tags: Dict[int, int]) -> List[DynSym]:
+    sym_off = tags.get(DT_SYMTAB, 0)
+    str_off = tags.get(DT_STRTAB, 0)
+    str_sz = tags.get(DT_STRSZ, 0)
+    if sym_off <= 0 or sym_off >= len(img) or str_off <= 0 or str_off >= len(img):
+        return []
+    str_end = min(len(img), str_off + max(0, str_sz))
+
+    if str_off > sym_off:
+        nsym = (str_off - sym_off) // _DYN_SYM.size
+    else:
+        hash_off = tags.get(DT_HASH, 0)
+        if hash_off > 0 and hash_off + 8 <= len(img):
+            _nbucket, nsym = struct.unpack_from("<II", img, hash_off)
+        else:
+            nsym = 0
+    nsym = min(nsym, (len(img) - sym_off) // _DYN_SYM.size)
+
+    syms: List[DynSym] = []
+    for k in range(nsym):
+        noff, info, other, shndx, val, size = _DYN_SYM.unpack_from(img, sym_off + k * _DYN_SYM.size)
+        s_start = str_off + noff
+        if 0 <= s_start < str_end:
+            nul = img.find(b"\x00", s_start, str_end)
+            name = img[s_start : (nul if nul != -1 else str_end)].decode("utf-8", "replace")
+        else:
+            name = ""
+        syms.append(DynSym(name=name, value=val, size=size, info=info, other=other, shndx=shndx))
+    return syms
+
+
+def parse_mod0_elf_info(
+    text: bytes,
+    rodata: bytes,
+    data: bytes,
+    rodata_mem_offset: int,
+    data_mem_offset: int,
+    base: int = 0,
+) -> Mod0ElfRelocInfo:
+    """Parse exact MOD0 -> .dynamic relocations and symbols for one NSO module."""
+    img = _reconstruct_module_image(text, rodata, data, rodata_mem_offset, data_mem_offset)
+    if len(img) < 8:
+        raise ValueError("Module image too small for MOD0 header")
+    (mod0_off,) = struct.unpack_from("<I", img, 4)
+    if mod0_off + 8 > len(img) or img[mod0_off : mod0_off + 4] != b"MOD0":
+        raise ValueError(f"Invalid MOD0 header at 0x{mod0_off:X}")
+    (dyn_rel,) = struct.unpack_from("<i", img, mod0_off + 4)
+    dyn_off = mod0_off + dyn_rel
+    tags = _decode_dyn_tags(img, dyn_off)
+    syms = _decode_dynsyms(img, tags)
+
+    relr_slots = (
+        decode_elf_relr(img, tags[DT_RELR], tags.get(DT_RELRSZ, 0))
+        if DT_RELR in tags
+        else []
+    )
+
+    rela_entries: List[Tuple[int, int, int, int]] = []
+    for table_tag, size_tag in ((DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)):
+        r_off = tags.get(table_tag, 0)
+        r_sz = tags.get(size_tag, 0)
+        if r_off <= 0 or r_sz <= 0 or r_off + r_sz > len(img):
+            continue
+        limit = r_off + r_sz - (r_sz % _ELF_RELA.size)
+        for pos in range(r_off, limit, _ELF_RELA.size):
+            slot_off, r_info, r_addend = _ELF_RELA.unpack_from(img, pos)
+            rela_entries.append((slot_off, r_info & 0xFFFFFFFF, r_info >> 32, r_addend))
+
+    return Mod0ElfRelocInfo(
+        base=base,
+        dyn_tags=tags,
+        syms=syms,
+        relr_slots=relr_slots,
+        rela_entries=rela_entries,
+        init_pc=tags.get(DT_INIT, 0),
+        init_array=(tags.get(DT_INIT_ARRAY, 0), tags.get(DT_INIT_ARRAYSZ, 0)),
+    )
+
+
+def _sym_runtime_va(mod_base: int, sym: DynSym) -> int:
+    if sym.shndx == 0:
+        return 0
+    if sym.shndx == 0xFFF1:  # SHN_ABS
+        return sym.value
+    return mod_base + sym.value
+
+
+def build_exact_rdpa_patches(modules: Sequence[Mod0ElfRelocInfo]) -> Tuple[bytes, Dict[str, int]]:
+    """Build exact RDPA relocation patch blob across modules in load order."""
+    exports: Dict[str, int] = {}
+    weak_exports: Dict[str, int] = {}
+    for mod in modules:
+        for sym in mod.syms:
+            if not sym.name or sym.shndx == 0:
+                continue
+            bind = sym.info >> 4
+            va = _sym_runtime_va(mod.base, sym)
+            if bind == 1:  # STB_GLOBAL
+                exports.setdefault(sym.name, va)
+            elif bind == 2:  # STB_WEAK
+                weak_exports.setdefault(sym.name, va)
+    for name, va in weak_exports.items():
+        exports.setdefault(name, va)
+
+    records: List[bytes] = []
+    relr_cnt = 0
+    rela_cnt = 0
+    resolved_imports = 0
+    unresolved_strong = 0
+    unresolved_weak = 0
+
+    for mod in modules:
+        for slot_off in mod.relr_slots:
+            records.append(struct.pack("<QQB7x", mod.base + slot_off, mod.base, 1))
+            relr_cnt += 1
+        for r_offset, r_type, sym_idx, r_addend in mod.rela_entries:
+            if r_type == R_AARCH64_RELATIVE:
+                val = (mod.base + r_addend) & 0xFFFFFFFFFFFFFFFF
+            elif r_type in (R_AARCH64_ABS64, R_AARCH64_GLOB_DAT, R_AARCH64_JUMP_SLOT):
+                sym_va = 0
+                if sym_idx != 0 and sym_idx < len(mod.syms):
+                    sym = mod.syms[sym_idx]
+                    bind = sym.info >> 4
+                    if bind == 0:  # STB_LOCAL
+                        sym_va = _sym_runtime_va(mod.base, sym)
+                    elif sym.name in exports:
+                        sym_va = exports[sym.name]
+                        if sym.shndx == 0:
+                            resolved_imports += 1
+                    else:
+                        sym_va = _sym_runtime_va(mod.base, sym)
+                        if sym.shndx == 0:
+                            if bind == 2:
+                                unresolved_weak += 1
+                            else:
+                                unresolved_strong += 1
+                val = (sym_va + r_addend) & 0xFFFFFFFFFFFFFFFF
+            else:
+                continue
+            records.append(struct.pack("<QQB7x", mod.base + r_offset, val, 0))
+            rela_cnt += 1
+
+    blob = b"RDPA" + struct.pack("<I", len(records)) + b"".join(records)
+    stats = {
+        "total": len(records),
+        "relr": relr_cnt,
+        "rela": rela_cnt,
+        "resolved_imports": resolved_imports,
+        "unresolved_strong": unresolved_strong,
+        "unresolved_weak": unresolved_weak,
+    }
+    return blob, stats
