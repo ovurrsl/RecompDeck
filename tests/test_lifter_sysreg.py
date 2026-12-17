@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "py_modules"))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -25,9 +26,13 @@ from a64_lifter import (  # noqa: E402
 )
 from nsp_vfs import lz4_decompress_block  # noqa: E402
 from patch_libgame_overrides import (  # noqa: E402
+    build_redefine_syms_lines,
     build_shard_c_source,
     extract_lifted_fn_definition,
     find_target_pcs_for_module,
+    parse_nm_defined_symbols,
+    patch_override_trampolines,
+    weaken_colliding_objects,
 )
 
 
@@ -693,6 +698,122 @@ int main(void) {{
 """
         res = _compile_and_run_lifted_c(harness)
         self.assertEqual(res.returncode, 0)
+
+
+class OverrideTrampolinePatchTests(unittest.TestCase):
+    @staticmethod
+    def _build_minimal_elf64_so(vaddr: int = 0x1000, file_off: int = 0x100, payload_size: int = 0x400) -> bytearray:
+        """Build a minimal 64-bit ELF with one PT_LOAD segment at `file_off` -> `vaddr`."""
+        buf = bytearray(file_off + payload_size)
+        # ELF64 header (64 bytes): ET_DYN=3, EM_X86_64=62, e_phoff=64, e_phentsize=56, e_phnum=1
+        buf[0:16] = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+        struct.pack_into("<HHIQQQIHHHHHH", buf, 16, 3, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+        # PT_LOAD (56 bytes at offset 64): p_type=1, p_flags=5 (RX), p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align
+        struct.pack_into("<IIQQQQQQ", buf, 64, 1, 5, file_off, vaddr, vaddr, payload_size, payload_size, 0x1000)
+        return buf
+
+    def test_redefine_syms_list_and_weaken_colliding_objects(self):
+        lines = build_redefine_syms_lines(["recomp_call_pc", "recomp_fn_720049BB90"], 80)
+        self.assertEqual(
+            lines,
+            [
+                "recomp_call_pc __recomp_old_80_recomp_call_pc",
+                "recomp_fn_720049BB90 __recomp_old_80_recomp_fn_720049BB90",
+            ],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            c0 = td_path / "chunk_000.o"
+            c1 = td_path / "chunk_001.o"
+            c0.write_bytes(b"obj0")
+            c1.write_bytes(b"obj1")
+            weak_dir = td_path / "weak"
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch("patch_libgame_overrides.subprocess.run", side_effect=fake_run):
+                out_objs, renamed = weaken_colliding_objects(
+                    [c0, c1],
+                    {c0: {"keep_fn"}, c1: {"recomp_fn_720049BB90", "recomp_call_pc"}},
+                    {"recomp_fn_720049BB90"},
+                    weak_dir,
+                    objcopy_bin="objcopy",
+                )
+            self.assertEqual(renamed, 1)
+            self.assertEqual(out_objs, [c0, weak_dir / "chunk_001.o"])
+            redef_txt = (weak_dir / "chunk_001.redefine.txt").read_text(encoding="utf-8")
+            self.assertEqual(redef_txt, "recomp_fn_720049BB90 __recomp_old_1_recomp_fn_720049BB90\n")
+            self.assertEqual(
+                calls,
+                [["objcopy", f"--redefine-syms={weak_dir / 'chunk_001.redefine.txt'}", str(weak_dir / "chunk_001.o")]],
+            )
+
+    def test_parse_nm_defined_symbols_with_and_without_sizes(self):
+        nm_out = "\n".join([
+            "000000007f985000 00000000000003c4 T __recomp_old_80_recomp_fn_720049BB90",
+            "0000000092b764d0 T recomp_fn_720049BB90",
+            "0000000000001050 0000000000000004 t __recomp_old_1_tiny_fn",
+            "                 U external_sym",
+            "bad line with too many columns here 1 2",
+        ])
+        parsed = parse_nm_defined_symbols(nm_out)
+        self.assertEqual(parsed["__recomp_old_80_recomp_fn_720049BB90"], (0x7F985000, 0x3C4, "T"))
+        self.assertEqual(parsed["recomp_fn_720049BB90"], (0x92B764D0, None, "T"))
+        self.assertEqual(parsed["__recomp_old_1_tiny_fn"], (0x1050, 4, "t"))
+        self.assertNotIn("external_sym", parsed)
+
+    def test_patch_override_trampolines_elf_pt_load_and_bounds(self):
+        vaddr = 0x1000
+        file_off = 0x100
+        with tempfile.TemporaryDirectory() as td:
+            so_path = Path(td) / "test.so"
+            elf = self._build_minimal_elf64_so(vaddr=vaddr, file_off=file_off, payload_size=0x400)
+            # Fill function slots with sentinel prologues
+            elf[file_off + 0x20 : file_off + 0x28] = b"\x55\x48\x89\xe5\x90\x90\x90\xc3"  # old_pos @ 0x1020
+            elf[file_off + 0x60 : file_off + 0x64] = b"\x55\x90\x90\xc3"                  # tiny @ 0x1060 (size=4)
+            elf[file_off + 0x200 : file_off + 0x208] = b"\x55\x48\x89\xe5\x90\x90\x90\xc3"  # old_neg @ 0x1200
+            so_path.write_bytes(elf)
+
+            nm_stdout = "\n".join([
+                "0000000000001020 0000000000000010 T __recomp_old_0_recomp_fn_720049BB90",
+                "0000000000001300 0000000000000020 T recomp_fn_720049BB90",
+                "0000000000001060 0000000000000004 T __recomp_old_1_tiny_fn",
+                "0000000000001340 T tiny_fn",
+                "0000000000001200 T __recomp_old_2_recomp_call_pc",
+                "0000000000001080 T recomp_call_pc",
+            ])
+            fake_nm = subprocess.CompletedProcess(["nm"], 0, stdout=nm_stdout, stderr="")
+            with mock.patch("patch_libgame_overrides.subprocess.run", return_value=fake_nm):
+                patched = patch_override_trampolines(so_path, nm_bin="nm")
+
+            self.assertEqual(
+                patched,
+                ["__recomp_old_0_recomp_fn_720049BB90", "__recomp_old_2_recomp_call_pc"],
+            )
+            updated = so_path.read_bytes()
+            # Positive jump: 0x1020 -> 0x1300 (delta = 0x1300 - 0x1025 = 0x2DB)
+            self.assertEqual(updated[file_off + 0x20 : file_off + 0x25], b"\xe9" + struct.pack("<i", 0x1300 - 0x1025))
+            # Negative jump (no size in nm): 0x1200 -> 0x1080 (delta = 0x1080 - 0x1205 = -0x185)
+            self.assertEqual(updated[file_off + 0x200 : file_off + 0x205], b"\xe9" + struct.pack("<i", 0x1080 - 0x1205))
+            # Tiny (< 5 bytes) symbol must stay untouched
+            self.assertEqual(updated[file_off + 0x60 : file_off + 0x64], b"\x55\x90\x90\xc3")
+
+            # Out-of-range int32 jump must raise ValueError
+            bad_nm = subprocess.CompletedProcess(
+                ["nm"],
+                0,
+                stdout="\n".join([
+                    "0000000000001020 0000000000000010 T __recomp_old_0_far_fn",
+                    "0000000100001020 0000000000000010 T far_fn",
+                ]),
+                stderr="",
+            )
+            with mock.patch("patch_libgame_overrides.subprocess.run", return_value=bad_nm):
+                with self.assertRaises(ValueError):
+                    patch_override_trampolines(so_path, nm_bin="nm")
 
 
 if __name__ == "__main__":
