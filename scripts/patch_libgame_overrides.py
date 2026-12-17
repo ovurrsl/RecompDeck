@@ -29,6 +29,7 @@ from a64_lifter import (  # noqa: E402
     GUEST_TLS_BASE,
     UNRESOLVED_PC_TRAP_C,
     find_bitops_functions,
+    find_fpsimd_functions,
     find_jumptable_targets,
     find_tpidr_functions,
     lift_arm64_text_to_c,
@@ -117,6 +118,9 @@ def find_target_pcs_for_module(
 
     if "bitops" in modes or "extr" in modes:
         targets.update(find_bitops_functions(text, text_base, sorted_starts))
+
+    if "fpsimd" in modes or "fp_simd" in modes:
+        targets.update(find_fpsimd_functions(text, text_base, sorted_starts))
 
     if "jumptable" in modes and rodata:
         jt_map = find_jumptable_targets(text, text_base, rodata, rodata_base)
@@ -515,8 +519,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--output-so", required=True, type=Path, help="Destination patched shared library")
     parser.add_argument(
         "--modes",
-        default="tpidr,jumptable,bitops",
-        help="Comma-separated override modes: tpidr,jumptable,bitops (or extr) (default: tpidr,jumptable,bitops)",
+        default="tpidr,jumptable,bitops,fpsimd",
+        help="Comma-separated override modes: tpidr,jumptable,bitops,fpsimd (default: tpidr,jumptable,bitops,fpsimd)",
     )
     parser.add_argument("--zig", default="/home/deck/zig/zig", help="Path to zig compiler binary")
     parser.add_argument("--nm", default="nm", help="Path to nm binary")
@@ -537,7 +541,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     modes = {m.strip().lower() for m in args.modes.split(",") if m.strip()}
-    unknown = modes - {"tpidr", "jumptable", "bitops", "extr"}
+    unknown = modes - {"tpidr", "jumptable", "bitops", "extr", "fpsimd", "fp_simd"}
     if unknown:
         raise SystemExit(f"Unknown --modes values: {sorted(unknown)}")
 
