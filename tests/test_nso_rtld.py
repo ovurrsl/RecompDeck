@@ -8,11 +8,29 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "py_modules"))
 
 from nso_rtld import (  # noqa: E402
+    DT_INIT,
+    DT_JMPREL,
+    DT_NULL,
+    DT_PLTRELSZ,
+    DT_RELA,
+    DT_RELASZ,
+    DT_RELR,
+    DT_RELRSZ,
+    DT_STRSZ,
+    DT_STRTAB,
+    DT_SYMTAB,
     DYN_IMPORT_DATA,
     DYN_IMPORT_FUNC,
     DYN_RELATIVE,
+    R_AARCH64_ABS64,
+    R_AARCH64_GLOB_DAT,
+    R_AARCH64_JUMP_SLOT,
+    R_AARCH64_RELATIVE,
+    build_exact_rdpa_patches,
+    decode_elf_relr,
     discover_extra_starts,
     parse_dynamic_entries,
+    parse_mod0_elf_info,
     parse_module_rtld,
 )
 
@@ -142,6 +160,117 @@ class TestMergeLifted(unittest.TestCase):
         hosts = [h for h, _ in pcmap]
         self.assertEqual(hosts, sorted(hosts))
         self.assertEqual(len(set(hosts)), len(hosts))
+
+
+class Mod0ExactElfRelocTests(unittest.TestCase):
+    def test_decode_elf_relr_base_and_bitmap(self):
+        # Base 0x8000, then odd bitmap (bit0=1, bit2=1 => +0x00 and +0x10 from 0x8008)
+        bitmap = 1 | (1 << 1) | (1 << 3)  # bit 0 of relocations -> 0x8008, bit 2 -> 0x8018
+        blob = struct.pack("<2Q", 0x8000, bitmap)
+        self.assertEqual(decode_elf_relr(blob, 0, len(blob)), [0x8000, 0x8008, 0x8018])
+
+    def _build_mod0_image(self, base: int, sym_specs, relr_words, rela_specs, jmprel_specs):
+        text = bytearray(0x4000)
+        ro = bytearray(0x4000)
+        data = bytearray(0x1000)
+        struct.pack_into("<II", text, 0, 0, 0x4100)
+        ro[0x100:0x104] = b"MOD0"
+        struct.pack_into("<i", ro, 0x104, 0x100)  # dynamic at 0x4200
+
+        dynstr = bytearray(b"\x00")
+        name_offs = []
+        for nm, _, _, _ in sym_specs:
+            name_offs.append(len(dynstr))
+            dynstr.extend(nm.encode("ascii") + b"\x00")
+
+        sym_off = 0x4400
+        for idx, (_nm, info, shndx, val) in enumerate(sym_specs):
+            struct.pack_into("<IBBHQQ", ro, (sym_off - 0x4000) + idx * 24, name_offs[idx], info, 0, shndx, val, 0)
+        str_off = sym_off + len(sym_specs) * 24
+        ro[str_off - 0x4000 : str_off - 0x4000 + len(dynstr)] = dynstr
+
+        relr_off = 0x4800
+        for i, w in enumerate(relr_words):
+            struct.pack_into("<Q", ro, (relr_off - 0x4000) + i * 8, w)
+        rela_off = 0x4900
+        for i, (r_off, r_type, sidx, addend) in enumerate(rela_specs):
+            struct.pack_into("<QQq", ro, (rela_off - 0x4000) + i * 24, r_off, (sidx << 32) | r_type, addend)
+        jmp_off = 0x4A00
+        for i, (r_off, r_type, sidx, addend) in enumerate(jmprel_specs):
+            struct.pack_into("<QQq", ro, (jmp_off - 0x4000) + i * 24, r_off, (sidx << 32) | r_type, addend)
+
+        tags = [
+            (DT_SYMTAB, sym_off),
+            (DT_STRTAB, str_off),
+            (DT_STRSZ, len(dynstr)),
+            (DT_RELR, relr_off),
+            (DT_RELRSZ, len(relr_words) * 8),
+            (DT_RELA, rela_off),
+            (DT_RELASZ, len(rela_specs) * 24),
+            (DT_JMPREL, jmp_off),
+            (DT_PLTRELSZ, len(jmprel_specs) * 24),
+            (DT_INIT, 0x20),
+            (DT_NULL, 0),
+        ]
+        for i, (t, v) in enumerate(tags):
+            struct.pack_into("<qQ", ro, 0x200 + i * 16, t, v)
+
+        return parse_mod0_elf_info(bytes(text), bytes(ro), bytes(data), 0x4000, 0x8000, base=base)
+
+    def test_cross_module_exact_rdpa_strong_over_weak_and_mutex_clean(self):
+        # Module 0 (main @ 0x7100000000): weak export foo@0x1100, imports strong_bar & missing_weak
+        m0 = self._build_mod0_image(
+            base=0x7100000000,
+            sym_specs=[
+                ("", 0, 0, 0),
+                ("foo", (2 << 4) | 2, 1, 0x1100),       # STB_WEAK defined
+                ("strong_bar", (1 << 4) | 1, 0, 0),    # STB_GLOBAL undef import
+                ("missing_weak", (2 << 4) | 2, 0, 0),  # STB_WEAK undef
+            ],
+            relr_words=[0x8010],
+            rela_specs=[
+                (0x8020, R_AARCH64_GLOB_DAT, 2, 8),
+                (0x8028, R_AARCH64_RELATIVE, 0, 0x1234),
+            ],
+            jmprel_specs=[
+                (0x8030, R_AARCH64_JUMP_SLOT, 3, 0),
+                (0x8038, R_AARCH64_ABS64, 1, 0),
+            ],
+        )
+        # Module 1 (sdk @ 0x7200000000): strong export foo@0x2200 and strong_bar@0x8400
+        m1 = self._build_mod0_image(
+            base=0x7200000000,
+            sym_specs=[
+                ("", 0, 0, 0),
+                ("foo", (1 << 4) | 2, 1, 0x2200),
+                ("strong_bar", (1 << 4) | 1, 2, 0x8400),
+            ],
+            relr_words=[0x8040],
+            rela_specs=[],
+            jmprel_specs=[],
+        )
+        blob, stats = build_exact_rdpa_patches([m0, m1])
+        self.assertEqual(blob[:4], b"RDPA")
+        cnt, = struct.unpack_from("<I", blob, 4)
+        self.assertEqual(cnt, 6)
+        self.assertEqual(stats["unresolved_strong"], 0)
+        self.assertEqual(stats["unresolved_weak"], 1)
+        self.assertEqual(stats["resolved_imports"], 1)
+
+        recs = {
+            va: (val, mode)
+            for va, val, mode in (
+                struct.unpack_from("<QQB", blob, 8 + i * 24) for i in range(cnt)
+            )
+        }
+        self.assertEqual(recs[0x7100008010], (0x7100000000, 1))
+        self.assertEqual(recs[0x7200008040], (0x7200000000, 1))
+        self.assertEqual(recs[0x7100008020], (0x7200008408, 0))  # strong_bar + addend 8
+        self.assertEqual(recs[0x7100008028], (0x7100001234, 0))  # R_AARCH64_RELATIVE
+        self.assertEqual(recs[0x7100008030], (0, 0))             # missing weak -> 0
+        self.assertEqual(recs[0x7100008038], (0x7200002200, 0))  # strong foo overrides weak foo
+        # Unrelated memory/mutex slot not in ELF tables must never be touched
+        self.assertNotIn(0x7200B85028, recs)
 
 
 if __name__ == "__main__":
