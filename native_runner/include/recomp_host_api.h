@@ -42,6 +42,10 @@ typedef struct RecompHostAPI_v1 {
        calls it on indirect branches with the full X0-X30 register file;
        sp/pc == 0 means "keep the previously snapshotted value". */
     void (*snapshot_regs)(const uint64_t *x0_x30, uint64_t sp, uint64_t pc);
+
+    /* Per-thread guest TLS (TPIDRRO_EL0) VA accessor (trailing v1-compatible
+       extension; callers guard with struct_size and fall back to 0x6FFE0000). */
+    uint64_t (*get_tpidrro_el0)(void);
 } RecompHostAPI_v1;
 
 /*

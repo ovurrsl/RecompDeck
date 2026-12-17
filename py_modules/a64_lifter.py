@@ -179,8 +179,14 @@ def decode_a64_instruction(
         if rt == 31:
             return "/* mrs xzr */"
         sreg = (insn >> 5) & 0x7FFF
-        if sreg in (0x5E82, 0x5E83):  # TPIDR_EL0 / TPIDRRO_EL0
-            return f"x[{rt}] = 0x{GUEST_TLS_BASE:X}ULL;"
+        if sreg == 0x5E83:  # TPIDRRO_EL0 (per-thread kernel TLS page VA)
+            return (
+                f"x[{rt}] = (api && api->struct_size >= (uint32_t)(offsetof(RecompHostAPI_v1, get_tpidrro_el0) + "
+                f"sizeof(api->get_tpidrro_el0)) && api->get_tpidrro_el0) "
+                f"? api->get_tpidrro_el0() : 0x{GUEST_TLS_BASE:X}ULL;"
+            )
+        if sreg == 0x5E82:  # TPIDR_EL0 (per-thread writable user TLS)
+            return f"x[{rt}] = recomp_tpidr_el0;"
         if sreg == 0x5F00:  # CNTFRQ_EL0 (19.2 MHz, matches counter scaling below)
             return f"x[{rt}] = 19200000ULL;"
         # NOTE: the emitted block declares clock_gettime(int, void*) locally.
@@ -206,6 +212,9 @@ def decode_a64_instruction(
             src = "0ULL" if rt == 31 else f"x[{rt}]"
             return (f"fl_n = (int)(({src} >> 31) & 1ULL); fl_z = (int)(({src} >> 30) & 1ULL); "
                     f"fl_c = (int)(({src} >> 29) & 1ULL); fl_v = (int)(({src} >> 28) & 1ULL);")
+        if sreg == 0x5E82:  # MSR TPIDR_EL0, Rt
+            src = "0ULL" if rt == 31 else f"x[{rt}]"
+            return f"recomp_tpidr_el0 = {src};"
         return "/* msr/hint no-op */"
 
     # --- Control Flow ---
@@ -2281,11 +2290,12 @@ def lift_arm64_text_to_c(
                "  (void)fl_n; (void)fl_z; (void)fl_c; (void)fl_v;"] if reads_flags else []),
         ]
         lines.insert(0, "extern __thread recomp_vreg_t recomp_v[32];")
-        lines.insert(0, "extern __thread uint64_t recomp_xaddr, recomp_xval;")
+        lines.insert(0, "extern __thread uint64_t recomp_xaddr, recomp_xval, recomp_tpidr_el0;")
         lines.insert(0, (
             "#ifndef RECOMP_VREG_DEFINED\n"
             "#define RECOMP_VREG_DEFINED\n"
             "#include <math.h>\n"
+            "#include <stddef.h>\n"
             "#include <string.h>\n"
             "typedef union __attribute__((aligned(16))) {\n"
             "  uint8_t b[16]; uint16_t h[8]; uint32_t w[4]; uint64_t d[2];\n"
@@ -2308,6 +2318,7 @@ def lift_arm64_text_to_c(
         "#ifndef RECOMP_VREG_DEFINED\n"
         "#define RECOMP_VREG_DEFINED\n"
         "#include <math.h>\n"
+        "#include <stddef.h>\n"
         "#include <string.h>\n"
         "typedef union __attribute__((aligned(16))) {\n"
         "  uint8_t b[16]; uint16_t h[8]; uint32_t w[4]; uint64_t d[2];\n"
@@ -2319,11 +2330,13 @@ def lift_arm64_text_to_c(
     entry_wrapper = (
         vreg_preamble
         + "extern __thread recomp_vreg_t recomp_v[32];\n"
+        + "extern __thread uint64_t recomp_tpidr_el0;\n"
         + f"uint64_t recomp_fn_{entry_pc:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);\n"
         "int recomp_module_entry(const RecompHostAPI_v1 *api) {\n"
         "  if (!api || api->abi_version != RECOMP_HOST_ABI_VERSION_1 || !api->guest_base) return -1;\n"
         "  uint64_t init_x[32] = {0};\n"
         "  memset(recomp_v, 0, sizeof(recomp_v));\n"
+        f"  recomp_tpidr_el0 = 0x{GUEST_TLS_BASE:X}ULL;\n"
         "  uint64_t sp = 0x70200000ULL - 0x100ULL; /* top of guest stack region */\n"
         f"  return (int)recomp_fn_{entry_pc:010X}(api, init_x, sp);\n"
         "}"
@@ -2350,6 +2363,7 @@ def lift_arm64_text_to_c(
         "#ifndef RECOMP_VREG_DEFINED\n"
         "#define RECOMP_VREG_DEFINED\n"
         "#include <math.h>\n"
+        "#include <stddef.h>\n"
         "#include <string.h>\n"
         "typedef union __attribute__((aligned(16))) {\n"
         "  uint8_t b[16]; uint16_t h[8]; uint32_t w[4]; uint64_t d[2];\n"
@@ -2357,7 +2371,7 @@ def lift_arm64_text_to_c(
         "  float f[4]; double df[2];\n"
         "} recomp_vreg_t;\n"
         "#endif\n"
-        "__thread uint64_t recomp_xaddr = ~0ULL, recomp_xval;\n"
+        f"__thread uint64_t recomp_xaddr = ~0ULL, recomp_xval, recomp_tpidr_el0 = 0x{GUEST_TLS_BASE:X}ULL;\n"
         "__thread recomp_vreg_t recomp_v[32];"
     )
     c_funcs.append(dispatch)

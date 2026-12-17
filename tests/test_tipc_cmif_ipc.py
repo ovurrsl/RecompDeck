@@ -19,6 +19,13 @@ from py_modules.nro_loader import find_code_pointers, load_nro
 RUNNER_DIR = ROOT / "native_runner"
 RUNNER = RUNNER_DIR / "deck-recomp-runner"
 INC = RUNNER_DIR / "include"
+HLE_SRCS = [
+    str(RUNNER_DIR / "src" / "hle_kernel.c"),
+    str(RUNNER_DIR / "src" / "hle" / "hle_svc_am.c"),
+    str(RUNNER_DIR / "src" / "hle" / "hle_svc_fs.c"),
+    str(RUNNER_DIR / "src" / "hle" / "hle_svc_sys.c"),
+    str(RUNNER_DIR / "src" / "hle" / "hle_svc_media.c"),
+]
 
 
 class TestTipcAndCmifDomainIpc(unittest.TestCase):
@@ -262,7 +269,7 @@ int main(void) {
                 f"-I{RUNNER_DIR / 'src'}",
                 str(c_file),
                 str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
-                str(RUNNER_DIR / "src" / "hle_kernel.c"),
+                *HLE_SRCS,
                 "-o", str(bin_file),
             ]
             subprocess.check_call(cmd)
@@ -485,7 +492,7 @@ int main(void) {
     if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 16) != 1u) return 9;
     uint32_t appf_obj = read_u32(tls + 48);
 
-    /* 4. CommonStateGetter: GetEventHandle (0) copy handle + ReceiveMessage (1) pops FocusStateChanged(15) then 0x680 + focus (9) + res (60) */
+    /* 4. CommonStateGetter: GetEventHandle (0) copy handle + ReceiveMessage (1) pops FocusStateChanged(15), PerformanceModeChanged(31), then 0x680 */
     prep_domain(tls, sizeof(tls), csg_obj, 0u);
     if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0) return 10;
     if ((read_u32(tls + 4) & (1u << 31)) == 0u) return 11;
@@ -501,6 +508,9 @@ int main(void) {
     prep_domain(tls, sizeof(tls), csg_obj, 1u);
     if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u64(tls + 40) != 0ULL ||
         read_u32(tls + 48) != 15u) return 16;
+    prep_domain(tls, sizeof(tls), csg_obj, 1u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u64(tls + 40) != 0ULL ||
+        read_u32(tls + 48) != 31u) return 159;
     prep_domain(tls, sizeof(tls), csg_obj, 1u);
     if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u64(tls + 40) != 0x680ULL) return 160;
 
@@ -605,7 +615,7 @@ int main(void) {
                 f"-I{RUNNER_DIR / 'src'}",
                 str(c_file),
                 str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
-                str(RUNNER_DIR / "src" / "hle_kernel.c"),
+                *HLE_SRCS,
                 "-o", str(bin_file),
             ]
             subprocess.check_call(cmd)
@@ -680,7 +690,7 @@ int _start(void) {
     if (svc_send_sync(oe_h) != 0 || tls[4] != 1u) return 8;
     u32 appf_obj = tls[12];
 
-    /* GetEventHandle (copy handle @ +12), GetCurrentFocusState (1), ReceiveMessage (15, then 0x680) */
+    /* GetEventHandle (copy handle @ +12), GetCurrentFocusState (1), ReceiveMessage (15, 31, then 0x680) */
     domain_req(tls, csg_obj, 0u);
     if (svc_send_sync(oe_h) != 0 || tls[2] != 2u || tls[3] == 0u || tls[8] != 0x4F434653u) return 9;
 
@@ -689,6 +699,8 @@ int _start(void) {
 
     domain_req(tls, csg_obj, 1u);
     if (svc_send_sync(oe_h) != 0 || tls[10] != 0u || tls[12] != 15u) return 11;
+    domain_req(tls, csg_obj, 1u);
+    if (svc_send_sync(oe_h) != 0 || tls[10] != 0u || tls[12] != 31u) return 109;
     domain_req(tls, csg_obj, 1u);
     if (svc_send_sync(oe_h) != 0 || tls[10] != 0x680u) return 110;
 
@@ -896,7 +908,7 @@ int main(void) {
                 f"-I{RUNNER_DIR / 'src'}",
                 str(c_file),
                 str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
-                str(RUNNER_DIR / "src" / "hle_kernel.c"),
+                *HLE_SRCS,
                 "-o", str(bin_file),
             ]
             subprocess.check_call(cmd)
@@ -1285,9 +1297,212 @@ int main(void) {
                 f"-I{RUNNER_DIR / 'src'}",
                 str(c_file),
                 str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
-                str(RUNNER_DIR / "src" / "hle_kernel.c"),
+                *HLE_SRCS,
                 "-o", str(bin_file),
             ]
             subprocess.check_call(cmd)
             out = subprocess.check_output([str(bin_file)], text=True).strip()
             self.assertIn("SVC_GET_INFO_OK", out)
+
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck runtime test only")
+    def test_modular_hle_services_and_worker_tls_isolation_unit(self):
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "recomp_host_api.h"
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+    { HLE_GUEST_TLS_BASE, 0x20000ULL },
+};
+const size_t GUEST_WINDOWS_COUNT = 2;
+
+static uint8_t *g_arena = NULL;
+static volatile uint64_t g_worker_tls_seen = 0;
+
+static uint64_t worker_entry(const void *api_ptr, uint64_t *caller_x, uint64_t sp) {
+    (void)caller_x;
+    (void)sp;
+    const RecompHostAPI_v1 *api = (const RecompHostAPI_v1 *)api_ptr;
+    uint64_t tls_va = api->get_tpidrro_el0 ? api->get_tpidrro_el0() : 0ULL;
+    g_worker_tls_seen = tls_va;
+    if (tls_va == 0ULL || tls_va == HLE_GUEST_TLS_BASE) return 1;
+
+    uint8_t *tls = g_arena + tls_va;
+    memset(tls, 0, 0x100u);
+    uint32_t h0 = 4u, h1 = 8u, sfci = 0x49434653u, cmd = 0u;
+    memcpy(tls + 0, &h0, 4);
+    memcpy(tls + 4, &h1, 4);
+    memcpy(tls + 16, &sfci, 4);
+    memcpy(tls + 24, &cmd, 4);
+
+    uint64_t r[8] = { HLE_HANDLE_ACC, 0, 0, 0, 0, 0, 0, 0 };
+    if (hle_svc_dispatch(HLE_SVC_SEND_SYNC_REQUEST, r) != 0ULL) return 2;
+    return 0;
+}
+
+static hle_guest_fn_t test_lookup(uint64_t pc) {
+    return (pc == 0x7200148470ULL) ? worker_entry : NULL;
+}
+
+int main(void) {
+    uint64_t arena_sz = HLE_GUEST_STACK_BASE + HLE_GUEST_STACK_REGION_SIZE + 0x10000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (arena == MAP_FAILED) return 90;
+    for (size_t i = 0; i < GUEST_WINDOWS_COUNT; i++) {
+        if (mprotect(arena + GUEST_WINDOWS[i].base, GUEST_WINDOWS[i].size,
+                     PROT_READ | PROT_WRITE) != 0) return 91;
+    }
+    g_arena = arena;
+    hle_kernel_init(arena, arena_sz);
+
+    RecompHostAPI_v1 api;
+    memset(&api, 0, sizeof(api));
+    api.abi_version = RECOMP_HOST_ABI_VERSION_1;
+    api.struct_size = sizeof(api);
+    api.guest_base = arena;
+    api.guest_arena_size = arena_sz;
+    api.get_tpidrro_el0 = hle_get_current_tls_va;
+    hle_set_thread_runtime(test_lookup, &api);
+
+    if (hle_get_current_tls_va() != HLE_GUEST_TLS_BASE) return 1;
+
+    /* Worker thread IPC uses its own TLS page and does not overwrite main TLS */
+    memset(arena + HLE_GUEST_TLS_BASE, 0xA5, 0x100u);
+    uint64_t r[8];
+    memset(r, 0, sizeof(r));
+    r[1] = 0x7200148470ULL;
+    r[3] = HLE_GUEST_STACK_BASE + 0x40000ULL;
+    r[4] = 28ULL;
+    if (hle_svc_dispatch(HLE_SVC_CREATE_THREAD, r) != 0ULL) return 2;
+    uint32_t th = (uint32_t)r[1];
+    memset(r, 0, sizeof(r));
+    r[0] = th;
+    if (hle_svc_dispatch(HLE_SVC_START_THREAD, r) != 0ULL) return 3;
+
+    uint32_t wait_handles[1] = { th };
+    memcpy(arena + HLE_GUEST_STACK_BASE + 0x1000ULL, wait_handles, 4);
+    memset(r, 0, sizeof(r));
+    r[1] = HLE_GUEST_STACK_BASE + 0x1000ULL;
+    r[2] = 1ULL;
+    r[3] = (uint64_t)(-1LL);
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, r) != 0ULL) return 4;
+
+    if (g_worker_tls_seen <= HLE_GUEST_TLS_BASE) return 5;
+    for (size_t i = 0; i < 0x100u; i++) {
+        if (arena[HLE_GUEST_TLS_BASE + i] != 0xA5u) return 6;
+    }
+    uint32_t sfco = 0;
+    int32_t user_cnt = 0;
+    memcpy(&sfco, arena + g_worker_tls_seen + 16u, 4);
+    memcpy(&user_cnt, arena + g_worker_tls_seen + 32u, 4);
+    if (sfco != 0x4F434653u || user_cnt != 1) return 7;
+
+    /* ITimeZoneService: GetDeviceLocationName(0), GetDeviceLocationNameAndUpdatedTime(6), ToCalendarTimeWithMyRule(101) */
+    uint8_t tls[256];
+    uint32_t tz_h = 0;
+    memset(tls, 0, sizeof(tls));
+    uint32_t h0 = 4u, h1 = 8u, sfci = 0x49434653u, c3 = 3u;
+    memcpy(tls + 0, &h0, 4); memcpy(tls + 4, &h1, 4);
+    memcpy(tls + 16, &sfci, 4); memcpy(tls + 24, &c3, 4);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_TIME, tls, sizeof(tls)) != 0) return 8;
+    memcpy(&tz_h, tls + 12, 4);
+    if (tz_h != HLE_HANDLE_TIME_TZ) return 9;
+
+    memset(tls, 0, sizeof(tls));
+    h1 = 8u; uint32_t c0 = 0u;
+    memcpy(tls + 0, &h0, 4); memcpy(tls + 4, &h1, 4);
+    memcpy(tls + 16, &sfci, 4); memcpy(tls + 24, &c0, 4);
+    if (hle_ipc_handle_cmif(tz_h, tls, sizeof(tls)) != 0 || memcmp(tls + 32, "UTC", 3) != 0) return 10;
+
+    memset(tls, 0, sizeof(tls));
+    uint32_t c6 = 6u;
+    memcpy(tls + 0, &h0, 4); memcpy(tls + 4, &h1, 4);
+    memcpy(tls + 16, &sfci, 4); memcpy(tls + 24, &c6, 4);
+    if (hle_ipc_handle_cmif(tz_h, tls, sizeof(tls)) != 0 || memcmp(tls + 32, "UTC", 3) != 0) return 11;
+
+    memset(tls, 0, sizeof(tls));
+    h1 = 10u; uint32_t c101 = 101u;
+    int64_t posix = 1700000000LL; /* 2023-11-14 22:13:20 UTC */
+    memcpy(tls + 0, &h0, 4); memcpy(tls + 4, &h1, 4);
+    memcpy(tls + 16, &sfci, 4); memcpy(tls + 24, &c101, 4);
+    memcpy(tls + 32, &posix, 8);
+    if (hle_ipc_handle_cmif(tz_h, tls, sizeof(tls)) != 0) return 12;
+    int16_t yr = 0; int8_t mo = 0, dy = 0, hr = 0, mn = 0, sc = 0;
+    memcpy(&yr, tls + 32, 2);
+    memcpy(&mo, tls + 34, 1); memcpy(&dy, tls + 35, 1);
+    memcpy(&hr, tls + 36, 1); memcpy(&mn, tls + 37, 1); memcpy(&sc, tls + 38, 1);
+    if (yr != 2023 || mo != 11 || dy != 14 || hr != 22 || mn != 13 || sc != 20) return 13;
+
+    /* acc:u0 GetLastOpenedUser(4), GetProfile(5) -> IProfile::GetBase(1) -> "Player" */
+    memset(tls, 0, sizeof(tls));
+    h1 = 8u; uint32_t c4 = 4u;
+    memcpy(tls + 0, &h0, 4); memcpy(tls + 4, &h1, 4);
+    memcpy(tls + 16, &sfci, 4); memcpy(tls + 24, &c4, 4);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_ACC, tls, sizeof(tls)) != 0) return 14;
+    uint64_t uid0 = 0, uid1 = 0;
+    memcpy(&uid0, tls + 32, 8); memcpy(&uid1, tls + 40, 8);
+    if (uid0 == 0ULL && uid1 == 0ULL) return 15;
+
+    memset(tls, 0, sizeof(tls));
+    uint32_t c5 = 5u;
+    memcpy(tls + 0, &h0, 4); memcpy(tls + 4, &h1, 4);
+    memcpy(tls + 16, &sfci, 4); memcpy(tls + 24, &c5, 4);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_ACC, tls, sizeof(tls)) != 0) return 16;
+    uint32_t prof_h = 0;
+    memcpy(&prof_h, tls + 12, 4);
+    if (prof_h != HLE_HANDLE_ACC_PROFILE) return 17;
+
+    memset(tls, 0, sizeof(tls));
+    uint32_t c1 = 1u;
+    memcpy(tls + 0, &h0, 4); memcpy(tls + 4, &h1, 4);
+    memcpy(tls + 16, &sfci, 4); memcpy(tls + 24, &c1, 4);
+    if (hle_ipc_handle_cmif(prof_h, tls, sizeof(tls)) != 0) return 18;
+    if (memcmp(tls + 32 + 24, "Player", 6) != 0) return 19;
+
+    /* fsp-srv GetGlobalAccessLogMode(1005) and GetProgramIndexForAccessLog(1011) */
+    memset(tls, 0, sizeof(tls));
+    uint32_t c1005 = 1005u;
+    memcpy(tls + 0, &h0, 4); memcpy(tls + 4, &h1, 4);
+    memcpy(tls + 16, &sfci, 4); memcpy(tls + 24, &c1005, 4);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_FSP_SRV, tls, sizeof(tls)) != 0) return 20;
+
+    memset(tls, 0, sizeof(tls));
+    uint32_t c1011 = 1011u;
+    memcpy(tls + 0, &h0, 4); memcpy(tls + 4, &h1, 4);
+    memcpy(tls + 16, &sfci, 4); memcpy(tls + 24, &c1011, 4);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_FSP_SRV, tls, sizeof(tls)) != 0) return 21;
+
+    hle_threads_shutdown();
+    munmap(arena, arena_sz);
+    printf("MODULAR_HLE_TLS_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_mod.c"
+            bin_file = tdp / "test_mod"
+            c_file.write_text(harness, encoding="utf-8")
+            cmd = [
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                f"-I{RUNNER_DIR / 'include'}",
+                f"-I{RUNNER_DIR / 'deck_hw'}",
+                f"-I{RUNNER_DIR / 'src'}",
+                str(c_file),
+                str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+                *HLE_SRCS,
+                "-o", str(bin_file),
+            ]
+            subprocess.check_call(cmd)
+            out = subprocess.check_output([str(bin_file)], text=True).strip()
+            self.assertIn("MODULAR_HLE_TLS_OK", out)

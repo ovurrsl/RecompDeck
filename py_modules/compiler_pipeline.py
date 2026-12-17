@@ -689,7 +689,7 @@ def _merge_lifted_programs(programs):
                 # source-level dedup is the only working path.
                 kept = [ln for ln in piece.splitlines()
                         if not (ln.strip().startswith("__thread")
-                                and ("recomp_xaddr" in ln or "recomp_v[32]" in ln))]
+                                and ("recomp_xaddr" in ln or "recomp_tpidr_el0" in ln or "recomp_v[32]" in ln))]
                 piece = "\n".join(kept) + ("\n" if piece.endswith("\n") else "")
             functions.append(piece)
     pc_map_entries = [(0x1000 + i * 0x40, pc) for i, pc in enumerate(sorted_pcs)]
