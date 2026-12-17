@@ -1854,15 +1854,14 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
 
 
 def _is_leaf_function(fn_insns: Sequence[int]) -> bool:
-    """Return True if a bounded function performs no calls, indirect jumps, or SVCs."""
+    """Return True if a bounded function performs no calls, indirect jumps, or system/exception insns."""
     if len(fn_insns) > 2000:
         return False
     for w in fn_insns:
         if (
             (w & 0xFC000000) == 0x94000000      # BL
-            or (w & 0xFFFFFC1F) == 0xD63F0000   # BLR
-            or (w & 0xFFFFFC1F) == 0xD61F0000   # BR
-            or (w & 0xFFE0001F) == 0xD4000001   # SVC
+            or (w & 0xFF000000) == 0xD4000000   # SVC / HVC / SMC / BRK / HLT
+            or ((w & 0xFE000000) == 0xD6000000 and (w & 0xFFFFFC1F) != 0xD65F0000)  # BR / BLR / etc. except plain RET
         ):
             return False
     return True
@@ -2233,7 +2232,6 @@ def lift_arm64_text_to_c(
         reads_flags = _fn_reads_flags(insns[s_idx:e_idx])
         is_leaf = _is_leaf_function(insns[s_idx:e_idx])
         body_lines: List[str] = []
-        ended_with_ret = False
         if progress_cb is not None and fn_idx % 1024 == 0:
             progress_cb(fn_idx, len(fn_ranges))
         for i in range(s_idx, e_idx):
@@ -2244,14 +2242,12 @@ def lift_arm64_text_to_c(
             if not reads_flags and "fl_" in stmt:
                 stmt = re.sub(r"fl_[nzcv] = [^;]+;\s*", "", stmt)
             body_lines.append(f"  {stmt}")
-            if stmt.startswith("return "):
-                ended_with_ret = True
-        if not ended_with_ret:
+        if not body_lines or not body_lines[-1].lstrip().startswith("return "):
             body_lines.append("  return x[0];")
 
         body_blob = "\n".join(body_lines)
         used_regs: List[int] = []
-        if is_leaf and not any(tok in body_blob for tok in ("&x[", "recomp_call_pc", "svc_dispatch", "recomp_fn_")):
+        if is_leaf and not any(tok in body_blob for tok in ("&x[", "x[31]", "recomp_call_pc", "svc_dispatch", "recomp_fn_")):
             used_regs = sorted({int(m) for m in re.findall(r"\bx\[(\d+)\]", body_blob) if 0 <= int(m) <= 30})
         if used_regs:
             writeback = " ".join(f"caller_x[{k}] = r{k};" for k in used_regs)
