@@ -27,8 +27,10 @@ sys.path.insert(0, str(REPO_ROOT / "py_modules"))
 
 from a64_lifter import (  # noqa: E402
     GUEST_TLS_BASE,
+    RECOMP_CRYPTO_HELPERS_C,
     UNRESOLVED_PC_TRAP_C,
     find_bitops_functions,
+    find_crypto_dsp_functions,
     find_fpsimd_functions,
     find_jumptable_targets,
     find_tpidr_functions,
@@ -112,17 +114,22 @@ def find_target_pcs_for_module(
     sorted_starts = sorted({pc for pc in module_fn_starts if text_base <= pc < text_base + len(text)})
     targets: Set[int] = set()
     jt_map: Dict[int, List[int]] = {}
+    eff_modes = set(modes)
+    if "all" in eff_modes:
+        eff_modes.update(("tpidr", "jumptable", "bitops", "fpsimd"))
 
-    if "tpidr" in modes:
+    if "tpidr" in eff_modes:
         targets.update(find_tpidr_functions(text, text_base, sorted_starts))
 
-    if "bitops" in modes or "extr" in modes:
+    if "bitops" in eff_modes or "extr" in eff_modes:
         targets.update(find_bitops_functions(text, text_base, sorted_starts))
 
-    if "fpsimd" in modes or "fp_simd" in modes:
+    if "fpsimd" in eff_modes or "fp_simd" in eff_modes:
         targets.update(find_fpsimd_functions(text, text_base, sorted_starts))
+    elif "crypto" in eff_modes or "dsp" in eff_modes:
+        targets.update(find_crypto_dsp_functions(text, text_base, sorted_starts))
 
-    if "jumptable" in modes and rodata:
+    if "jumptable" in eff_modes and rodata:
         jt_map = find_jumptable_targets(text, text_base, rodata, rodata_base)
         for br_pc in jt_map:
             idx = bisect.bisect_right(sorted_starts, br_pc) - 1
@@ -164,10 +171,18 @@ def build_shard_c_source(fn_defs: Sequence[Tuple[str, str]]) -> str:
         "} recomp_vreg_t;",
         "#endif",
         "",
+    ]
+    if any(
+        tok in body
+        for _, body in fn_defs
+        for tok in ("recomp_aes_", "recomp_sha", "recomp_pmull", "recomp_f16_", "_recomp_rol32")
+    ):
+        lines.extend([RECOMP_CRYPTO_HELPERS_C, ""])
+    lines.extend([
         "extern __thread uint64_t recomp_xaddr, recomp_xval, recomp_tpidr_el0;",
         "extern __thread recomp_vreg_t recomp_v[32];",
         "uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp);",
-    ]
+    ])
     for sym in sorted(defined_syms):
         lines.append(f"uint64_t {sym}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);")
     for sym in external_refs:
@@ -541,7 +556,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     modes = {m.strip().lower() for m in args.modes.split(",") if m.strip()}
-    unknown = modes - {"tpidr", "jumptable", "bitops", "extr", "fpsimd", "fp_simd"}
+    unknown = modes - {"tpidr", "jumptable", "bitops", "extr", "fpsimd", "fp_simd", "crypto", "dsp", "all"}
     if unknown:
         raise SystemExit(f"Unknown --modes values: {sorted(unknown)}")
 

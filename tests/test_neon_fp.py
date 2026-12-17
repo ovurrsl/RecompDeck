@@ -735,6 +735,329 @@ int main(void) {{
         res = _compile_and_run_lifted_c(harness)
         self.assertEqual(res.returncode, 0)
 
+    def test_crypto_and_dsp_decode_coverage(self):
+        # Decode checks for ARMv8 Crypto, PMULL, narrowing/saturating DSP, and MTE tag no-op
+        crypto_dsp = [
+            0x4E284820, 0x4E285820, 0x4E286800, 0x4E287821,  # aese/aesd/aesmc/aesimc
+            0x0EE1E004, 0x4EE1E042, 0x0E20E020, 0x2E209C20,  # pmull/pmull2 (1D & 8B), pmul
+            0x5E020016, 0x5E031016, 0x5E042016, 0x5E280820,  # sha1c/sha1p/sha1m/sha1h
+            0x5E0830E6, 0x5E281926,                          # sha1su0/sha1su1
+            0x5E0442B6, 0x5E045295, 0x5E282820, 0x5E036040,  # sha256h/h2/su0/su1
+            0x0F1084E7, 0x0F0C8420, 0x4F2184C7,              # shrn/shrn2
+            0x0F168C84, 0x4F168CA4,                          # rshrn/rshrn2
+            0x0F329C06, 0x4F319C61, 0x5F119F9C, 0x5F3F9E32,  # sqrshrn/2/scalar
+            0x2F108400, 0x2F108C00, 0x2F229400, 0x2F229C00,  # sqshrun/sqrshrun/uqshrn/uqrshrn
+            0x0F229400, 0x0F1294A5, 0x5F229400,              # sqshrn vec & scalar
+            0x4F2876F7, 0x5F417400, 0x7F416400, 0x7F417400,  # sqshl/sqshlu/uqshl imm
+            0x4E607A18, 0x6E607800, 0x5E607800, 0x7E607800,  # sqabs/sqneg vec & scalar
+            0x4EBE5F1A, 0x5EB14E10, 0x4EE354E7, 0x6EA15C00,  # sqrshl/sqshl/srshl/uqrshl
+            0x2E227490, 0x2E227091, 0x0E627000, 0x4E627000,  # uabd/uabdl/sabdl/sabdl2
+            0x4E201821, 0x4EA02800, 0x4E606862, 0x0E617821,  # rev16/saddlp/sadalp/fcvtl
+            0x0E217821, 0xD9200908,                          # fcvtl 4h->4s, stg no-op
+        ]
+        for w in crypto_dsp:
+            self._dec(w)
+
+    def test_compiled_crypto_fips_and_dsp_execution(self):
+        from py_modules.a64_lifter import RECOMP_CRYPTO_HELPERS_C
+        from scripts.patch_libgame_overrides import extract_lifted_fn_definition
+        from tests.test_lifter_sysreg import _compile_and_run_lifted_c
+
+        def _post_ld1_16b(rt: int, rn: int) -> int:
+            return 0x4CDF7000 | (rn << 5) | rt  # ld1 {vt.16b}, [xn], #16
+
+        def _ld1_16b(rt: int, rn: int) -> int:
+            return 0x4C407000 | (rn << 5) | rt  # ld1 {vt.16b}, [xn]
+
+        def _eor_16b(rd: int, rn: int, rm: int) -> int:
+            return 0x6E201C00 | (rm << 16) | (rn << 5) | rd
+
+        def _add_4s(rd: int, rn: int, rm: int) -> int:
+            return 0x4EA08400 | (rm << 16) | (rn << 5) | rd
+
+        def _orr_mov_16b(rd: int, rn: int) -> int:
+            return 0x4EA01C00 | (rn << 16) | (rn << 5) | rd
+
+        # 1) AES-128 Encrypt (x0 = rk[11], v0 = plaintext -> v0 = ciphertext)
+        aes_enc_words = []
+        for _ in range(9):
+            aes_enc_words.extend([_post_ld1_16b(1, 0), 0x4E284820, 0x4E286800])  # ld1; aese v0,v1; aesmc v0,v0
+        aes_enc_words.extend([_post_ld1_16b(1, 0), 0x4E284820, _ld1_16b(2, 0), _eor_16b(0, 0, 2), 0xD65F03C0])
+
+        # 2) AES-128 Decrypt (x0 = &rk[10], v0 = ciphertext -> v0 = plaintext)
+        # Standard ARMv8-A EqInvCipher: round 0 uses rk[10]; rounds 1..9 apply aesimc to rk[9..1] before aesd;
+        # final round 9 omits aesimc on v0 and finishes with eor v0, rk[0].
+        def _sub_x0_16() -> int:
+            return 0xD1004000  # sub x0, x0, #16
+
+        aes_dec_words = [_ld1_16b(1, 0), _sub_x0_16(), 0x4E285820, 0x4E287800]  # rk[10]: aesd v0,v1; aesimc v0,v0
+        for r in range(1, 10):
+            aes_dec_words.extend([_ld1_16b(1, 0), _sub_x0_16(), 0x4E287821, 0x4E285820])  # aesimc v1,v1; aesd v0,v1
+            if r < 9:
+                aes_dec_words.append(0x4E287800)  # aesimc v0,v0
+        aes_dec_words.extend([_ld1_16b(2, 0), _eor_16b(0, 0, 2), 0xD65F03C0])
+
+        # 3) SHA-1 single-block compression (v0 = H[0..3], s1 = H[4], x0 = W[0..15] (64B), x1 = K[0..3] (64B))
+        # Uses v8..v11 = W[0..15] (rotated in place), v12..v15 = K[0..3], v4 = msg+K, v2 = saved abcd, s3 = saved e
+        sha1_words = [
+            _post_ld1_16b(8, 0), _post_ld1_16b(9, 0), _post_ld1_16b(10, 0), _ld1_16b(11, 0),
+            _post_ld1_16b(12, 1), _post_ld1_16b(13, 1), _post_ld1_16b(14, 1), _ld1_16b(15, 1),
+            _orr_mov_16b(2, 0),        # v2 = initial H0..H3
+            0x5E000423,                # umov/dup? Wait: dup/orr s3 = s1 via orr v3.16b, v1.16b, v1.16b
+        ]
+        sha1_words[-1] = _orr_mov_16b(3, 1)  # v3.w[0] = initial H4
+        for r in range(20):
+            wreg = 8 + (r % 4)
+            kreg = 12 + (r // 5)
+            # Compute W[16..79] once r >= 4 using sha1su0 + sha1su1
+            if r >= 4:
+                w0, w1, w2, w3 = 8 + (r % 4), 8 + ((r + 1) % 4), 8 + ((r + 2) % 4), 8 + ((r + 3) % 4)
+                sha1_words.append(0x5E003000 | (w2 << 16) | (w1 << 5) | w0)  # sha1su0 w0, w1, w2
+                sha1_words.append(0x5E281800 | (w3 << 5) | w0)                # sha1su1 w0, w3
+            sha1_words.append(_add_4s(4, wreg, kreg))                         # v4 = W + K
+            sha1_words.append(_orr_mov_16b(5, 0))                             # save abcd in v5 before update
+            op_bits = (0 if r < 5 else (1 if r < 10 else (2 if r < 15 else 1))) << 12
+            sha1_words.append(0x5E000000 | op_bits | (4 << 16) | (1 << 5) | 0)  # sha1{c,p,m} q0, s1, v4.4s
+            sha1_words.append(0x5E280800 | (5 << 5) | 1)                      # sha1h s1, s5 (E_next = ROL30(A_old))
+        sha1_words.extend([
+            _add_4s(0, 0, 2),          # H0..H3 += abcd
+            _add_4s(1, 1, 3),          # H4 += e
+            0xD65F03C0,
+        ])
+
+        # 4) SHA-256 single-block compression (v0 = a..d, v1 = e..h, x0 = W[0..15], x1 = K[0..63] (16 vecs))
+        sha256_words = [
+            _post_ld1_16b(8, 0), _post_ld1_16b(9, 0), _post_ld1_16b(10, 0), _ld1_16b(11, 0),
+            _orr_mov_16b(2, 0),        # saved H0..H3
+            _orr_mov_16b(3, 1),        # saved H4..H7
+        ]
+        for r in range(16):
+            wreg = 8 + (r % 4)
+            if r >= 4:
+                w0, w1, w2, w3 = 8 + (r % 4), 8 + ((r + 1) % 4), 8 + ((r + 2) % 4), 8 + ((r + 3) % 4)
+                sha256_words.append(0x5E282800 | (w1 << 5) | w0)              # sha256su0 w0, w1
+                sha256_words.append(0x5E006000 | (w3 << 16) | (w2 << 5) | w0) # sha256su1 w0, w2, w3
+            sha256_words.append(_post_ld1_16b(4, 1))                          # v4 = K[4*r..4*r+3]
+            sha256_words.append(_add_4s(4, wreg, 4))                          # v4 = W + K
+            sha256_words.append(_orr_mov_16b(5, 0))                           # v5 = old a..d
+            sha256_words.append(0x5E044020)                                   # sha256h  q0, q1, v4.4s
+            sha256_words.append(0x5E0450A1)                                   # sha256h2 q1, q5, v4.4s
+        sha256_words.extend([_add_4s(0, 0, 2), _add_4s(1, 1, 3), 0xD65F03C0])
+
+        # 5) PMULL/PMULL2 & DSP/Audio execution tests
+        dsp_words = [
+            0x0EE1E004,  # pmull v4.1q, v0.1d, v1.1d
+            0x4EE1E045,  # pmull2 v5.1q, v2.2d, v1.2d
+            0x0F1084E7,  # shrn v7.4h, v7.4s, #0x10
+            0x4F108507,  # shrn2 v7.8h, v8.4s, #0x10
+            0x0F329C06,  # sqrshrn v6.2s, v0.2d, #0xe (rounded, sat)
+            0x5F119D29,  # sqrshrn h9, s9, #0xf
+            0x2F229C4A,  # uqrshrn v10.2s, v2.2d, #0x1e
+            0x4F28756B,  # sqshl v11.4s, v11.4s, #8
+            0x5F28758C,  # sqshl s12, s12, #8
+            0x4EAD5DCE,  # sqrshl v14.4s, v14.4s, v13.4s
+            0x4E6079AF,  # sqabs v15.8h, v13.8h
+            0x6E6079D0,  # sqneg v16.8h, v14.8h
+            0x2E2F7451,  # uabd v17.8b, v2.8b, v15.8b
+            0x2E2F7052,  # uabdl v18.8h, v2.8b, v15.8b
+            0x4E2019B3,  # rev16 v19.16b, v13.16b
+            0x4EA029B4,  # saddlp v20.2d, v13.4s
+            0x0E217AD5,  # fcvtl v21.4s, v22.4h
+            0xD9200908,  # stg x8, [x8]
+            0xD65F03C0,  # ret
+        ]
+
+        def _extract(words, pc):
+            raw = struct.pack(f"<{len(words)}I", *words)
+            return extract_lifted_fn_definition(lift_arm64_text_to_c(raw, base_pc=pc).c_functions[0])
+
+        s_enc, c_enc = _extract(aes_enc_words, 0x7100010000)
+        s_dec, c_dec = _extract(aes_dec_words, 0x7100011000)
+        s_s1, c_s1 = _extract(sha1_words, 0x7100012000)
+        s_s2, c_s2 = _extract(sha256_words, 0x7100013000)
+        s_dsp, c_dsp = _extract(dsp_words, 0x7100014000)
+
+        harness = f"""
+#ifdef _MSC_VER
+#include <intrin.h>
+#define __thread __declspec(thread)
+#define __attribute__(x)
+#define __builtin_trap() abort()
+#endif
+#include "recomp_host_api.h"
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef RECOMP_VREG_DEFINED
+#define RECOMP_VREG_DEFINED
+typedef union __attribute__((aligned(16))) {{
+  uint8_t b[16]; uint16_t h[8]; uint32_t w[4]; uint64_t d[2];
+  int8_t sb[16]; int16_t sh[8]; int32_t sw[4]; int64_t sd[2];
+  float f[4]; double df[2];
+}} recomp_vreg_t;
+#endif
+{RECOMP_CRYPTO_HELPERS_C}
+
+__thread uint64_t recomp_xaddr = ~0ULL, recomp_xval = 0, recomp_tpidr_el0 = 0x6FFE0000ULL;
+__thread recomp_vreg_t recomp_v[32];
+uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp) {{
+  (void)api; (void)pc; (void)x; (void)sp;
+  return 0;
+}}
+
+{c_enc}
+{c_dec}
+{c_s1}
+{c_s2}
+{c_dsp}
+
+int main(void) {{
+  static uint8_t arena[8192];
+  memset(arena, 0, sizeof(arena));
+  RecompHostAPI_v1 api;
+  memset(&api, 0, sizeof(api));
+  api.abi_version = RECOMP_HOST_ABI_VERSION_1;
+  api.struct_size = (uint32_t)sizeof(api);
+  api.guest_base = arena;
+  api.guest_arena_size = sizeof(arena);
+  uint64_t regs[32];
+  memset(regs, 0, sizeof(regs));
+  memset(recomp_v, 0, sizeof(recomp_v));
+
+  // --- 1. FIPS-197 Appendix B AES-128 Encrypt + Decrypt ---
+  static const uint8_t aes_pt[16] = {{
+    0x32,0x43,0xf6,0xa8,0x88,0x5a,0x30,0x8d,0x31,0x31,0x98,0xa2,0xe0,0x37,0x07,0x34
+  }};
+  static const uint8_t aes_ct[16] = {{
+    0x39,0x25,0x84,0x1d,0x02,0xdc,0x09,0xfb,0xdc,0x11,0x85,0x97,0x19,0x6a,0x0b,0x32
+  }};
+  static const uint8_t aes_rk[176] = {{
+    0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c,
+    0xa0,0xfa,0xfe,0x17,0x88,0x54,0x2c,0xb1,0x23,0xa3,0x39,0x39,0x2a,0x6c,0x76,0x05,
+    0xf2,0xc2,0x95,0xf2,0x7a,0x96,0xb9,0x43,0x59,0x35,0x80,0x7a,0x73,0x59,0xf6,0x7f,
+    0x3d,0x80,0x47,0x7d,0x47,0x16,0xfe,0x3e,0x1e,0x23,0x7e,0x44,0x6d,0x7a,0x88,0x3b,
+    0xef,0x44,0xa5,0x41,0xa8,0x52,0x5b,0x7f,0xb6,0x71,0x25,0x3b,0xdb,0x0b,0xad,0x00,
+    0xd4,0xd1,0xc6,0xf8,0x7c,0x83,0x9d,0x87,0xca,0xf2,0xb8,0xbc,0x11,0xf9,0x15,0xbc,
+    0x6d,0x88,0xa3,0x7a,0x11,0x0b,0x3e,0xfd,0xdb,0xf9,0x86,0x41,0xca,0x00,0x93,0xfd,
+    0x4e,0x54,0xf7,0x0e,0x5f,0x5f,0xc9,0xf3,0x84,0xa6,0x4f,0xb2,0x4e,0xa6,0xdc,0x4f,
+    0xea,0xd2,0x73,0x21,0xb5,0x8d,0xba,0xd2,0x31,0x2b,0xf5,0x60,0x7f,0x8d,0x29,0x2f,
+    0xac,0x77,0x66,0xf3,0x19,0xfa,0xdc,0x21,0x28,0xd1,0x29,0x41,0x57,0x5c,0x00,0x6e,
+    0xd0,0x14,0xf9,0xa8,0xc9,0xee,0x25,0x89,0xe1,0x3f,0x0c,0xc8,0xb6,0x63,0x0c,0xa6
+  }};
+  memcpy(arena + 0x100, aes_rk, sizeof(aes_rk));
+  memcpy(recomp_v[0].b, aes_pt, 16);
+  regs[0] = 0x100ULL;
+  {s_enc}(&api, regs, 0x1F00ULL);
+  if (memcmp(recomp_v[0].b, aes_ct, 16) != 0) return 1;
+  regs[0] = 0x100ULL + 160ULL;
+  {s_dec}(&api, regs, 0x1F00ULL);
+  if (memcmp(recomp_v[0].b, aes_pt, 16) != 0) return 2;
+
+  // --- 2. FIPS-180-4 SHA-1("abc") ---
+  memset(recomp_v, 0, sizeof(recomp_v));
+  recomp_v[0].w[0] = 0x67452301u; recomp_v[0].w[1] = 0xEFCDAB89u;
+  recomp_v[0].w[2] = 0x98BADCFEu; recomp_v[0].w[3] = 0x10325476u;
+  recomp_v[1].w[0] = 0xC3D2E1F0u;
+  uint32_t sha1_w[16] = {{0}};
+  sha1_w[0] = 0x61626380u; sha1_w[15] = 24u;
+  uint32_t sha1_k[16];
+  for (int i = 0; i < 4; i++) {{
+    sha1_k[i] = 0x5A827999u; sha1_k[4+i] = 0x6ED9EBA1u;
+    sha1_k[8+i] = 0x8F1BBCDCu; sha1_k[12+i] = 0xCA62C1D6u;
+  }}
+  memcpy(arena + 0x200, sha1_w, 64);
+  memcpy(arena + 0x240, sha1_k, 64);
+  regs[0] = 0x200ULL; regs[1] = 0x240ULL;
+  {s_s1}(&api, regs, 0x1F00ULL);
+  if (recomp_v[0].w[0] != 0xA9993E36u || recomp_v[0].w[1] != 0x4706816Au ||
+      recomp_v[0].w[2] != 0xBA3E2571u || recomp_v[0].w[3] != 0x7850C26Cu ||
+      recomp_v[1].w[0] != 0x9CD0D89Du) return 3;
+
+  // --- 3. FIPS-180-4 SHA-256("abc") ---
+  memset(recomp_v, 0, sizeof(recomp_v));
+  recomp_v[0].w[0] = 0x6A09E667u; recomp_v[0].w[1] = 0xBB67AE85u;
+  recomp_v[0].w[2] = 0x3C6EF372u; recomp_v[0].w[3] = 0xA54FF53Au;
+  recomp_v[1].w[0] = 0x510E527Fu; recomp_v[1].w[1] = 0x9B05688Cu;
+  recomp_v[1].w[2] = 0x1F83D9ABu; recomp_v[1].w[3] = 0x5BE0CD19u;
+  static const uint32_t sha256_k[64] = {{
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+  }};
+  uint32_t sha256_w[16] = {{0}};
+  sha256_w[0] = 0x61626380u; sha256_w[15] = 24u;
+  memcpy(arena + 0x300, sha256_w, 64);
+  memcpy(arena + 0x340, sha256_k, 256);
+  regs[0] = 0x300ULL; regs[1] = 0x340ULL;
+  {s_s2}(&api, regs, 0x1F00ULL);
+  if (recomp_v[0].w[0] != 0xBA7816BFu || recomp_v[0].w[1] != 0x8F01CFEAu ||
+      recomp_v[0].w[2] != 0x414140DEu || recomp_v[0].w[3] != 0x5DAE2223u ||
+      recomp_v[1].w[0] != 0xB00361A3u || recomp_v[1].w[1] != 0x96177A9Cu ||
+      recomp_v[1].w[2] != 0xB410FF61u || recomp_v[1].w[3] != 0xF20015ADu) return 4;
+
+  // --- 4. PMULL/PMULL2 & Audio DSP ---
+  memset(recomp_v, 0, sizeof(recomp_v));
+  recomp_v[0].d[0] = 0x8000000000000001ULL;
+  recomp_v[0].sd[1] = 0x4000000000000000LL; // for sqrshrn v6.2s, v0.2d, #0xe -> sat INT32_MAX
+  // Wait: sqrshrn reads v0.sd[0] = 0x8000000000000001 (negative -> sat INT32_MIN) and sd[1] = 0x4000000000000000 (sat INT32_MAX)!
+  recomp_v[1].d[0] = 0x8000000000000001ULL;
+  recomp_v[1].d[1] = 0x0000000000000005ULL;
+  recomp_v[2].d[0] = (1ULL << 29);        // uqrshrn #0x1e -> (1<<29)>>30 + round = 1
+  recomp_v[2].d[1] = 0x0000000000000003ULL; // pmull2 3*5 = 0xF; uqrshrn #0x1e -> 0
+  recomp_v[7].w[0] = 0x12345678u; recomp_v[7].w[1] = 0xABCD0000u;
+  recomp_v[7].w[2] = 0x0001FFFFu; recomp_v[7].w[3] = 0x80000000u;
+  recomp_v[8].w[0] = 0x11110000u; recomp_v[8].w[1] = 0x22220000u;
+  recomp_v[8].w[2] = 0x33330000u; recomp_v[8].w[3] = 0x44440000u;
+  recomp_v[9].sw[0] = 0x40000000;           // sqrshrn h9, s9, #0xf -> 32767
+  recomp_v[11].sw[0] = 0x01000000; recomp_v[11].sw[1] = -0x01000000;
+  recomp_v[11].sw[2] = 5;          recomp_v[11].sw[3] = -5;
+  recomp_v[12].sw[0] = 0x01000000;
+  recomp_v[13].sw[0] = 2; recomp_v[13].sw[1] = -1; recomp_v[13].sw[2] = 2; recomp_v[13].sw[3] = -1;
+  // Also make v13.sh[1] = INT16_MIN (-32768) for sqabs? No, v13.sw[0]=2 puts sh[0]=2, sh[1]=0; v13.sw[1]=-1 puts sh[2]=-1, sh[3]=-1.
+  // Use v13.sw[3] = -1: high halfword sh[7] = -1, low sh[6] = -1. Let's check sqabs on sh[0..7] directly!
+  recomp_v[14].sw[0] = 100; recomp_v[14].sw[1] = 5; recomp_v[14].sw[2] = 0x40000000; recomp_v[14].sw[3] = -5;
+  recomp_v[22].h[0] = 0x3C00u; recomp_v[22].h[1] = 0xC000u; recomp_v[22].h[2] = 0x3800u; recomp_v[22].h[3] = 0x0001u;
+
+  {s_dsp}(&api, regs, 0x1F00ULL);
+  if (recomp_v[4].d[0] != 1ULL || recomp_v[4].d[1] != 0x4000000000000000ULL) return 10;
+  if (recomp_v[5].d[0] != 0xFULL || recomp_v[5].d[1] != 0ULL) return 11;
+  if (recomp_v[7].h[0] != 0x1234u || recomp_v[7].h[1] != 0xABCDu ||
+      recomp_v[7].h[4] != 0x1111u || recomp_v[7].h[7] != 0x4444u) return 12;
+  if (recomp_v[6].sw[0] != INT32_MIN || recomp_v[6].sw[1] != INT32_MAX || recomp_v[6].d[1] != 0ULL) return 13;
+  if (recomp_v[9].sh[0] != 32767 || recomp_v[9].d[1] != 0ULL) return 14;
+  if (recomp_v[10].w[0] != 1u || recomp_v[10].w[1] != 0u) return 15;
+  if (recomp_v[11].sw[0] != INT32_MAX || recomp_v[11].sw[1] != INT32_MIN ||
+      recomp_v[11].sw[2] != 1280 || recomp_v[11].sw[3] != -1280) return 16;
+  if (recomp_v[12].sw[0] != INT32_MAX || recomp_v[12].d[1] != 0ULL) return 17;
+  if (recomp_v[14].sw[0] != 400 || recomp_v[14].sw[1] != 3 ||
+      recomp_v[14].sw[2] != INT32_MAX || recomp_v[14].sw[3] != -2) return 18;
+  if (recomp_v[15].sh[0] != 2 || recomp_v[15].sh[2] != 1) return 19;
+  if (recomp_v[16].sh[0] != -400) return 20;
+  // rev16 on v13 (w[0]=2 -> bytes 02 00 00 00 -> 00 02 00 00)
+  if (recomp_v[19].b[0] != 0 || recomp_v[19].b[1] != 2) return 21;
+  // saddlp on v13: (2 + -1) = 1, (2 + -1) = 1
+  if (recomp_v[20].sd[0] != 1LL || recomp_v[20].sd[1] != 1LL) return 22;
+  // uabd / uabdl on v2.8b vs v15.8b (v2.b[0]=0, v15.b[0]=2 -> 2)
+  if (recomp_v[17].b[0] != 2 || recomp_v[18].h[0] != 2) return 23;
+  // fcvtl 4h->4s: 1.0f, -2.0f, 0.5f, 2^-24
+  if (recomp_v[21].f[0] != 1.0f || recomp_v[21].f[1] != -2.0f ||
+      recomp_v[21].f[2] != 0.5f || fabsf(recomp_v[21].f[3] - ldexpf(1.0f, -24)) > 1e-12f) return 24;
+  return 0;
+}}
+"""
+        res = _compile_and_run_lifted_c(harness)
+        self.assertEqual(res.returncode, 0)
+
+
 
 if __name__ == "__main__":
     unittest.main()

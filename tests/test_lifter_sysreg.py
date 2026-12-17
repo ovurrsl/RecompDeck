@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from a64_lifter import (  # noqa: E402
     decode_a64_instruction,
     find_bitops_functions,
+    find_crypto_dsp_functions,
     find_fpsimd_functions,
     find_jumptable_targets,
     find_tpidr_functions,
@@ -626,6 +627,62 @@ class BitopsExtrNeonTests(unittest.TestCase):
         raw = b"".join(struct.pack("<I", w) for w in words)
         starts = [base + i * 8 for i in range(1 + len(new_ops))]
         self.assertEqual(find_fpsimd_functions(raw, base, starts), starts[1:])
+
+    def test_find_crypto_dsp_functions_and_shard_helpers(self):
+        base = 0x7200400000
+        crypto_dsp_ops = [
+            0x4E284820,  # aese
+            0x4E285820,  # aesd
+            0x4E286800,  # aesmc
+            0x4E287821,  # aesimc
+            0x5E280820,  # sha1h
+            0x5E020016,  # sha1c
+            0x5E031016,  # sha1p
+            0x5E042016,  # sha1m
+            0x5E0830E6,  # sha1su0
+            0x5E281926,  # sha1su1
+            0x5E0442B6,  # sha256h
+            0x5E045295,  # sha256h2
+            0x5E282820,  # sha256su0
+            0x5E036040,  # sha256su1
+            0x0EE1E004,  # pmull
+            0x4EE1E042,  # pmull2
+            0x0F1084E7,  # shrn
+            0x4F2184C7,  # shrn2
+            0x0F329C06,  # sqrshrn
+            0x5F119F9C,  # sqrshrn scalar
+            0x2F229C00,  # uqrshrn
+            0x4F2876F7,  # sqshl imm
+            0x4EBE5F1A,  # sqrshl reg
+            0x5EB14E10,  # sqshl scalar reg
+            0x4EE354E7,  # srshl
+            0x2E227490,  # uabd
+            0x2E227091,  # uabdl
+            0x4E607A18,  # sqabs
+            0x4E201821,  # rev16
+            0x4EA02800,  # saddlp
+            0x4E606862,  # sadalp
+            0x0E617821,  # fcvtl
+            0xD9200908,  # stg
+        ]
+        words = [0xD2800000, 0xD65F03C0]  # baseline excluded
+        for op in crypto_dsp_ops:
+            words.extend([op, 0xD65F03C0])
+        raw = b"".join(struct.pack("<I", w) for w in words)
+        starts = [base + i * 8 for i in range(1 + len(crypto_dsp_ops))]
+        self.assertEqual(find_crypto_dsp_functions(raw, base, starts), starts[1:])
+        self.assertEqual(find_fpsimd_functions(raw, base, starts), starts[1:])
+        t_crypto, _ = find_target_pcs_for_module(raw, base, b"", 0, starts, {"crypto"})
+        t_all, _ = find_target_pcs_for_module(raw, base, b"", 0, starts, {"all"})
+        self.assertEqual(t_crypto, starts[1:])
+        self.assertEqual(t_all, starts[1:])
+
+        # Verify patch shard builder injects RECOMP_CRYPTO_HELPERS_C when crypto ops are present
+        aes_raw = b"".join(struct.pack("<I", w) for w in (0x4E284820, 0xD65F03C0))
+        sym, body = extract_lifted_fn_definition(lift_arm64_text_to_c(aes_raw, base_pc=base).c_functions[0])
+        shard = build_shard_c_source([(sym, body)])
+        self.assertIn("RECOMP_CRYPTO_HELPERS_DEFINED", shard)
+        self.assertIn("recomp_aes_e(", shard)
 
     def test_compiled_sha1_empty_and_bitops_execution(self):
         sha1_bytes = _build_sha1_arm64_insns()
