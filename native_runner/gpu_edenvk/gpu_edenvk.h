@@ -68,10 +68,13 @@ typedef struct EdenVkContext {
     void *sdl_lib;
     void *sdl_window;
     void *vk_surface;
+    void *vk_swapchain;
+    uint32_t swapchain_image_count;
 } EdenVkContext;
 
 int edenvk_init_device(EdenVkContext *ctx);
 int edenvk_create_window_surface(EdenVkContext *ctx, const char *title, int width, int height);
+int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int width, int height);
 void edenvk_destroy_device(EdenVkContext *ctx);
 
 #ifdef __cplusplus

@@ -388,6 +388,201 @@ int edenvk_create_window_surface(EdenVkContext *ctx, const char *title, int widt
     return 0;
 }
 
+typedef void *(*pfn_vkGetDeviceProcAddr)(void *device, const char *pName);
+typedef int (*pfn_vkCreateSwapchainKHR)(void *device, const void *pCreateInfo, const void *pAllocator, void **pSwapchain);
+typedef void (*pfn_vkDestroySwapchainKHR)(void *device, void *swapchain, const void *pAllocator);
+typedef int (*pfn_vkGetSwapchainImagesKHR)(void *device, void *swapchain, uint32_t *pSwapchainImageCount, void **pSwapchainImages);
+
+typedef struct EdenVkSwapchainCreateInfoKHR {
+    uint32_t sType; /* VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR = 1000001000 */
+    const void *pNext;
+    uint32_t flags;
+    void *surface;
+    uint32_t minImageCount;
+    uint32_t imageFormat;      /* 44 = VK_FORMAT_B8G8R8A8_UNORM */
+    uint32_t imageColorSpace;  /* 0 = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR */
+    uint32_t extent_w;
+    uint32_t extent_h;
+    uint32_t imageArrayLayers;
+    uint32_t imageUsage;       /* 0x12 = COLOR_ATTACHMENT | TRANSFER_DST */
+    uint32_t imageSharingMode; /* 0 = EXCLUSIVE */
+    uint32_t queueFamilyIndexCount;
+    const uint32_t *pQueueFamilyIndices;
+    uint32_t preTransform;     /* 1 = IDENTITY */
+    uint32_t compositeAlpha;   /* 1 = OPAQUE */
+    uint32_t presentMode;      /* 2 = FIFO */
+    uint32_t clipped;          /* 1 = VK_TRUE */
+    void *oldSwapchain;
+} EdenVkSwapchainCreateInfoKHR;
+
+int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int width, int height) {
+    if (!ctx || width <= 0 || height <= 0) return -1;
+    memset(ctx, 0, sizeof(*ctx));
+
+    void *sdl = dlopen("libSDL3.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!sdl) return -1;
+
+    pfn_SDL_Init sdl_init = NULL;
+    pfn_SDL_CreateWindow sdl_cw = NULL;
+    pfn_SDL_Vulkan_GetInstanceExtensions sdl_exts = NULL;
+    pfn_SDL_Vulkan_CreateSurface sdl_surf = NULL;
+    void *s_in = dlsym(sdl, "SDL_Init");
+    void *s_cw = dlsym(sdl, "SDL_CreateWindow");
+    void *s_ex = dlsym(sdl, "SDL_Vulkan_GetInstanceExtensions");
+    void *s_vs = dlsym(sdl, "SDL_Vulkan_CreateSurface");
+    memcpy(&sdl_init, &s_in, sizeof(sdl_init));
+    memcpy(&sdl_cw, &s_cw, sizeof(sdl_cw));
+    memcpy(&sdl_exts, &s_ex, sizeof(sdl_exts));
+    memcpy(&sdl_surf, &s_vs, sizeof(sdl_surf));
+    if (!sdl_init || !sdl_cw || !sdl_exts || !sdl_surf || !sdl_init(0x00000020u)) {
+        dlclose(sdl);
+        return -1;
+    }
+
+    ctx->sdl_lib = sdl;
+    ctx->sdl_window = sdl_cw(title ? title : "RecompDeck", width, height, 0x10000000ULL);
+    if (!ctx->sdl_window) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
+
+    uint32_t ext_cnt = 0;
+    const char * const *exts = sdl_exts(&ext_cnt);
+    if (!exts || ext_cnt == 0) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
+
+    void *vk = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!vk) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
+    ctx->vk_lib = vk;
+
+    pfn_vkGetInstanceProcAddr get_proc = NULL;
+    void *sym = dlsym(vk, "vkGetInstanceProcAddr");
+    memcpy(&get_proc, &sym, sizeof(get_proc));
+    if (!get_proc) { edenvk_destroy_device(ctx); return -1; }
+
+    pfn_vkCreateInstance create_inst = NULL;
+    void *s_ci = get_proc(NULL, "vkCreateInstance");
+    memcpy(&create_inst, &s_ci, sizeof(create_inst));
+    if (!create_inst) { edenvk_destroy_device(ctx); return -1; }
+
+    EdenVkAppInfo app = {0};
+    app.sType = 0;
+    app.pApplicationName = "RecompDeck";
+    app.apiVersion = (1U << 22);
+
+    EdenVkInstanceCreateInfo ici = {0};
+    ici.sType = 1;
+    ici.pApplicationInfo = &app;
+    ici.enabledExtensionCount = ext_cnt;
+    ici.ppEnabledExtensionNames = exts;
+
+    if (create_inst(&ici, NULL, &ctx->instance) != 0 || !ctx->instance) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
+
+    if (!sdl_surf(ctx->sdl_window, ctx->instance, NULL, &ctx->vk_surface) || !ctx->vk_surface) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
+
+    pfn_vkEnumeratePhysicalDevices enum_devs = NULL;
+    pfn_vkGetPhysicalDeviceProperties get_props = NULL;
+    pfn_vkCreateDevice create_dev = NULL;
+    pfn_vkGetDeviceQueue get_queue = NULL;
+    pfn_vkGetDeviceProcAddr get_dev_proc = NULL;
+    void *s_ed = get_proc(ctx->instance, "vkEnumeratePhysicalDevices");
+    void *s_gp = get_proc(ctx->instance, "vkGetPhysicalDeviceProperties");
+    void *s_cd = get_proc(ctx->instance, "vkCreateDevice");
+    void *s_gq = get_proc(ctx->instance, "vkGetDeviceQueue");
+    void *s_gdp = get_proc(ctx->instance, "vkGetDeviceProcAddr");
+    memcpy(&enum_devs, &s_ed, sizeof(enum_devs));
+    memcpy(&get_props, &s_gp, sizeof(get_props));
+    memcpy(&create_dev, &s_cd, sizeof(create_dev));
+    memcpy(&get_queue, &s_gq, sizeof(get_queue));
+    memcpy(&get_dev_proc, &s_gdp, sizeof(get_dev_proc));
+
+    uint32_t total = 0;
+    void *devs[16] = {0};
+    if (!enum_devs || !get_props || !create_dev || !get_queue || !get_dev_proc ||
+        enum_devs(ctx->instance, &total, NULL) != 0 || total == 0) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
+    uint32_t cap = total > 16U ? 16U : total;
+    if (enum_devs(ctx->instance, &cap, devs) < 0 || cap == 0 || !devs[0]) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
+    ctx->phys_dev = devs[0];
+    uint8_t props[2048];
+    memset(props, 0, sizeof(props));
+    get_props(ctx->phys_dev, props);
+    memcpy(ctx->gpu_name, props + 20, 255);
+    ctx->gpu_name[255] = '\0';
+
+    float prio = 1.0f;
+    EdenVkDeviceQueueCreateInfo qci = {0};
+    qci.sType = 2;
+    qci.queueFamilyIndex = 0;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+
+    const char *dev_exts[1] = {"VK_KHR_swapchain"};
+    EdenVkDeviceCreateInfo dci = {0};
+    dci.sType = 3;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = 1;
+    dci.ppEnabledExtensionNames = dev_exts;
+
+    if (create_dev(ctx->phys_dev, &dci, NULL, &ctx->device) != 0 || !ctx->device) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
+    ctx->graphics_queue_family = 0;
+    get_queue(ctx->device, 0, 0, &ctx->graphics_queue);
+
+    pfn_vkCreateSwapchainKHR create_sc = NULL;
+    pfn_vkGetSwapchainImagesKHR get_sc_imgs = NULL;
+    void *s_csc = get_dev_proc(ctx->device, "vkCreateSwapchainKHR");
+    void *s_gsi = get_dev_proc(ctx->device, "vkGetSwapchainImagesKHR");
+    memcpy(&create_sc, &s_csc, sizeof(create_sc));
+    memcpy(&get_sc_imgs, &s_gsi, sizeof(get_sc_imgs));
+    if (!create_sc || !get_sc_imgs) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
+
+    EdenVkSwapchainCreateInfoKHR sci = {0};
+    sci.sType = 1000001000u;
+    sci.surface = ctx->vk_surface;
+    sci.minImageCount = 2;
+    sci.imageFormat = 44u;
+    sci.imageColorSpace = 0u;
+    sci.extent_w = (uint32_t)width;
+    sci.extent_h = (uint32_t)height;
+    sci.imageArrayLayers = 1;
+    sci.imageUsage = 0x12u;
+    sci.imageSharingMode = 0;
+    sci.preTransform = 1;
+    sci.compositeAlpha = 1;
+    sci.presentMode = 2;
+    sci.clipped = 1;
+
+    if (create_sc(ctx->device, &sci, NULL, &ctx->vk_swapchain) != 0 || !ctx->vk_swapchain) {
+        edenvk_destroy_device(ctx);
+        return -1;
+    }
+    get_sc_imgs(ctx->device, ctx->vk_swapchain, &ctx->swapchain_image_count, NULL);
+    return 0;
+}
+
 void edenvk_destroy_device(EdenVkContext *ctx) {
     if (!ctx) return;
     if (ctx->vk_lib && ctx->instance) {
@@ -395,17 +590,28 @@ void edenvk_destroy_device(EdenVkContext *ctx) {
         void *sym = dlsym(ctx->vk_lib, "vkGetInstanceProcAddr");
         memcpy(&get_proc, &sym, sizeof(get_proc));
         if (get_proc) {
-            if (ctx->vk_surface) {
-                pfn_vkDestroySurfaceKHR destroy_surf = NULL;
-                void *s_ds = get_proc(ctx->instance, "vkDestroySurfaceKHR");
-                memcpy(&destroy_surf, &s_ds, sizeof(destroy_surf));
-                if (destroy_surf) destroy_surf(ctx->instance, ctx->vk_surface, NULL);
+            if (ctx->device && ctx->vk_swapchain) {
+                pfn_vkGetDeviceProcAddr get_dev_proc = NULL;
+                void *s_gdp = get_proc(ctx->instance, "vkGetDeviceProcAddr");
+                memcpy(&get_dev_proc, &s_gdp, sizeof(get_dev_proc));
+                if (get_dev_proc) {
+                    pfn_vkDestroySwapchainKHR destroy_sc = NULL;
+                    void *s_dsc = get_dev_proc(ctx->device, "vkDestroySwapchainKHR");
+                    memcpy(&destroy_sc, &s_dsc, sizeof(destroy_sc));
+                    if (destroy_sc) destroy_sc(ctx->device, ctx->vk_swapchain, NULL);
+                }
             }
             if (ctx->device) {
                 pfn_vkDestroyDevice destroy_dev = NULL;
                 void *s_dd = get_proc(ctx->instance, "vkDestroyDevice");
                 memcpy(&destroy_dev, &s_dd, sizeof(destroy_dev));
                 if (destroy_dev) destroy_dev(ctx->device, NULL);
+            }
+            if (ctx->vk_surface) {
+                pfn_vkDestroySurfaceKHR destroy_surf = NULL;
+                void *s_ds = get_proc(ctx->instance, "vkDestroySurfaceKHR");
+                memcpy(&destroy_surf, &s_ds, sizeof(destroy_surf));
+                if (destroy_surf) destroy_surf(ctx->instance, ctx->vk_surface, NULL);
             }
             pfn_vkDestroyInstance destroy_inst = NULL;
             void *s_di = get_proc(ctx->instance, "vkDestroyInstance");
