@@ -49,6 +49,10 @@ typedef struct {
     uint32_t kind;
     uint32_t block_height_log2;
     uint64_t cpu_va;
+    int64_t timestamp;
+    int32_t crop[4];
+    uint32_t scaling_mode;
+    uint32_t transform;
 } HleViQueuedFrame;
 
 static pthread_mutex_t g_vi_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -91,6 +95,25 @@ int hle_vi_get_last_queued_frame(
     if (out_stride) *out_stride = g_vi_last_frame.stride;
     if (out_format) *out_format = g_vi_last_frame.format;
     if (out_cpu_va) *out_cpu_va = g_vi_last_frame.cpu_va;
+    pthread_mutex_unlock(&g_vi_mtx);
+    return 0;
+}
+
+int hle_vi_get_last_queued_meta(
+    int64_t *out_timestamp,
+    int32_t out_crop[4],
+    uint32_t *out_scaling_mode,
+    uint32_t *out_transform
+) {
+    pthread_mutex_lock(&g_vi_mtx);
+    if (!g_vi_last_frame.valid) {
+        pthread_mutex_unlock(&g_vi_mtx);
+        return -1;
+    }
+    if (out_timestamp) *out_timestamp = g_vi_last_frame.timestamp;
+    if (out_crop) memcpy(out_crop, g_vi_last_frame.crop, sizeof(g_vi_last_frame.crop));
+    if (out_scaling_mode) *out_scaling_mode = g_vi_last_frame.scaling_mode;
+    if (out_transform) *out_transform = g_vi_last_frame.transform;
     pthread_mutex_unlock(&g_vi_mtx);
     return 0;
 }
@@ -218,6 +241,10 @@ static void vi_parse_nv_graphic_buffer(HleViSlot *s) {
     if (!s->prealloc_valid || s->prealloc_len <= 8u) return;
     const uint8_t *gb = s->prealloc_buf + 8u;
     size_t gb_len = s->prealloc_len - 8u;
+    s->nvmap_handle = 0u;
+    s->offset = 0u;
+    s->kind = 0u;
+    s->block_height_log2 = 0u;
     if (gb_len >= 0x14u) {
         s->width = vi_rd32(gb, gb_len, 0x04u);
         s->height = vi_rd32(gb, gb_len, 0x08u);
@@ -227,6 +254,10 @@ static void vi_parse_nv_graphic_buffer(HleViSlot *s) {
     if (gb_len >= 0x7Cu) {
         s->nvmap_handle = vi_rd32(gb, gb_len, 0x74u);
         s->offset = vi_rd32(gb, gb_len, 0x78u);
+    }
+    /* Fallback to native_handle+0x10 (gb+0x2C) when surface hMem at gb+0x74 is zero or omitted. */
+    if (s->nvmap_handle == 0u && gb_len >= 0x30u) {
+        s->nvmap_handle = vi_rd32(gb, gb_len, 0x2Cu);
     }
     if (gb_len >= 0x84u) {
         s->kind = vi_rd32(gb, gb_len, 0x7Cu);
@@ -326,6 +357,19 @@ static void vi_handle_binder_transact(HleCmifCtx *ctx) {
     }
     case 7u: { /* QUEUE_BUFFER(i32 slot, QueueBufferInput) -> QueueBufferOutput, status */
         uint32_t slot = vi_pin_u32(&pin);
+        /*
+         * FlattenableHelper prepends {u32 flat_size, u32 fd_count} (8 bytes)
+         * before QueueBufferInput; skip it when present while keeping
+         * compatibility with legacy unprefixed short parcels.
+         */
+        size_t rem = (pin.pos <= pin.n) ? (pin.n - pin.pos) : 0u;
+        if (rem >= 0x4Cu) {
+            uint32_t flat_size = vi_rd32(pin.d, pin.n, pin.pos);
+            uint32_t fd_count = vi_rd32(pin.d, pin.n, pin.pos + 4u);
+            if (flat_size >= 0x24u && fd_count <= 8u && (size_t)flat_size <= rem - 8u) {
+                pin.pos += 8u;
+            }
+        }
         int64_t ts = (pin.n - pin.pos >= 8u) ? (int64_t)vi_pin_u64(&pin) : 0LL;
         (void)vi_pin_u32(&pin); /* is_auto_timestamp */
         int32_t crop[4] = { 0, 0, 0, 0 };
@@ -380,6 +424,10 @@ static void vi_handle_binder_transact(HleCmifCtx *ctx) {
             g_vi_last_frame.kind = s->kind;
             g_vi_last_frame.block_height_log2 = s->block_height_log2;
             g_vi_last_frame.cpu_va = cpu_va;
+            g_vi_last_frame.timestamp = s->timestamp;
+            memcpy(g_vi_last_frame.crop, s->crop, sizeof(s->crop));
+            g_vi_last_frame.scaling_mode = s->scaling_mode;
+            g_vi_last_frame.transform = s->transform;
             pthread_mutex_unlock(&g_vi_mtx);
 
             call_present = 1;
