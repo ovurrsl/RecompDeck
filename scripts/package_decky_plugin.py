@@ -28,7 +28,7 @@ REQUIRED_RELATIVE_PATHS = (
 )
 
 
-SKIP_AUDIT_DIRS = {"node_modules", ".git", "target", "__pycache__"}
+SKIP_AUDIT_DIRS = {"node_modules", ".git", "target", "__pycache__", "external_refs"}
 
 
 def audit_tree_hygiene(repo_root: Path) -> List[Path]:

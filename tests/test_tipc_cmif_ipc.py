@@ -485,7 +485,7 @@ int main(void) {
     if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 16) != 1u) return 9;
     uint32_t appf_obj = read_u32(tls + 48);
 
-    /* 4. CommonStateGetter: GetEventHandle (0) copy handle + ReceiveMessage (1) 0x680 + focus (9) + res (60) */
+    /* 4. CommonStateGetter: GetEventHandle (0) copy handle + ReceiveMessage (1) pops FocusStateChanged(15) then 0x680 + focus (9) + res (60) */
     prep_domain(tls, sizeof(tls), csg_obj, 0u);
     if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0) return 10;
     if ((read_u32(tls + 4) & (1u << 31)) == 0u) return 11;
@@ -499,7 +499,10 @@ int main(void) {
     if (hle_ipc_handle_cmif(oe_h, small_tls, sizeof(small_tls)) != -1) return 15;
 
     prep_domain(tls, sizeof(tls), csg_obj, 1u);
-    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u64(tls + 40) != 0x680ULL) return 16;
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u64(tls + 40) != 0ULL ||
+        read_u32(tls + 48) != 15u) return 16;
+    prep_domain(tls, sizeof(tls), csg_obj, 1u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u64(tls + 40) != 0x680ULL) return 160;
 
     prep_domain(tls, sizeof(tls), csg_obj, 9u);
     if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 48) != 1u) return 17;
@@ -547,6 +550,45 @@ int main(void) {
     prep_cmif(tls, sizeof(tls), 0u);
     if (hle_ipc_handle_cmif(HLE_HANDLE_HID_SHM, tls, sizeof(tls)) != 0 ||
         read_u32(tls + 8) != 2u || read_u32(tls + 12) != HLE_HANDLE_HID_SHM) return 29;
+
+    /* 7. time shared memory & steady clock, aoc:u, and pctl */
+    prep_cmif(tls, sizeof(tls), 20u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_TIME, tls, sizeof(tls)) != 0 ||
+        read_u32(tls + 8) != 2u || read_u32(tls + 12) != HLE_HANDLE_TIME_SHM) return 30;
+    prep_cmif(tls, sizeof(tls), 2u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_TIME, tls, sizeof(tls)) != 0 ||
+        read_u32(tls + 12) != HLE_HANDLE_TIME_STEADY) return 31;
+    prep_cmif(tls, sizeof(tls), 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_TIME_STEADY, tls, sizeof(tls)) != 0 ||
+        read_u64(tls + 32) < 3600ULL) return 32;
+
+    prep_cmif(tls, sizeof(tls), 5u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_AOC, tls, sizeof(tls)) != 0 ||
+        read_u64(tls + 32) != 0x0100000000002000ULL) return 33;
+    prep_cmif(tls, sizeof(tls), 8u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_AOC, tls, sizeof(tls)) != 0 ||
+        read_u32(tls + 8) != 2u || read_u32(tls + 12) != HLE_HANDLE_AOC_EVENT) return 34;
+
+    prep_cmif(tls, sizeof(tls), 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_PCTL, tls, sizeof(tls)) != 0 ||
+        read_u32(tls + 12) != HLE_HANDLE_PCTL_SVC) return 35;
+
+    prep_cmif(tls, sizeof(tls), 1207u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_PCTL_SVC, tls, sizeof(tls)) != 0 ||
+        read_u32(tls + 8) != 2u || read_u32(tls + 12) != HLE_HANDLE_PCTL_EVENT) return 36;
+
+    /* ILockAccessor::TryLock ignores dirty bytes past raw_end (8 words = 32B -> no payload) */
+    prep_domain(tls, sizeof(tls), csg_obj, 30u);
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 16) != 1u) return 37;
+    uint32_t lock_obj = read_u32(tls + 48);
+    prep_domain(tls, sizeof(tls), lock_obj, 1u);
+    write_u32(tls + 4, 8u); /* raw section ends at 16 + 32 = 48 (before byte 48) */
+    tls[48] = 0xFFu;
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 12) != 0u) return 38;
+    prep_domain(tls, sizeof(tls), lock_obj, 1u);
+    tls[48] = 1u; /* raw_words = 12 in prep_domain covers byte 48 -> returns launch event */
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 ||
+        read_u32(tls + 12) != HLE_HANDLE_OE_LAUNCH_EVENT) return 39;
 
     printf("OE_EARLY_BOOT_SERVICES_OK\n");
     return 0;
@@ -638,7 +680,7 @@ int _start(void) {
     if (svc_send_sync(oe_h) != 0 || tls[4] != 1u) return 8;
     u32 appf_obj = tls[12];
 
-    /* GetEventHandle (copy handle @ +12), GetCurrentFocusState (1), ReceiveMessage (0x680) */
+    /* GetEventHandle (copy handle @ +12), GetCurrentFocusState (1), ReceiveMessage (15, then 0x680) */
     domain_req(tls, csg_obj, 0u);
     if (svc_send_sync(oe_h) != 0 || tls[2] != 2u || tls[3] == 0u || tls[8] != 0x4F434653u) return 9;
 
@@ -646,7 +688,9 @@ int _start(void) {
     if (svc_send_sync(oe_h) != 0 || tls[12] != 1u) return 10;
 
     domain_req(tls, csg_obj, 1u);
-    if (svc_send_sync(oe_h) != 0 || tls[10] != 0x680u) return 11;
+    if (svc_send_sync(oe_h) != 0 || tls[10] != 0u || tls[12] != 15u) return 11;
+    domain_req(tls, csg_obj, 1u);
+    if (svc_send_sync(oe_h) != 0 || tls[10] != 0x680u) return 110;
 
     /* NotifyRunning (1) & GetDesiredLanguage ("en-US") */
     domain_req(tls, appf_obj, 40u);
@@ -1201,6 +1245,29 @@ int main(void) {
     if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL) return 63;
     memcpy(&st, arena + qinfo + 16, 4);
     if (st != 0u) return 64;
+
+    /* TimeSharedMemory population via svcMapSharedMemory(HLE_HANDLE_TIME_SHM, ...) */
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_HANDLE_TIME_SHM;
+    r[1] = HLE_GUEST_STACK_BASE + 0x30000ULL;
+    r[2] = 0x1000ULL;
+    r[3] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_SHARED_MEMORY, r) != 0ULL) return 75;
+    uint64_t steady_ns = 0;
+    memcpy(&steady_ns, arena + HLE_GUEST_STACK_BASE + 0x30008ULL, 8);
+    if (steady_ns != 3600ULL * 1000000000ULL) return 76;
+
+    /* Bad size / unmapped VA for TimeSharedMemory must fail cleanly */
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_HANDLE_TIME_SHM;
+    r[1] = HLE_GUEST_STACK_BASE + 0x30000ULL;
+    r[2] = 0x800ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_SHARED_MEMORY, r) == 0ULL) return 77;
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_HANDLE_TIME_SHM;
+    r[1] = 0x1000ULL;
+    r[2] = 0x1000ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_SHARED_MEMORY, r) == 0ULL) return 78;
 
     munmap(arena, arena_sz);
     printf("SVC_GET_INFO_OK\n");
