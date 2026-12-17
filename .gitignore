@@ -17,3 +17,6 @@ native_runner/build_obj/
 
 # Live Antigravity→Grok handoff (schema: handoff.example.json)
 .agent/handoff.json
+
+# Local open-source reference clones and temporary binary analysis files
+external_refs/
