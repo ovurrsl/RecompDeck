@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Incremental function-override patcher for cached multi-module RecompDeck builds.
 
-Re-lifts only targeted functions (system-register TLS accessors and/or recovered
-jump-table switch functions) from extracted NSO modules, compiles them in small
+Re-lifts only targeted functions (system-register TLS accessors, recovered
+jump-table switch functions, and/or bit-manipulation/NEON popcount functions) from extracted NSO modules, compiles them in small
 -O0 shards, weakens colliding symbols in recent cached object chunks via
 `objcopy`, links a patched shared library without touching non-target chunks,
 and disarms recoverable UBSan handlers (`push rbp` -> `ret`).
@@ -28,6 +28,7 @@ sys.path.insert(0, str(REPO_ROOT / "py_modules"))
 from a64_lifter import (  # noqa: E402
     GUEST_TLS_BASE,
     UNRESOLVED_PC_TRAP_C,
+    find_bitops_functions,
     find_jumptable_targets,
     find_tpidr_functions,
     lift_arm64_text_to_c,
@@ -55,6 +56,7 @@ _FN_DEF_RE = re.compile(
     re.MULTILINE,
 )
 _FN_CALL_RE = re.compile(r"\b(recomp_fn_[0-9A-Fa-f]{10})\(")
+_OLD_OVERRIDE_SYM_RE = re.compile(r"^__recomp_old_\d+_(.+)$")
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,9 @@ def find_target_pcs_for_module(
 
     if "tpidr" in modes:
         targets.update(find_tpidr_functions(text, text_base, sorted_starts))
+
+    if "bitops" in modes or "extr" in modes:
+        targets.update(find_bitops_functions(text, text_base, sorted_starts))
 
     if "jumptable" in modes and rodata:
         jt_map = find_jumptable_targets(text, text_base, rodata, rodata_base)
@@ -237,6 +242,11 @@ def scan_defined_global_symbols(obj_paths: Sequence[Path], nm_bin: str = "nm") -
     return mapping
 
 
+def build_redefine_syms_lines(overlap: Sequence[str], chunk_idx: int) -> List[str]:
+    """Format `old new` rename pairs for `objcopy --redefine-syms`."""
+    return [f"{sym} __recomp_old_{chunk_idx}_{sym}" for sym in overlap]
+
+
 def weaken_colliding_objects(
     chunk_objs: Sequence[Path],
     chunk_syms: Dict[Path, Set[str]],
@@ -244,26 +254,134 @@ def weaken_colliding_objects(
     weak_dir: Path,
     objcopy_bin: str = "objcopy",
 ) -> Tuple[List[Path], int]:
-    """Copy colliding chunks to `weak_dir` and weaken overridden symbols via `objcopy`."""
+    """Copy colliding chunks to `weak_dir` and rename overridden symbols via `objcopy --redefine-syms`."""
     weak_dir.mkdir(parents=True, exist_ok=True)
     final_objs: List[Path] = []
-    weakened_count = 0
-    for obj in chunk_objs:
+    renamed_count = 0
+    for idx, obj in enumerate(chunk_objs):
         overlap = sorted(chunk_syms.get(obj, set()) & override_syms)
         if not overlap:
             final_objs.append(obj)
             continue
         dst = weak_dir / obj.name
-        sym_file = weak_dir / f"{obj.stem}.weaken.txt"
+        sym_file = weak_dir / f"{obj.stem}.redefine.txt"
         shutil.copy2(obj, dst)
-        sym_file.write_text("\n".join(overlap) + "\n", encoding="utf-8")
+        sym_file.write_text("\n".join(build_redefine_syms_lines(overlap, idx)) + "\n", encoding="utf-8")
         subprocess.run(
-            [objcopy_bin, f"--weaken-symbols={sym_file}", str(dst)],
+            [objcopy_bin, f"--redefine-syms={sym_file}", str(dst)],
             check=True,
         )
         final_objs.append(dst)
-        weakened_count += 1
-    return final_objs, weakened_count
+        renamed_count += 1
+    return final_objs, renamed_count
+
+
+def _read_elf64_load_segments(fh) -> List[Tuple[int, int, int, int]]:
+    """Return `(p_vaddr, p_vaddr + p_filesz, p_offset, p_filesz)` tuples for ELF64 `PT_LOAD` segments."""
+    fh.seek(0)
+    ehdr = fh.read(64)
+    if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF" or ehdr[4] != 2:
+        raise ValueError("Expected 64-bit ELF shared object")
+    e_phoff = struct.unpack_from("<Q", ehdr, 32)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 54)
+    segments: List[Tuple[int, int, int, int]] = []
+    for idx in range(e_phnum):
+        fh.seek(e_phoff + idx * e_phentsize)
+        ph = fh.read(56)
+        if len(ph) < 56:
+            continue
+        p_type = struct.unpack_from("<I", ph, 0)[0]
+        if p_type == 1:  # PT_LOAD
+            p_offset, p_vaddr, _, p_filesz = struct.unpack_from("<QQQQ", ph, 8)
+            segments.append((p_vaddr, p_vaddr + p_filesz, p_offset, p_filesz))
+    return segments
+
+
+def _va_to_file_offset(
+    segments: Sequence[Tuple[int, int, int, int]],
+    va: int,
+    needed_bytes: int = 1,
+) -> Optional[int]:
+    """Map an ELF virtual address range `[va, va + needed_bytes)` to a file offset."""
+    for seg_start, seg_end, p_off, _ in segments:
+        if seg_start <= va and va + needed_bytes <= seg_end:
+            return p_off + (va - seg_start)
+    return None
+
+
+def parse_nm_defined_symbols(nm_stdout: str) -> Dict[str, Tuple[int, Optional[int], str]]:
+    """Parse `nm --defined-only [-S]` lines into `{sym_name: (va, size_or_none, sym_type)}`."""
+    parsed: Dict[str, Tuple[int, Optional[int], str]] = {}
+    for line in nm_stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) == 4:
+            addr_s, size_s, sym_type, sym_name = parts
+            if len(sym_type) != 1:
+                continue
+            try:
+                va = int(addr_s, 16)
+                size: Optional[int] = int(size_s, 16)
+            except ValueError:
+                continue
+        elif len(parts) == 3:
+            addr_s, sym_type, sym_name = parts
+            if len(sym_type) != 1:
+                continue
+            try:
+                va = int(addr_s, 16)
+            except ValueError:
+                continue
+            size = None
+        else:
+            continue
+        parsed[sym_name] = (va, size, sym_type)
+    return parsed
+
+
+def patch_override_trampolines(so_path: Path, nm_bin: str = "nm") -> List[str]:
+    """Patch 5-byte `jmp rel32` (`E9`) trampolines from renamed old chunk functions to active overrides."""
+    res = subprocess.run(
+        [nm_bin, "--defined-only", "-S", str(so_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    syms = parse_nm_defined_symbols(res.stdout)
+    trampolines: List[Tuple[str, int, int]] = []
+    for sym_name, (old_va, old_size, sym_type) in syms.items():
+        m = _OLD_OVERRIDE_SYM_RE.match(sym_name)
+        if not m or sym_type not in ("T", "t", "W", "w"):
+            continue
+        if old_size is not None and old_size < 5:
+            continue
+        target_name = m.group(1)
+        target_info = syms.get(target_name)
+        if target_info is None:
+            continue
+        new_va, _, new_type = target_info
+        if new_type not in ("T", "t", "W", "w"):
+            continue
+        trampolines.append((sym_name, old_va, new_va))
+
+    if not trampolines:
+        return []
+
+    patched: List[str] = []
+    with so_path.open("r+b") as fh:
+        segments = _read_elf64_load_segments(fh)
+        for sym_name, old_va, new_va in sorted(trampolines):
+            file_off = _va_to_file_offset(segments, old_va, needed_bytes=5)
+            if file_off is None:
+                continue
+            delta = new_va - (old_va + 5)
+            if not (-(1 << 31) <= delta < (1 << 31)):
+                raise ValueError(
+                    f"Trampoline jump out of int32 range for {sym_name}: 0x{old_va:x} -> 0x{new_va:x} (delta={delta})"
+                )
+            fh.seek(file_off)
+            fh.write(b"\xe9" + struct.pack("<i", delta))
+            patched.append(sym_name)
+    return patched
 
 
 def patch_ubsan_handlers(so_path: Path, nm_bin: str = "nm") -> List[str]:
@@ -275,40 +393,20 @@ def patch_ubsan_handlers(so_path: Path, nm_bin: str = "nm") -> List[str]:
         text=True,
     )
     target_set = set(RECOVERABLE_UBSAN_HANDLERS)
-    va_by_name: Dict[str, int] = {}
-    for line in res.stdout.splitlines():
-        parts = line.strip().split()
-        if len(parts) >= 3 and parts[-1] in target_set:
-            va_by_name[parts[-1]] = int(parts[0], 16)
+    syms = parse_nm_defined_symbols(res.stdout)
+    va_by_name = {name: info[0] for name, info in syms.items() if name in target_set}
 
     if not va_by_name:
         return []
 
     patched: List[str] = []
     with so_path.open("r+b") as fh:
-        ehdr = fh.read(64)
-        if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF" or ehdr[4] != 2:
-            raise ValueError(f"Expected 64-bit ELF shared object: {so_path}")
-        e_phoff = struct.unpack_from("<Q", ehdr, 32)[0]
-        e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 54)
-        segments: List[Tuple[int, int, int, int]] = []
-        for idx in range(e_phnum):
-            fh.seek(e_phoff + idx * e_phentsize)
-            ph = fh.read(56)
-            p_type = struct.unpack_from("<I", ph, 0)[0]
-            if p_type == 1:  # PT_LOAD
-                p_offset, p_vaddr, _, p_filesz = struct.unpack_from("<QQQQ", ph, 8)
-                segments.append((p_vaddr, p_vaddr + p_filesz, p_offset, p_filesz))
-
+        segments = _read_elf64_load_segments(fh)
         for name in RECOVERABLE_UBSAN_HANDLERS:
             va = va_by_name.get(name)
             if va is None:
                 continue
-            file_off: Optional[int] = None
-            for seg_start, seg_end, p_off, _ in segments:
-                if seg_start <= va < seg_end:
-                    file_off = p_off + (va - seg_start)
-                    break
+            file_off = _va_to_file_offset(segments, va, needed_bytes=1)
             if file_off is None:
                 continue
             fh.seek(file_off)
@@ -417,8 +515,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--output-so", required=True, type=Path, help="Destination patched shared library")
     parser.add_argument(
         "--modes",
-        default="tpidr,jumptable",
-        help="Comma-separated override modes: tpidr,jumptable (default: tpidr,jumptable)",
+        default="tpidr,jumptable,bitops",
+        help="Comma-separated override modes: tpidr,jumptable,bitops (or extr) (default: tpidr,jumptable,bitops)",
     )
     parser.add_argument("--zig", default="/home/deck/zig/zig", help="Path to zig compiler binary")
     parser.add_argument("--nm", default="nm", help="Path to nm binary")
@@ -439,7 +537,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     modes = {m.strip().lower() for m in args.modes.split(",") if m.strip()}
-    unknown = modes - {"tpidr", "jumptable"}
+    unknown = modes - {"tpidr", "jumptable", "bitops", "extr"}
     if unknown:
         raise SystemExit(f"Unknown --modes values: {sorted(unknown)}")
 
@@ -507,7 +605,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.work_dir / "weak_chunks",
         objcopy_bin=args.objcopy,
     )
-    print(f"[patch] Weakened colliding symbols in {weakened_count}/{len(chunk_objs)} cached chunks")
+    print(f"[patch] Renamed colliding symbols in {weakened_count}/{len(chunk_objs)} cached chunks")
 
     args.output_so.parent.mkdir(parents=True, exist_ok=True)
     print(f"[patch] Linking {args.output_so}...")
@@ -532,6 +630,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     dst_pcs = args.output_so.with_suffix(".recomp_pcs")
     if args.recomp_pcs.resolve() != dst_pcs.resolve():
         shutil.copy2(args.recomp_pcs, dst_pcs)
+
+    patched_trampolines = patch_override_trampolines(args.output_so, nm_bin=args.nm)
+    print(f"[patch] Patched {len(patched_trampolines)} intra-chunk override trampolines")
 
     patched_ubsan = patch_ubsan_handlers(args.output_so, nm_bin=args.nm)
     print(f"[patch] UBSan handlers disarmed: {len(patched_ubsan)} ({', '.join(patched_ubsan)})")
