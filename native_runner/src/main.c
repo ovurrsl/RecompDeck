@@ -56,6 +56,7 @@
 const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
     { GUEST_CODE_BASE, GUEST_CODE_SIZE }, { GUEST_HEAP_BASE, GUEST_HEAP_SIZE },
     { GUEST_STACK_BASE, GUEST_STACK_SIZE }, { GUEST_TLS_BASE, GUEST_TLS_SIZE },
+    { HLE_GUEST_HID_BASE, HLE_HID_SHMEM_SIZE },
     { GUEST_SDK_BASE, GUEST_SDK_SIZE }, { GUEST_SUBSDK_BASE, GUEST_SUBSDK_SIZE },
 };
 const size_t GUEST_WINDOWS_COUNT = sizeof(GUEST_WINDOWS) / sizeof(GUEST_WINDOWS[0]);
@@ -319,6 +320,7 @@ int main(int argc, char **argv) {
     const char *title_id = NULL;
     const char *explicit_lib = NULL;
     const char *patches_path = NULL;
+    int present_test = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--run") == 0 && i + 1 < argc) {
@@ -327,7 +329,19 @@ int main(int argc, char **argv) {
             explicit_lib = argv[++i];
         } else if (strcmp(argv[i], "--patches") == 0 && i + 1 < argc) {
             patches_path = argv[++i];
+        } else if (strcmp(argv[i], "--present-test") == 0) {
+            present_test = 1;
         }
+    }
+
+    if (present_test) {
+        EdenVkContext vctx;
+        if (edenvk_init_windowed_swapchain(&vctx, "RecompDeck", 1280, 800) != 0) {
+            return 1;
+        }
+        int prc = edenvk_present_solid_color(&vctx, 0.1f, 0.4f, 0.8f);
+        edenvk_destroy_device(&vctx);
+        return prc == 0 ? 0 : 1;
     }
 
     if (!title_id && !explicit_lib) {
@@ -376,6 +390,10 @@ int main(int argc, char **argv) {
         }
     }
     hle_kernel_init(guest_base, GUEST_ARENA_SIZE);
+    const char *romfs_env = getenv("RECOMPDECK_ROMFS_ROOT");
+    if (romfs_env && romfs_env[0]) {
+        hle_fs_set_romfs_root(romfs_env);
+    }
     /* --load <file>@<hexaddr>: copy pre-relocated segment images into guest memory */
     for (int i = 1; i + 1 < argc; i++) {
         if (strcmp(argv[i], "--load") != 0) continue;
@@ -485,6 +503,41 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[deck-recomp-runner] applied %u relocation patches\n", patch_count);
     }
 
+    /* The SDK expects *(TPIDRRO_EL0 + 0x1F8) to point at its TLS context
+       struct (rtld installs it at load; our lifter materializes
+       TPIDRRO_EL0 as GUEST_TLS_BASE).  Point the slot at zeroed scratch
+       inside the TLS window so early nn::os readers/writers stay mapped.
+       The word at context+0x1B0 is the current thread id: nn::os compares
+       it against mutex owner words (which start at 0), so a zero thread id
+       makes every unlocked mutex look owned by this thread and SdkMutexType
+       ::Lock aborts.  Seed it with a non-zero id. */
+    *(uint64_t *)(guest_base + GUEST_TLS_BASE + 0x1F8) = GUEST_TLS_BASE + 0x800;
+    *(uint32_t *)(guest_base + GUEST_TLS_BASE + 0x800 + 0x1B0) = 1;
+
+    /* nn::os heap manager free-list sentinel.  g_OsResourceManagerStorage
+       (sdk BSS 0xB92018) holds the MemoryHeapManager at +0x3F0; its intrusive
+       free-list head lives at manager+0x20 and must point at the sentinel node
+       at manager+0x18 (which points at itself) for an empty list.  Normally the
+       OsResourceManager constructor (sdk init_array) does this, but nninitStartup
+       calls SetHeapSize before that runs, and a zero head makes it walk *(0+8). */
+    {
+        const uint64_t mgr = GUEST_SDK_BASE + 0xB92408ULL;
+        const uint64_t sentinel = mgr + 0x18ULL;
+        *(uint64_t *)(guest_base + sentinel + 0x00) = sentinel;
+        *(uint64_t *)(guest_base + sentinel + 0x08) = sentinel;
+        *(uint64_t *)(guest_base + mgr + 0x20) = sentinel;
+    }
+    /* ThreadManager (g_OsResourceManagerStorage+0xF0) intrusive thread list.
+       ThreadManager::ThreadManager plants the sentinel at +0x1D0 and points
+       +0x1D8 at it.  SdkAllocateTlsSlot walks that list before the constructor
+       runs; a zero head is followed as a node and faults. */
+    {
+        const uint64_t tm = GUEST_SDK_BASE + 0xB92108ULL;
+        const uint64_t sentinel = tm + 0x1D0ULL;
+        *(uint64_t *)(guest_base + tm + 0x1D0) = sentinel;
+        *(uint64_t *)(guest_base + tm + 0x1D8) = sentinel;
+    }
+
     void *handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         fprintf(stderr, "[deck-recomp-runner] dlopen(%s) failed: %s\n", lib_path, dlerror());
@@ -567,13 +620,22 @@ int main(int argc, char **argv) {
             typedef uint64_t (*recomp_fn_ptr_t)(const RecompHostAPI_v1 *, uint64_t *, uint64_t);
             typedef recomp_fn_ptr_t (*recomp_lookup_fn_t)(uint64_t);
             recomp_lookup_fn_t lookup = (recomp_lookup_fn_t)dlsym(handle, "recomp_lookup_fn");
-            uint64_t off = strtoull(entry_off_env, NULL, 0);
-            recomp_fn_ptr_t fn = lookup ? lookup(GUEST_CODE_BASE + off) : NULL;
-            if (!fn) {
-                fprintf(stderr, "[deck-recomp-runner] entry override offset 0x%llX not found\n",
-                        (unsigned long long)off);
-                rc = 2;
-            } else {
+            /* Comma-separated offset list runs each entry in-process in
+               order (rtld dependency order: sdk _init, subsdk0 _init, then
+               main _init).  A single offset keeps the old behavior. */
+            char *seq = strdup(entry_off_env);
+            char *saveptr = NULL;
+            char *tok = strtok_r(seq, ",", &saveptr);
+            rc = 0;
+            while (tok) {
+                uint64_t off = strtoull(tok, NULL, 0);
+                recomp_fn_ptr_t fn = lookup ? lookup(GUEST_CODE_BASE + off) : NULL;
+                if (!fn) {
+                    fprintf(stderr, "[deck-recomp-runner] entry override offset 0x%llX not found\n",
+                            (unsigned long long)off);
+                    rc = 2;
+                    break;
+                }
                 static uint64_t entry_regs[32];
                 memset(entry_regs, 0, sizeof(entry_regs));
                 uint64_t sp = GUEST_STACK_BASE + GUEST_STACK_SIZE - 0x1000;
@@ -583,7 +645,9 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "[deck-recomp-runner] entry override returned %d x0=0x%llX x1=0x%llX x2=0x%llX\n",
                         rc, (unsigned long long)entry_regs[0], (unsigned long long)entry_regs[1],
                         (unsigned long long)entry_regs[2]);
+                tok = strtok_r(NULL, ",", &saveptr);
             }
+            free(seq);
         } else {
             rc = entry(&api);
         }

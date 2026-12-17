@@ -208,6 +208,21 @@ class TestNeonAndFpLifter(unittest.TestCase):
         self.assertIn("memset(recomp_v, 0, sizeof(recomp_v));", joined)
         self.assertNotIn("unhandled a64", joined)
 
+    def test_dead_flag_elimination_skips_unused_nzcv(self):
+        # Function with ADDS X0, X0, #1; RET (flags never read)
+        dead_text = b"".join(struct.pack("<I", w) for w in [0xB1000400, 0xD65F03C0])
+        dead_fn = lift_arm64_text_to_c(dead_text).c_functions[0]
+        self.assertNotIn("fl_n", dead_fn)
+        self.assertNotIn("fl_z", dead_fn)
+        self.assertNotIn("fl_c", dead_fn)
+        self.assertNotIn("fl_v", dead_fn)
+
+        # Function with SUBS X1, X1, #1; B.NE -4; RET (flags read by B.NE)
+        live_text = b"".join(struct.pack("<I", w) for w in [0xF1000421, 0x54FFFFE1, 0xD65F03C0])
+        live_fn = lift_arm64_text_to_c(live_text).c_functions[0]
+        self.assertIn("int fl_n = 0, fl_z = 0, fl_c = 0, fl_v = 0;", live_fn)
+        self.assertIn("fl_z = (_r == 0);", live_fn)
+
 
 if __name__ == "__main__":
     unittest.main()

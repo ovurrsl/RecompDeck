@@ -1,4 +1,5 @@
 ﻿# SPDX-License-Identifier: MIT
+import re
 import struct
 from dataclasses import dataclass
 from typing import Callable, Iterable, List, Optional, Sequence, Set, Tuple
@@ -1852,11 +1853,277 @@ def decode_fp_neon_instruction(insn: int, pc: int) -> Optional[str]:
     return None
 
 
+def _fn_reads_flags(fn_insns: Sequence[int]) -> bool:
+    """Return True if any instruction in the function reads NZCV flags."""
+    for w in fn_insns:
+        if (
+            (w & 0xFF000010) == 0x54000000      # B.cond
+            or (w & 0x1FE00000) == 0x1A800000   # CSEL/CSINC/CSINV/CSNEG
+            or (w & 0x5F200C00) == 0x1E200C00   # FCSEL
+            or (w & 0x3FE00410) == 0x3A400000   # CCMP/CCMN
+            or (w & 0xFF200C00) == 0x1E200400   # FCCMP/FCCMPE
+            or (w & 0x1FE0FC00) == 0x1A000000   # ADC/ADCS/SBC/SBCS
+        ):
+            return True
+    return False
+
+
+def _adr_target(w: int, pc: int) -> Optional[Tuple[int, int]]:
+    """ADR Xd, label -> (rd, absolute target). None if `w` is not ADR."""
+    if (w & 0x9F000000) != 0x10000000:
+        return None
+    imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
+    if imm & 0x100000:
+        imm -= 0x200000
+    return (w & 0x1F), (pc + imm) & 0xFFFFFFFFFFFFFFFF
+
+
+def _adrp_page(w: int, pc: int) -> Optional[Tuple[int, int]]:
+    """ADRP Xd, page -> (rd, page address). None if `w` is not ADRP."""
+    if (w & 0x9F000000) != 0x90000000:
+        return None
+    imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
+    if imm & 0x100000:
+        imm -= 0x200000
+    return (w & 0x1F), (pc & ~0xFFF) + (imm << 12)
+
+
+def _add_imm64(w: int) -> Optional[Tuple[int, int, int]]:
+    """ADD Xd, Xn, #imm -> (rd, rn, imm). None otherwise."""
+    if (w & 0xFF800000) != 0x91000000:
+        return None
+    imm = (w >> 10) & 0xFFF
+    if (w >> 22) & 1:
+        imm <<= 12
+    return (w & 0x1F), ((w >> 5) & 0x1F), imm
+
+
+def _add_lsl(w: int, shift: int) -> Optional[Tuple[int, int, int]]:
+    """ADD Xd, Xn, Xm, lsl #shift -> (rd, rn, rm)."""
+    if (w & 0xFF200000) != 0x8B000000:
+        return None
+    if ((w >> 22) & 3) != 0 or ((w >> 10) & 0x3F) != shift:
+        return None
+    return (w & 0x1F), ((w >> 5) & 0x1F), ((w >> 16) & 0x1F)
+
+
+def _ldrb_or_ldrh_reg(w: int) -> Optional[Tuple[int, int, int, int]]:
+    """LDRB/LDRH (register, LSL) -> (entry_size, index_reg, base_reg, rt)."""
+    if (w & 0x3F200C00) != 0x38200800:
+        return None
+    size = (w >> 30) & 3
+    if size not in (0, 1):
+        return None
+    # Natural scale: byte unshifted, half shifted by 1.
+    if ((w >> 12) & 1) != size:
+        return None
+    return (1 << size), ((w >> 16) & 0x1F), ((w >> 5) & 0x1F), (w & 0x1F)
+
+
+def _cmp_imm(w: int) -> Optional[Tuple[int, int]]:
+    """CMP Wn/Xn, #imm (SUBS WZR/XZR) -> (rn, imm)."""
+    if (w & 0xFF80001F) not in (0x7100001F, 0xF100001F):
+        return None
+    imm = (w >> 10) & 0xFFF
+    if (w >> 22) & 1:
+        imm <<= 12
+    return ((w >> 5) & 0x1F), imm
+
+
+def _mov_reg(w: int) -> Optional[Tuple[int, int]]:
+    """MOV Wd, Wm / MOV Xd, Xm (ORR Rd, ZR, Rm) -> (rd, rm)."""
+    if (w & 0xFFE0FFE0) not in (0x2A0003E0, 0xAA0003E0):
+        return None
+    return (w & 0x1F), ((w >> 16) & 0x1F)
+
+
+def _clobbers(w: int, reg: int) -> bool:
+    """Conservative: could this instruction write `reg`? Branches do not."""
+    if (w & 0xFC000000) in (0x14000000, 0x94000000):
+        return False
+    if (w & 0xFF000010) == 0x54000000:
+        return False
+    if (w & 0x7E000000) in (0x34000000, 0x36000000):
+        return False
+    if (w & 0xFFFFFC1F) in (0xD61F0000, 0xD63F0000, 0xD65F0000):
+        return False
+    return (w & 0x1F) == reg
+
+
+def _no_flags(w: int) -> bool:
+    """Instructions that cannot be the compare's branch and do not set NZCV."""
+    if (w & 0x3B000000) == 0x39000000:  # integer ldr/str unsigned
+        return True
+    if (w & 0x3E000000) in (0x28000000, 0x2C000000):  # ldp/stp int or simd
+        return True
+    if (w & 0x3F000000) == 0x3D000000:  # simd ldr/str unsigned
+        return True
+    if (w & 0x1F000000) == 0x10000000:  # adr/adrp
+        return True
+    if (w & 0x1F800000) == 0x12800000:  # movz/movn/movk
+        return True
+    if _mov_reg(w):
+        return True
+    if w == 0xD503201F:  # nop
+        return True
+    return False
+
+
+def _bcond_target(w: int, pc: int) -> Optional[Tuple[int, int]]:
+    """B.cond -> (cond, target). cond 2 = HS, 8 = HI."""
+    if (w & 0xFF000010) != 0x54000000:
+        return None
+    imm = _sign_extend((w >> 5) & 0x7FFFF, 19)
+    return (w & 0xF), pc + imm * 4
+
+
+def find_jumptable_targets(
+    text: bytes,
+    text_base: int,
+    rodata: bytes,
+    rodata_base: int,
+) -> dict:
+    """Map each clang byte/half jump-table BR to the arm PCs it can reach.
+
+    Shape (a MOV immediate may sit between the ADD and the BR)::
+
+        adrp xT, table@page
+        add  xT, xT, #lo
+        adr  xB, Larms
+        ldrb/ldrh wE, [xT, xI]
+        add  xB, xB, xE, lsl #2
+        br   xB
+
+    The table length is the preceding ``cmp xI, #n; b.hi/.b.hs``. Arms are
+    intra-function labels, not dispatch entries, so the lifter must be told
+    about them or the BR falls through to ``recomp_call_pc`` and traps.
+    """
+    n = len(text) // 4
+    words = [struct.unpack_from("<I", text, i * 4)[0] for i in range(n)]
+    out: dict = {}
+
+    def pc_of(idx: int) -> int:
+        return text_base + idx * 4
+
+    for i, w in enumerate(words):
+        if (w & 0xFFFFFC1F) != 0xD61F0000 or i < 5:
+            continue
+        br_reg = (w >> 5) & 0x1F
+        matched = None
+        for gap in (0, 1):
+            if gap:
+                # One instruction (mov wN, #imm / mov xN, sp / ...) may sit
+                # between the scaled add and the BR. It must not be a branch
+                # and must not overwrite the branch register.
+                prev = words[i - 1]
+                if i < 6 or _clobbers(prev, br_reg):
+                    continue
+                if (prev & 0xFC000000) in (0x14000000, 0x94000000) or (prev & 0xFF000010) == 0x54000000:
+                    continue
+            addw = _add_lsl(words[i - 1 - gap], 2)
+            loadw = _ldrb_or_ldrh_reg(words[i - 2 - gap])
+            adr = _adr_target(words[i - 3 - gap], pc_of(i - 3 - gap))
+            if not (addw and loadw and adr):
+                continue
+            add_rd, add_rn, add_rm = addw
+            esize, idx_reg, tbl_reg, ldr_rt = loadw
+            adr_rd, adr_tgt = adr
+            if add_rd != br_reg or add_rn != br_reg or adr_rd != br_reg or add_rm != ldr_rt:
+                continue
+            # add xT, xT, #lo may have a few unrelated instructions between it and the ADR.
+            addi_imm = None
+            add_at = None
+            k = i - 4 - gap
+            for step in range(0, 12):
+                if k - step < 0:
+                    break
+                cand = _add_imm64(words[k - step])
+                if cand and cand[0] == tbl_reg and cand[1] == tbl_reg:
+                    addi_imm = cand[2]
+                    add_at = k - step
+                    break
+                if _clobbers(words[k - step], tbl_reg):
+                    break
+            if add_at is None:
+                continue
+            page = None
+            for back in range(1, 16):
+                if add_at - back < 0:
+                    break
+                got = _adrp_page(words[add_at - back], pc_of(add_at - back))
+                if got and got[0] == tbl_reg:
+                    page = got[1]
+                    break
+                if _clobbers(words[add_at - back], tbl_reg):
+                    break
+            if page is None:
+                continue
+            matched = (page + addi_imm, esize, idx_reg, adr_tgt)
+            break
+        if matched is None:
+            continue
+        table_va, esize, idx_reg, adr_tgt = matched
+        # The compare often checks the register copied into the index
+        # (`cmp w1, #n; b.hi; mov w8, w1`) and may be 64-bit.
+        count = None
+        alias = {idx_reg}
+        followed = False
+        for back in range(4, min(i, 48) + 1):
+            mov = _mov_reg(words[i - back])
+            if mov and mov[0] == idx_reg and not followed:
+                alias.add(mov[1])
+                followed = True
+            cmpw = _cmp_imm(words[i - back])
+            if cmpw is None or cmpw[0] not in alias:
+                continue
+            # clang schedules loads between the compare and its b.hi.
+            cond = None
+            for fwd in range(1, 18):
+                at = i - back + fwd
+                if at >= n or at >= i:
+                    break
+                bc = _bcond_target(words[at], pc_of(at))
+                if bc and bc[0] in (2, 8):
+                    cond = bc[0]
+                    break
+                if not _no_flags(words[at]):
+                    break
+            if cond == 8:      # b.hi: valid indices are 0..imm
+                count = cmpw[1] + 1
+            elif cond == 2:    # b.hs: valid indices are 0..imm-1
+                count = cmpw[1]
+            else:
+                continue
+            break
+        if not count or count > 4096:
+            continue
+        off = table_va - rodata_base
+        if off < 0 or off + count * esize > len(rodata):
+            continue
+        arms = []
+        text_end = text_base + len(text)
+        for k in range(count):
+            if esize == 1:
+                entry = rodata[off + k]
+            else:
+                entry = struct.unpack_from("<H", rodata, off + k * 2)[0]
+            tgt = adr_tgt + entry * 4
+            if not (adr_tgt <= tgt <= adr_tgt + 0x8000):
+                arms = []
+                break
+            if text_base <= tgt < text_end and (tgt - text_base) % 4 == 0:
+                arms.append(tgt)
+        if arms:
+            out[pc_of(i)] = arms
+    return out
+
+
 def lift_arm64_text_to_c(
     text_bytes: bytes,
     base_pc: int = GUEST_TEXT_BASE,
     extra_starts: Sequence[int] = (),
     extra_labels: Sequence[int] = (),
+    jump_tables: Optional[dict] = None,
     progress_cb: Optional[Callable[[int, int], None]] = None,
 ) -> LiftedProgram:
     """
@@ -1893,6 +2160,7 @@ def lift_arm64_text_to_c(
         for lbl in extra_labels
         if base_pc <= lbl < base_pc + n_insn * 4 and (lbl - base_pc) % 4 == 0
     }
+    jt = jump_tables or {}
     fn_ranges: List[Tuple[int, int]] = []
     start_idx = 0
     max_tgt = 0
@@ -1900,6 +2168,10 @@ def lift_arm64_text_to_c(
         if (word & 0xFFFFFC1F) == 0xD61F0000:
             for ti in extra_label_indices:
                 if ti not in starts and ti > idx:
+                    max_tgt = max(max_tgt, ti)
+            for tgt in jt.get(base_pc + idx * 4, ()):
+                ti = (tgt - base_pc) // 4
+                if ti not in starts and idx < ti < n_insn:
                     max_tgt = max(max_tgt, ti)
         tgt = _branch_target_if_any(word, base_pc + idx * 4)
         if tgt is not None:
@@ -1934,19 +2206,24 @@ def lift_arm64_text_to_c(
             if fn_pc <= lbl < fn_end_pc:
                 fn_labels.add(lbl)
         for i in range(s_idx, e_idx):
+            for tgt in jt.get(base_pc + i * 4, ()):
+                if fn_pc <= tgt < fn_end_pc:
+                    fn_labels.add(tgt)
+        for i in range(s_idx, e_idx):
             cur_pc = base_pc + (i * 4)
             tgt = _branch_target_if_any(insns[i], cur_pc)
             if tgt is not None and fn_pc <= tgt < fn_end_pc:
                 fn_labels.add(tgt)
 
+        reads_flags = _fn_reads_flags(insns[s_idx:e_idx])
         lines = [
             decls if fn_idx == 0 else f"uint64_t recomp_fn_{fn_pcs[0]:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);",
             f"uint64_t recomp_fn_{fn_pc:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp) {{",
             "  (void)api; (void)sp;",
             "  uint8_t * const gb = (uint8_t *)api->guest_base; (void)gb;",
             "  uint64_t *x = caller_x; /* single shared guest register file */",
-            "  int fl_n = 0, fl_z = 0, fl_c = 0, fl_v = 0;",
-            "  (void)fl_n; (void)fl_z; (void)fl_c; (void)fl_v;",
+            *(["  int fl_n = 0, fl_z = 0, fl_c = 0, fl_v = 0;",
+               "  (void)fl_n; (void)fl_z; (void)fl_c; (void)fl_v;"] if reads_flags else []),
         ]
         lines.insert(0, "extern __thread recomp_vreg_t recomp_v[32];")
         lines.insert(0, "extern __thread uint64_t recomp_xaddr, recomp_xval;")
@@ -1976,6 +2253,8 @@ def lift_arm64_text_to_c(
             if cur_pc in fn_labels:
                 lines.append(f"L_{cur_pc:010X}: ;")
             stmt = decode_a64_instruction(insns[i], cur_pc, fn_pcs, valid_labels=fn_labels)
+            if not reads_flags and "fl_" in stmt:
+                stmt = re.sub(r"fl_[nzcv] = [^;]+;\s*", "", stmt)
             lines.append(f"  {stmt}")
             if stmt.startswith("return "):
                 ended_with_ret = True

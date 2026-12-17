@@ -352,19 +352,25 @@ async def compile_chunks_to_shared_lib(
     async def _compile_one(chunk_c: Path) -> Path:
         nonlocal completed
         digest = hash_chunk_source(chunk_c)
-        obj_path = cache_dir / f"{chunk_c.stem}_{digest[:16]}.o"
-        was_cached = obj_path.is_file()
         # Oversized TUs (giant lifted functions) make -O3/-O1 superlinear in
         # both time and RAM (BOTW chunk_006.c: 48 MB, >15 min unfinished at
         # -O3, >5 min at -O1; -O0 finished in ~6 min). Drop those to -O0;
         # normal chunks keep full -O3.
         chunk_bytes = chunk_c.stat().st_size
         opt_level = "-O0" if chunk_bytes > BIG_CHUNK_BYTES else "-O3"
+        # zig cc -O0 is Debug mode and instruments every load/store with
+        # UBSan. ARM64 guest code legally uses unaligned STUR/LDR; the
+        # checker aborts those. -O3 (ReleaseFast) does not instrument.
+        # Separate object name so the old sanitized -O0 cache is not reused.
+        obj_tag = "_nosan" if opt_level == "-O0" else ""
+        obj_path = cache_dir / f"{chunk_c.stem}_{digest[:16]}{obj_tag}.o"
+        was_cached = obj_path.is_file()
         if not was_cached:
             cmd = [
                 *cc_cmd,
                 "-c",
                 opt_level,
+                "-fno-sanitize=undefined",
                 "-fno-plt",
                 "-fno-semantic-interposition",
                 "-fPIC",
@@ -537,7 +543,7 @@ class ModuleBuildSpec:
 
 def _lift_module_slice(main_slice, base_pc: int, extra_starts_extra: Sequence[int] = (), label: str = ""):
     """Decompress .text, scan .eh_frame for starts, lift one NSO module."""
-    from py_modules.a64_lifter import find_eh_frame_functions, lift_arm64_text_to_c
+    from py_modules.a64_lifter import find_eh_frame_functions, find_jumptable_targets, lift_arm64_text_to_c
     from py_modules.nsp_vfs import extract_nso_rodata, extract_uncompressed_nso_text
 
     tag = f"[{label}] " if label else ""
@@ -555,6 +561,8 @@ def _lift_module_slice(main_slice, base_pc: int, extra_starts_extra: Sequence[in
     # Any failure in the heuristic scan must never break the build: fall back
     # to BL-only discovery with extra_starts=().
     extra_starts: List[int] = []
+    rodata_bytes = b""
+    rodata_vaddr = 0
     phase_t0 = time.monotonic()
     try:
         _ro_info, rodata_bytes = extract_nso_rodata(main_slice)
@@ -595,7 +603,22 @@ def _lift_module_slice(main_slice, base_pc: int, extra_starts_extra: Sequence[in
             last_lift_log = now
             log.info("%s[lift] %d/%d functions (%.1fs elapsed)", tag, done, total, now - phase_t0)
 
-    lifted = lift_arm64_text_to_c(text_bytes, base_pc, extra_starts=extra_starts, progress_cb=_lift_progress)
+    jump_tables: dict = {}
+    if rodata_bytes:
+        try:
+            jump_tables = find_jumptable_targets(text_bytes, base_pc, rodata_bytes, rodata_vaddr)
+            log.info(
+                "%s[jumptable] %d tables, %d arms",
+                tag, len(jump_tables), sum(len(v) for v in jump_tables.values()),
+            )
+        except Exception as exc:
+            log.warning("%s[jumptable] scan failed (%s); BR targets stay indirect", tag, exc)
+            jump_tables = {}
+
+    lifted = lift_arm64_text_to_c(
+        text_bytes, base_pc, extra_starts=extra_starts,
+        jump_tables=jump_tables, progress_cb=_lift_progress,
+    )
     log.info(
         "%s[lift] done: %d functions (incl. dispatch/entry) in %.1fs",
         tag,

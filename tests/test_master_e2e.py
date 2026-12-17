@@ -493,7 +493,7 @@ class TestMasterEndToEnd(unittest.TestCase):
             # Runner presence in the zip is asserted by test_audit_fixes.test_06;
             # this test covers hygiene/size/sha and must also run in checkouts
             # where the runner has not been built yet.
-            out_zip = tmp_path / "RecompDeck-v2.0.0.zip"
+            out_zip = tmp_path / "RecompDeck-v0.0.1.zip"
             zpath, zsha, zsize = build_decky_plugin_zip(REPO_ROOT, out_zip, require_runner=False)
             self.assertTrue(zpath.is_file())
             self.assertEqual(len(zsha), 64)

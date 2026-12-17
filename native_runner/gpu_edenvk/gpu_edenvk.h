@@ -48,6 +48,36 @@ int edenvk_guard_unmapped_guest_range(void *addr, size_t length);
 /* Mode 3: 1-click RenderDoc single-frame .rdc capture if librenderdoc.so is loaded */
 bool edenvk_trigger_renderdoc_capture(void);
 
+/* Probe libvulkan.so.1 via dlopen (no system Vulkan headers required on SteamOS) */
+bool edenvk_probe_vulkan_loader(void);
+
+/* Enumerate Vulkan physical devices via dlopen; returns count (>=0) or -1 on error */
+int edenvk_enumerate_vulkan_devices(char *out_first_gpu_name, size_t out_cap);
+
+/* Probe libSDL3.so.0 via dlopen and resolve SDL_GetVersion + SDL_Vulkan_GetInstanceExtensions */
+bool edenvk_probe_sdl3(char *out_ver, size_t out_cap);
+
+typedef struct EdenVkContext {
+    void *vk_lib;
+    void *instance;
+    void *phys_dev;
+    void *device;
+    void *graphics_queue;
+    uint32_t graphics_queue_family;
+    char gpu_name[256];
+    void *sdl_lib;
+    void *sdl_window;
+    void *vk_surface;
+    void *vk_swapchain;
+    uint32_t swapchain_image_count;
+} EdenVkContext;
+
+int edenvk_init_device(EdenVkContext *ctx);
+int edenvk_create_window_surface(EdenVkContext *ctx, const char *title, int width, int height);
+int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int width, int height);
+int edenvk_present_solid_color(EdenVkContext *ctx, float r, float g, float b);
+void edenvk_destroy_device(EdenVkContext *ctx);
+
 #ifdef __cplusplus
 }
 #endif

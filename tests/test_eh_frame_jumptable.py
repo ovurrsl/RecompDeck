@@ -8,9 +8,27 @@ from py_modules.a64_lifter import (
     GUEST_TEXT_BASE,
     decode_a64_instruction,
     find_eh_frame_functions,
+    find_jumptable_targets,
     lift_arm64_text_to_c,
     parse_eh_frame_functions,
 )
+
+
+def _adrp(rd, pc, page):
+    imm = (page - (pc & ~0xFFF)) >> 12
+    immlo, immhi = imm & 3, (imm >> 2) & 0x7FFFF
+    return 0x90000000 | (immlo << 29) | (immhi << 5) | rd
+
+
+def _adr(rd, pc, target):
+    imm = target - pc
+    immlo, immhi = imm & 3, (imm >> 2) & 0x7FFFF
+    return 0x10000000 | (immlo << 29) | (immhi << 5) | rd
+
+
+def _bcond(pc, target, cond):
+    off = (target - pc) >> 2
+    return 0x54000000 | ((off & 0x7FFFF) << 5) | cond
 from py_modules.nsp_vfs import VfsFileSlice, extract_nso_rodata
 
 
@@ -80,6 +98,40 @@ class TestEhFrameAndJumpTable(unittest.TestCase):
         joined = "\n".join(prog.c_functions)
         self.assertIn(f"L_{GUEST_TEXT_BASE + 8:010X}: ;", joined)
         self.assertIn("switch (x[16])", joined)
+
+    def test_byte_jump_table_arms_become_switch_cases(self):
+        # cmp w8, #2; b.hi end; adrp/add/adr/ldrb/add/br; three arms; ret
+        base = GUEST_TEXT_BASE
+        ro_base = base + 0x10000
+        arm0 = base + 8 * 4
+        end = base + 14 * 4
+        words = [0] * 15
+        words[0] = 0x7100001F | (2 << 10) | (8 << 5)          # cmp w8, #2
+        words[1] = _bcond(base + 4, end, 8)                   # b.hi
+        words[2] = _adrp(9, base + 8, ro_base)
+        words[3] = 0x91000000 | (9 << 5) | 9                  # add x9, x9, #0
+        words[4] = _adr(10, base + 16, arm0)
+        words[5] = 0x38686800 | (8 << 16) | (9 << 5) | 11     # ldrb w11, [x9, x8]
+        words[6] = 0x8B000000 | (11 << 16) | (2 << 10) | (10 << 5) | 10
+        words[7] = 0xD61F0000 | (10 << 5)                     # br x10
+        words[8] = 0xD2800020                                 # movz x0, #1
+        words[9] = 0x14000000 | (((end - (base + 9 * 4)) >> 2) & 0x3FFFFFF)
+        words[10] = 0xD2800040                                # movz x0, #2
+        words[11] = 0x14000000 | (((end - (base + 11 * 4)) >> 2) & 0x3FFFFFF)
+        words[12] = 0xD2800060                                # movz x0, #3
+        words[13] = 0x14000000 | (((end - (base + 13 * 4)) >> 2) & 0x3FFFFFF)
+        words[14] = 0xD65F03C0                                # ret
+        text = b"".join(struct.pack("<I", w) for w in words)
+        rodata = bytes((0, 2, 4))
+        tables = find_jumptable_targets(text, base, rodata, ro_base)
+        self.assertEqual(tables[base + 7 * 4], [arm0, arm0 + 8, arm0 + 16])
+        prog = lift_arm64_text_to_c(text, base_pc=base, jump_tables=tables)
+        joined = "\n".join(prog.c_functions)
+        for arm in (arm0, arm0 + 8, arm0 + 16):
+            self.assertIn(f"case 0x{arm:X}ULL: goto L_{arm:010X};", joined)
+        # The arms stay in the same function as the BR, so the dispatch
+        # table has a single guest entry (plus the call_pc/entry wrappers).
+        self.assertEqual(prog.pc_map_entries[0][1], base)
 
     def test_find_eh_frame_inside_rodata_with_padding(self):
         # NSO0 has no section table: pipeline must scan .rodata for .eh_frame.

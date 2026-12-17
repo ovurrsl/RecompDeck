@@ -1,6 +1,6 @@
 {
   "name": "recompdeck",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "description": "RecompDeck - Native Static Recompilation Engine for Steam Deck",
   "main": "dist/index.js",
   "scripts": {
