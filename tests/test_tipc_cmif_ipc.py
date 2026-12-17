@@ -25,6 +25,8 @@ HLE_SRCS = [
     str(RUNNER_DIR / "src" / "hle" / "hle_svc_am.c"),
     str(RUNNER_DIR / "src" / "hle" / "hle_svc_fs.c"),
     str(RUNNER_DIR / "src" / "hle" / "hle_svc_sys.c"),
+    str(RUNNER_DIR / "src" / "hle" / "hle_svc_vi.c"),
+    str(RUNNER_DIR / "src" / "hle" / "hle_svc_nvdrv.c"),
     str(RUNNER_DIR / "src" / "hle" / "hle_svc_media.c"),
 ]
 
@@ -1656,3 +1658,267 @@ int main(void) {
             subprocess.check_call(cmd)
             out = subprocess.check_output([str(bin_file)], text=True).strip()
             self.assertIn("DYNAMIC_ASLR_SVC_OK", out)
+
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck runtime test only")
+    def test_hipc_buffers_vi_binder_and_nvdrv_unit(self):
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+static uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; memcpy(&v, p, 8); return v; }
+
+static void encode_ab(uint8_t *d, uint64_t addr, uint64_t size) {
+    uint32_t d0 = (uint32_t)(size & 0xFFFFFFFFu);
+    uint32_t d1 = (uint32_t)(addr & 0xFFFFFFFFu);
+    uint32_t d2 = (uint32_t)((((addr >> 32) & 0xFu) << 28) |
+                             (((size >> 32) & 0xFu) << 24) |
+                             (((addr >> 36) & 0x3FFFFFu) << 2));
+    put_u32(d + 0, d0);
+    put_u32(d + 4, d1);
+    put_u32(d + 8, d2);
+}
+
+static size_t build_parcel(uint8_t *dst, const char *iface, const uint32_t *args, size_t nargs) {
+    memset(dst, 0, 256);
+    size_t tok_len = strlen(iface);
+    size_t pos = 16;
+    put_u32(dst + pos, 0x100u); pos += 4;
+    put_u32(dst + pos, (uint32_t)tok_len); pos += 4;
+    for (size_t i = 0; i < tok_len; i++) {
+        dst[pos + i * 2] = (uint8_t)iface[i];
+        dst[pos + i * 2 + 1] = 0;
+    }
+    pos += (((tok_len + 1u) * 2u) + 3u) & ~3u;
+    for (size_t i = 0; i < nargs; i++) {
+        put_u32(dst + pos, args[i]);
+        pos += 4;
+    }
+    uint32_t data_sz = (uint32_t)(pos - 16u);
+    put_u32(dst + 0, data_sz);
+    put_u32(dst + 4, 16u);
+    put_u32(dst + 8, 0u);
+    put_u32(dst + 12, 16u + data_sz);
+    return pos;
+}
+
+static int g_gpu_submits = 0;
+static int g_gpu_presents = 0;
+static int fake_submit(const void *b, size_t s) { (void)b; (void)s; g_gpu_submits++; return 0; }
+static int fake_present(uint32_t idx) { (void)idx; g_gpu_presents++; return 0; }
+
+int main(void) {
+    const uint64_t arena_sz = HLE_GUEST_STACK_BASE + 0x100000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+
+    hle_kernel_init(arena, arena_sz);
+    hle_set_gpu_hooks(fake_submit, fake_present);
+
+    uint64_t r[8] = {0};
+    r[0] = HLE_GUEST_STACK_BASE;
+    r[1] = 0x20000ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_PHYSICAL_MEMORY, r) != 0ULL) return 2;
+
+    uint64_t in_va = HLE_GUEST_STACK_BASE + 0x1000ULL;
+    uint64_t out_va = HLE_GUEST_STACK_BASE + 0x2000ULL;
+    uint64_t pb_va = HLE_GUEST_STACK_BASE + 0x3000ULL;
+    uint8_t *in_p = arena + in_va;
+    uint8_t *out_p = arena + out_va;
+    uint8_t tls[256];
+
+    /* 1. vi:m (cmd=2) -> HLE_HANDLE_VI_DISPLAY + sub-interfaces */
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 2u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI, tls, sizeof(tls)) != 0) return 3;
+    if (get_u32(tls + 12) != HLE_HANDLE_VI_DISPLAY) return 4;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 100u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_DISPLAY, tls, sizeof(tls)) != 0) return 5;
+    if (get_u32(tls + 12) != HLE_HANDLE_VI_BINDER) return 6;
+
+    /* 2. OpenLayer (cmd=2020) writes 0x3C NativeWindow parcel with B descriptor */
+    memset(tls, 0, sizeof(tls));
+    memset(out_p, 0, 0x100);
+    put_u32(tls + 0, 4u | (1u << 24)); /* nb = 1 */
+    put_u32(tls + 4, 8u);
+    encode_ab(tls + 8, out_va, 0x100ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 2020u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_DISPLAY, tls, sizeof(tls)) != 0) return 7;
+    if (get_u64(tls + 32) != 0x3CULL) return 8;
+    if (get_u32(out_p + 0) != 0x28u || memcmp(out_p + 0x28, "dispdrv", 8) != 0) return 9;
+
+    /* 3. IHOSBinderDriver CONNECT (code=10), QUERY (code=9), DEQUEUE (code=3), QUEUE (code=7) */
+    uint32_t c_args[3] = { 0u, 2u, 0u };
+    size_t p_len = build_parcel(in_p, "android.gui.IGraphicBufferProducer", c_args, 3u);
+    memset(tls, 0, sizeof(tls)); memset(out_p, 0, 0x200);
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24)); /* na=1, nb=1 */
+    put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, p_len);
+    encode_ab(tls + 20, out_va, 0x200ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    put_u32(tls + 48, 1u); put_u32(tls + 52, 10u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_BINDER, tls, sizeof(tls)) != 0) return 10;
+    if (get_u32(out_p + 16) != 1280u || get_u32(out_p + 20) != 720u || get_u32(out_p + 32) != 0u) return 11;
+
+    uint32_t q_what = 0u; /* Width */
+    size_t qp_len = build_parcel(in_p, "android.gui.IGraphicBufferProducer", &q_what, 1u);
+    memset(tls, 0, sizeof(tls)); memset(out_p, 0, 0x200);
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24)); put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, qp_len); encode_ab(tls + 20, out_va, 0x200ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    put_u32(tls + 48, 1u); put_u32(tls + 52, 9u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_BINDER, tls, sizeof(tls)) != 0) return 22;
+    if (get_u32(out_p + 16) != 1280u || get_u32(out_p + 20) != 0u) return 23;
+
+    memset(tls, 0, sizeof(tls)); memset(out_p, 0, 0x200);
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24)); put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, p_len); encode_ab(tls + 20, out_va, 0x200ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    put_u32(tls + 48, 1u); put_u32(tls + 52, 3u); /* DEQUEUE_BUFFER */
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_BINDER, tls, sizeof(tls)) != 0) return 24;
+    if (get_u32(out_p + 16) != 0u || get_u32(out_p + 20) != 1u) return 25;
+
+    memset(tls, 0, sizeof(tls)); memset(out_p, 0, 0x200);
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24));
+    put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, p_len);
+    encode_ab(tls + 20, out_va, 0x200ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    put_u32(tls + 48, 1u); put_u32(tls + 52, 7u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_BINDER, tls, sizeof(tls)) != 0) return 12;
+    if (g_gpu_presents != 1) return 13;
+
+    /* 4. IHOSBinderDriver GetNativeHandle (cmd=2) -> HLE_HANDLE_VI_BUFFER_EVENT */
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 2u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_BINDER, tls, sizeof(tls)) != 0) return 14;
+    if (get_u32(tls + 12) != HLE_HANDLE_VI_BUFFER_EVENT) return 15;
+
+    /* 5. nvdrv Open + nvhost-ctrl-gpu GET_CHARACTERISTICS via Ioctl */
+    const char *dev_path = "/dev/nvhost-ctrl-gpu";
+    memcpy(in_p, dev_path, strlen(dev_path) + 1u);
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 20));
+    put_u32(tls + 4, 8u);
+    encode_ab(tls + 8, in_va, strlen(dev_path) + 1u);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0) return 16;
+    uint32_t gpu_ctrl_fd = get_u32(tls + 32);
+    if (gpu_ctrl_fd == 0u || get_u32(tls + 36) != 0u) return 17;
+
+    memset(in_p, 0, 0xC0); memset(out_p, 0, 0xC0);
+    put_u64(in_p + 0, 0xA0ULL);
+    uint32_t get_chars_ioctl = (3u << 30) | (0xB0u << 16) | (0x47u << 8) | 0x05u;
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24));
+    put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, 0xB0ULL);
+    encode_ab(tls + 20, out_va, 0xB0ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 1u);
+    put_u32(tls + 48, gpu_ctrl_fd); put_u32(tls + 52, get_chars_ioctl);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0) return 18;
+    if (get_u32(tls + 32) != 0u || get_u32(out_p + 16) != 0x120u || get_u32(out_p + 20) != 0xBu) return 19;
+
+    /* 5b. nvmap CREATE/ALLOC/PARAM, nvhost-as-gpu ALLOC_SPACE/GET_VA_REGIONS, nvhost-gpu ALLOC_GPFIFO_EX2 */
+    const char *nvmap_dev = "/dev/nvmap";
+    memcpy(in_p, nvmap_dev, strlen(nvmap_dev) + 1u);
+    memset(tls, 0, sizeof(tls)); put_u32(tls + 0, 4u | (1u << 20)); put_u32(tls + 4, 8u);
+    encode_ab(tls + 8, in_va, strlen(nvmap_dev) + 1u);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0) return 26;
+    uint32_t nvmap_fd = get_u32(tls + 32);
+
+    memset(in_p, 0, 64); memset(out_p, 0, 64); put_u32(in_p + 0, 0x2000u);
+    uint32_t nvm_create = (3u << 30) | (8u << 16) | (0x01u << 8) | 0x01u;
+    memset(tls, 0, sizeof(tls)); put_u32(tls + 0, 4u | (1u << 20) | (1u << 24)); put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, 8ULL); encode_ab(tls + 20, out_va, 8ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 1u);
+    put_u32(tls + 48, nvmap_fd); put_u32(tls + 52, nvm_create);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0 || get_u32(tls + 32) != 0u) return 27;
+    uint32_t nvm_h = get_u32(out_p + 4);
+    if (nvm_h == 0u) return 28;
+
+    const char *as_dev = "/dev/nvhost-as-gpu";
+    memcpy(in_p, as_dev, strlen(as_dev) + 1u);
+    memset(tls, 0, sizeof(tls)); put_u32(tls + 0, 4u | (1u << 20)); put_u32(tls + 4, 8u);
+    encode_ab(tls + 8, in_va, strlen(as_dev) + 1u);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0) return 29;
+    uint32_t as_fd = get_u32(tls + 32);
+
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, 4u); put_u32(in_p + 4, 0x1000u);
+    uint32_t as_alloc = (3u << 30) | (24u << 16) | (0x41u << 8) | 0x02u;
+    memset(tls, 0, sizeof(tls)); put_u32(tls + 0, 4u | (1u << 20) | (1u << 24)); put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, 24ULL); encode_ab(tls + 20, out_va, 24ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 1u);
+    put_u32(tls + 48, as_fd); put_u32(tls + 52, as_alloc);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0 || get_u32(tls + 32) != 0u) return 30;
+    if (get_u64(out_p + 16) < 0x100000000ULL) return 31;
+
+    const char *gpu_dev = "/dev/nvhost-gpu";
+    memcpy(in_p, gpu_dev, strlen(gpu_dev) + 1u);
+    memset(tls, 0, sizeof(tls)); put_u32(tls + 0, 4u | (1u << 20)); put_u32(tls + 4, 8u);
+    encode_ab(tls + 8, in_va, strlen(gpu_dev) + 1u);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0) return 32;
+    uint32_t gpu_fd = get_u32(tls + 32);
+
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    uint32_t alloc_gpfifo = (3u << 30) | (28u << 16) | (0x48u << 8) | 0x1Au;
+    memset(tls, 0, sizeof(tls)); put_u32(tls + 0, 4u | (1u << 20) | (1u << 24)); put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, 28ULL); encode_ab(tls + 20, out_va, 28ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 1u);
+    put_u32(tls + 48, gpu_fd); put_u32(tls + 52, alloc_gpfifo);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0 || get_u32(tls + 32) != 0u) return 33;
+    if (get_u32(out_p + 12) == 0u) return 34;
+
+    /* 6. Legacy inline nvdrv cmd=1 pushbuffer submit fallback still works */
+    memset(arena + pb_va, 0, 16);
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 12u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 1u);
+    put_u64(tls + 32, pb_va); put_u64(tls + 40, 16ULL);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0) return 20;
+    if (get_u32(tls + 32) != 0u || g_gpu_submits != 1) return 21;
+
+    munmap(arena, (size_t)arena_sz);
+    printf("HIPC_VI_NVDRV_UNIT_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_vi_nv.c"
+            bin_file = tdp / "test_vi_nv"
+            c_file.write_text(harness, encoding="utf-8")
+            cmd = [
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                f"-I{RUNNER_DIR / 'include'}",
+                f"-I{RUNNER_DIR / 'deck_hw'}",
+                f"-I{RUNNER_DIR / 'src'}",
+                str(c_file),
+                str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+                *HLE_SRCS,
+                "-o", str(bin_file),
+            ]
+            subprocess.check_call(cmd)
+            out = subprocess.check_output([str(bin_file)], text=True).strip()
+            self.assertIn("HIPC_VI_NVDRV_UNIT_OK", out)
+

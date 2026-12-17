@@ -20,6 +20,8 @@ SRCS := \
 	src/hle/hle_svc_am.c \
 	src/hle/hle_svc_fs.c \
 	src/hle/hle_svc_sys.c \
+	src/hle/hle_svc_vi.c \
+	src/hle/hle_svc_nvdrv.c \
 	src/hle/hle_svc_media.c \
 	gpu_edenvk/gpu_edenvk.c \
 	deck_hw/lra_haptics.c \

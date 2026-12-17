@@ -161,6 +161,8 @@ int main(void) {
                 str(RUNNER_DIR / "src" / "hle" / "hle_svc_am.c"),
                 str(RUNNER_DIR / "src" / "hle" / "hle_svc_fs.c"),
                 str(RUNNER_DIR / "src" / "hle" / "hle_svc_sys.c"),
+                str(RUNNER_DIR / "src" / "hle" / "hle_svc_vi.c"),
+                str(RUNNER_DIR / "src" / "hle" / "hle_svc_nvdrv.c"),
                 str(RUNNER_DIR / "src" / "hle" / "hle_svc_media.c"),
                 "-ldl", "-lm", "-o", str(bin_file),
             ]

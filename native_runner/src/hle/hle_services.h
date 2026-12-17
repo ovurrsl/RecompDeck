@@ -11,6 +11,12 @@ extern "C" {
 #endif
 
 #define HLE_IPC_MAX_PAYLOAD 96u
+#define HLE_IPC_MAX_BUFS    8u
+
+typedef struct {
+    uint64_t addr;
+    uint64_t size;
+} HleIpcBuf;
 
 typedef struct {
     uint32_t handle;
@@ -19,12 +25,24 @@ typedef struct {
     size_t off;
     size_t raw_end;
     size_t tls_len;
+    HleIpcBuf x_bufs[HLE_IPC_MAX_BUFS];
+    uint32_t nx;
+    HleIpcBuf a_bufs[HLE_IPC_MAX_BUFS];
+    uint32_t na;
+    HleIpcBuf b_bufs[HLE_IPC_MAX_BUFS];
+    uint32_t nb;
+    HleIpcBuf c_bufs[HLE_IPC_MAX_BUFS];
+    uint32_t nc;
     uint32_t *out_handle;
     uint32_t *out_copy_handle;
     uint32_t *out_result;
     uint8_t *payload;
     size_t *payload_sz;
 } HleCmifCtx;
+
+/* Safe guest IPC buffer transfer helpers implemented in hle_kernel.c. */
+size_t hle_ipc_buf_read(const HleIpcBuf *b, void *dst, size_t max_len);
+size_t hle_ipc_buf_write(const HleIpcBuf *b, const void *src, size_t len);
 
 /* Internal bridge helpers implemented in hle_kernel.c (zero lock nesting). */
 uint8_t *hle_internal_guest_base(void);
@@ -51,10 +69,14 @@ uint64_t hle_mem_get_hid_mapped_va(void);
 int hle_svc_am_dispatch(HleCmifCtx *ctx);
 int hle_svc_fs_dispatch(HleCmifCtx *ctx);
 int hle_svc_sys_dispatch(HleCmifCtx *ctx);
+int hle_svc_vi_dispatch(HleCmifCtx *ctx);
+int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx);
 int hle_svc_media_dispatch(HleCmifCtx *ctx);
 
-/* Reset FS per-session path state on hle_kernel_init. */
+/* Reset per-session state on hle_kernel_init. */
 void hle_fs_reset_state(void);
+void hle_vi_reset(void);
+void hle_nvdrv_reset(void);
 
 #ifdef __cplusplus
 }

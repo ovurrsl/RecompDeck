@@ -211,6 +211,8 @@ void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     pthread_once(&g_sync_once, hle_sync_init_once);
     hle_threads_shutdown();
     hle_fs_reset_state();
+    hle_vi_reset();
+    hle_nvdrv_reset();
     hle_mem_reset(guest_base, guest_arena_size);
 
     pthread_mutex_lock(&g_arb_mtx);
@@ -240,6 +242,7 @@ void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     hle_event_register_locked(HLE_HANDLE_AOC_EVENT, 0);
     hle_event_register_locked(HLE_HANDLE_PCTL_EVENT, 0);
     hle_event_register_locked(HLE_HANDLE_VI_VSYNC_EVENT, 1);
+    hle_event_register_locked(HLE_HANDLE_VI_BUFFER_EVENT, 1);
     hle_event_register_locked(HLE_HANDLE_AUDOUT_EVENT, 1);
     memset(g_oe_msgs, 0, sizeof(g_oe_msgs));
     g_oe_msgs[0] = 15u; /* FocusStateChanged on initial launch */
@@ -577,6 +580,33 @@ int hle_internal_gpu_present(uint32_t idx) {
     return pfn ? pfn(idx) : 0;
 }
 
+size_t hle_ipc_buf_read(const HleIpcBuf *b, void *dst, size_t max_len) {
+    if (!b || !dst || b->addr == 0ULL || b->size == 0ULL || max_len == 0u) return 0u;
+    size_t n = (b->size < (uint64_t)max_len) ? (size_t)b->size : max_len;
+    if (!hle_guest_range_ok(b->addr, (uint64_t)n)) return 0u;
+    memcpy(dst, g_hle_guest_base + b->addr, n);
+    return n;
+}
+
+size_t hle_ipc_buf_write(const HleIpcBuf *b, const void *src, size_t len) {
+    if (!b || !src || b->addr == 0ULL || b->size == 0ULL || len == 0u) return 0u;
+    size_t n = (b->size < (uint64_t)len) ? (size_t)b->size : len;
+    if (!hle_guest_range_ok(b->addr, (uint64_t)n)) return 0u;
+    memcpy(g_hle_guest_base + b->addr, src, n);
+    return n;
+}
+
+typedef struct {
+    HleIpcBuf x_bufs[HLE_IPC_MAX_BUFS];
+    uint32_t nx;
+    HleIpcBuf a_bufs[HLE_IPC_MAX_BUFS];
+    uint32_t na;
+    HleIpcBuf b_bufs[HLE_IPC_MAX_BUFS];
+    uint32_t nb;
+    HleIpcBuf c_bufs[HLE_IPC_MAX_BUFS];
+    uint32_t nc;
+} HleParsedBufs;
+
 static void hle_dispatch_cmif_command(
     uint32_t handle,
     uint32_t cmd_id,
@@ -584,6 +614,7 @@ static void hle_dispatch_cmif_command(
     size_t off,
     size_t raw_end,
     size_t tls_len,
+    const HleParsedBufs *bufs,
     uint32_t *out_handle,
     uint32_t *out_copy_handle,
     uint32_t *out_result,
@@ -616,15 +647,27 @@ static void hle_dispatch_cmif_command(
         .off = off,
         .raw_end = raw_end,
         .tls_len = tls_len,
+        .nx = bufs ? bufs->nx : 0u,
+        .na = bufs ? bufs->na : 0u,
+        .nb = bufs ? bufs->nb : 0u,
+        .nc = bufs ? bufs->nc : 0u,
         .out_handle = out_handle,
         .out_copy_handle = out_copy_handle,
         .out_result = out_result,
         .payload = payload,
         .payload_sz = payload_sz,
     };
+    if (bufs) {
+        if (bufs->nx > 0u) memcpy(ctx.x_bufs, bufs->x_bufs, sizeof(HleIpcBuf) * bufs->nx);
+        if (bufs->na > 0u) memcpy(ctx.a_bufs, bufs->a_bufs, sizeof(HleIpcBuf) * bufs->na);
+        if (bufs->nb > 0u) memcpy(ctx.b_bufs, bufs->b_bufs, sizeof(HleIpcBuf) * bufs->nb);
+        if (bufs->nc > 0u) memcpy(ctx.c_bufs, bufs->c_bufs, sizeof(HleIpcBuf) * bufs->nc);
+    }
     if (hle_svc_am_dispatch(&ctx)) return;
     if (hle_svc_fs_dispatch(&ctx)) return;
     if (hle_svc_sys_dispatch(&ctx)) return;
+    if (hle_svc_vi_dispatch(&ctx)) return;
+    if (hle_svc_nvdrv_dispatch(&ctx)) return;
     (void)hle_svc_media_dispatch(&ctx);
 }
 
@@ -655,7 +698,54 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
     /* HIPC ReceiveList / Exchange descriptors are 12 bytes (addr, size, flags). */
     size_t desc_sz = (size_t)x_cnt * 8u + (size_t)a_cnt * 12u + (size_t)b_cnt * 12u + (size_t)w_cnt * 12u;
     if (desc_sz > tls_len - off) return -1;
-    off += desc_sz;
+
+    HleParsedBufs bufs;
+    memset(&bufs, 0, sizeof(bufs));
+    size_t p_off = off;
+    for (uint32_t i = 0; i < x_cnt; i++) {
+        uint32_t d0 = 0, d1 = 0;
+        memcpy(&d0, tls_buf + p_off + 0u, 4);
+        memcpy(&d1, tls_buf + p_off + 4u, 4);
+        p_off += 8u;
+        if (bufs.nx < HLE_IPC_MAX_BUFS) {
+            bufs.x_bufs[bufs.nx].addr = (uint64_t)d1 |
+                ((uint64_t)((d0 >> 12) & 0xFu) << 32) |
+                ((uint64_t)((d0 >> 6) & 0x7u) << 36);
+            bufs.x_bufs[bufs.nx].size = (uint64_t)(d0 >> 16);
+            bufs.nx++;
+        }
+    }
+    for (uint32_t i = 0; i < a_cnt; i++) {
+        uint32_t d0 = 0, d1 = 0, d2 = 0;
+        memcpy(&d0, tls_buf + p_off + 0u, 4);
+        memcpy(&d1, tls_buf + p_off + 4u, 4);
+        memcpy(&d2, tls_buf + p_off + 8u, 4);
+        p_off += 12u;
+        if (bufs.na < HLE_IPC_MAX_BUFS) {
+            bufs.a_bufs[bufs.na].addr = (uint64_t)d1 |
+                ((uint64_t)(d2 >> 28) << 32) |
+                ((uint64_t)((d2 >> 2) & 0x3FFFFFu) << 36);
+            bufs.a_bufs[bufs.na].size = (uint64_t)d0 | ((uint64_t)((d2 >> 24) & 0xFu) << 32);
+            bufs.na++;
+        }
+    }
+    for (uint32_t i = 0; i < b_cnt; i++) {
+        uint32_t d0 = 0, d1 = 0, d2 = 0;
+        memcpy(&d0, tls_buf + p_off + 0u, 4);
+        memcpy(&d1, tls_buf + p_off + 4u, 4);
+        memcpy(&d2, tls_buf + p_off + 8u, 4);
+        p_off += 12u;
+        if (bufs.nb < HLE_IPC_MAX_BUFS) {
+            bufs.b_bufs[bufs.nb].addr = (uint64_t)d1 |
+                ((uint64_t)(d2 >> 28) << 32) |
+                ((uint64_t)((d2 >> 2) & 0x3FFFFFu) << 36);
+            bufs.b_bufs[bufs.nb].size = (uint64_t)d0 | ((uint64_t)((d2 >> 24) & 0xFu) << 32);
+            bufs.nb++;
+        }
+    }
+    p_off += (size_t)w_cnt * 12u;
+    off = p_off;
+    size_t desc_end = off;
 
     /* Path 1: Close (CMIF type=2, TIPC type=0x0F) */
     if (msg_type == 2u || msg_type == 0x0Fu) {
@@ -739,6 +829,23 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
     off = (off + 15u) & ~(size_t)15u;
     size_t raw_words = (size_t)(hdr1 & 0x3FFu);
     size_t raw_end = (raw_words <= (tls_len - off) / 4u) ? (off + raw_words * 4u) : tls_len;
+    {
+        uint32_t cmode = (hdr1 >> 10) & 0xFu;
+        uint32_t rloff = (hdr1 >> 20) & 0x7FFu;
+        uint32_t c_total = (cmode == 2u) ? 1u : (cmode > 2u ? (cmode - 2u) : 0u);
+        size_t c_off = (rloff != 0u) ? ((size_t)rloff * 4u) : (desc_end + raw_words * 4u);
+        for (uint32_t i = 0; i < c_total && c_off <= tls_len && 8u <= tls_len - c_off; i++) {
+            uint32_t d0 = 0, d1 = 0;
+            memcpy(&d0, tls_buf + c_off + 0u, 4);
+            memcpy(&d1, tls_buf + c_off + 4u, 4);
+            c_off += 8u;
+            if (bufs.nc < HLE_IPC_MAX_BUFS) {
+                bufs.c_bufs[bufs.nc].addr = (uint64_t)d0 | ((uint64_t)(d1 & 0xFFFFu) << 32);
+                bufs.c_bufs[bufs.nc].size = (uint64_t)(d1 >> 16);
+                bufs.nc++;
+            }
+        }
+    }
 
     /* Path 3: CMIF Control (msg_type == 5 or 7) */
     if (msg_type == 5u || msg_type == 7u) {
@@ -846,7 +953,7 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
     uint8_t payload[HLE_IPC_MAX_PAYLOAD];
     size_t payload_sz = 0u;
     hle_dispatch_cmif_command(
-        eff_handle, cmd_id, tls_buf, off, raw_end, tls_len,
+        eff_handle, cmd_id, tls_buf, off, raw_end, tls_len, &bufs,
         &out_handle, &out_copy_handle, &out_result, payload, &payload_sz
     );
 

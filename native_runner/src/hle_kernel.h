@@ -134,7 +134,11 @@ typedef enum {
     HLE_HANDLE_MAIN_THREAD      = 0x103F,
     HLE_HANDLE_ACC_BAAS         = 0x1040,
     HLE_HANDLE_AUDREN           = 0x1041,
-    HLE_HANDLE_AUDREN_INST      = 0x1042
+    HLE_HANDLE_AUDREN_INST      = 0x1042,
+    HLE_HANDLE_VI_BINDER        = 0x1043,
+    HLE_HANDLE_VI_SYS_DISPLAY   = 0x1044,
+    HLE_HANDLE_VI_MGR_DISPLAY   = 0x1045,
+    HLE_HANDLE_VI_BUFFER_EVENT  = 0x1046
 } hle_handle_t;
 
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size);
