@@ -98,29 +98,9 @@ static int host_flush_saves(void) {
     if (g_save_dir[0] == '\0') {
         return 0;
     }
-    /* Commit every journaled staged save (save_staging/<rel>.tmp) via the
-       atomic rename+fsync path, then fsync the save directory itself.
-       Names are collected first so renames never happen mid-readdir. */
-    char stage_dir[640];
-    snprintf(stage_dir, sizeof(stage_dir), "%s/save_staging", g_save_dir);
-    DIR *stage = opendir(stage_dir);
-    if (stage) {
-        char rel_names[64][512];
-        size_t rel_count = 0;
-        struct dirent *ent;
-        while ((ent = readdir(stage)) != NULL) {
-            size_t len = strlen(ent->d_name);
-            if (len <= 4 || strcmp(ent->d_name + len - 4, ".tmp") != 0) continue;
-            if (rel_count >= sizeof(rel_names) / sizeof(rel_names[0])) break;
-            snprintf(rel_names[rel_count], sizeof(rel_names[rel_count]), "%.*s",
-                     (int)(len - 4), ent->d_name);
-            rel_count++;
-        }
-        closedir(stage);
-        for (size_t i = 0; i < rel_count; i++) {
-            atomic_save_commit(g_save_dir, rel_names[i]); /* failures leave the .tmp for the next flush */
-        }
-    }
+    /* Commit every journaled staged save (including nested save subdirectories)
+       via atomic rename+fsync, then fsync the save directory itself. */
+    (void)atomic_save_commit_all(g_save_dir);
     int dir_fd = open(g_save_dir, O_RDONLY | O_DIRECTORY);
     if (dir_fd >= 0) {
         fsync(dir_fd);
@@ -160,9 +140,37 @@ static bool g_guest_vk_ready = false;
 static EdenVkMaxwellGpu *g_guest_maxwell_gpu = NULL;
 static bool g_windowed_mode = false;
 static char g_window_title[128] = "RecompDeck";
+static volatile sig_atomic_t g_input_pump_stop = 0;
 
 static bool host_guest_range_ok_cb(uint64_t addr, uint64_t len) {
     return hle_is_guest_range_mapped(addr, len) != 0;
+}
+
+static bool host_gmmu_resolve_cb(
+    void *user_data,
+    uint64_t gpu_va,
+    uint64_t len,
+    uint64_t *out_guest_va
+) {
+    (void)user_data;
+    uint64_t cpu_va = 0ULL;
+    uint64_t avail = 0ULL;
+    if (hle_nvdrv_resolve_gpu_va(gpu_va, &cpu_va, &avail) == 0) {
+        if (len > avail) {
+            return false;
+        }
+        if (out_guest_va) {
+            *out_guest_va = cpu_va;
+        }
+        return true;
+    }
+    if (!hle_nvdrv_has_as_mappings() && hle_is_guest_range_mapped(gpu_va, len)) {
+        if (out_guest_va) {
+            *out_guest_va = gpu_va;
+        }
+        return true;
+    }
+    return false;
 }
 
 static EdenVkMaxwellGpu *host_ensure_guest_maxwell_gpu(void) {
@@ -194,6 +202,7 @@ static EdenVkMaxwellGpu *host_ensure_guest_maxwell_gpu(void) {
             host_guest_range_ok_cb
         );
         if (g_guest_maxwell_gpu) {
+            edenvk_set_gmmu_resolver(g_guest_maxwell_gpu, host_gmmu_resolve_cb, NULL);
             g_guest_vk_ready = true;
         } else {
             edenvk_destroy_device(&g_guest_vk_ctx);
@@ -217,13 +226,71 @@ static void host_shutdown_guest_maxwell_gpu(void) {
     pthread_mutex_unlock(&g_guest_gpu_mtx);
 }
 
+static void *input_pump_thread_main(void *arg) {
+    (void)arg;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 16000000L }; /* 16 ms */
+    while (!g_input_pump_stop && !g_should_exit) {
+        uint64_t btns = 0;
+        int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+        int poll_rc = 0;
+        bool have_win = false;
+
+        pthread_mutex_lock(&g_guest_gpu_mtx);
+        have_win = g_guest_vk_ready && g_guest_vk_ctx.sdl_window != NULL;
+        if (have_win) {
+            poll_rc = edenvk_poll_events(&g_guest_vk_ctx);
+            (void)edenvk_get_gamepad_state(&g_guest_vk_ctx, &btns, &lx, &ly, &rx, &ry);
+        }
+        pthread_mutex_unlock(&g_guest_gpu_mtx);
+
+        if (have_win) {
+            hle_hid_write_buttons(btns, lx, ly, rx, ry);
+            if (poll_rc != 0) {
+                g_should_exit = 1;
+                break;
+            }
+        }
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
 static int host_nvn_submit_commands(const void *cmd_buf, size_t cmd_size) {
     if (!cmd_buf || cmd_size == 0) {
         return 0;
     }
+    bool is_gpfifo = false;
+    if ((cmd_size % sizeof(uint64_t)) == 0u) {
+        const uint64_t *entries = (const uint64_t *)cmd_buf;
+        size_t entry_count = cmd_size / sizeof(uint64_t);
+        for (size_t i = 0; i < entry_count; i++) {
+            uint64_t gpu_va = entries[i] & 0xFFFFFFFFFCULL;
+            uint32_t word_count = (uint32_t)((entries[i] >> 42) & 0x1FFFFFULL);
+            if (gpu_va != 0ULL && word_count > 0u) {
+                uint64_t cpu_va = 0ULL;
+                uint64_t avail = 0ULL;
+                if (hle_nvdrv_resolve_gpu_va(gpu_va, &cpu_va, &avail) == 0) {
+                    is_gpfifo = true;
+                }
+                break;
+            }
+        }
+    }
+
     pthread_mutex_lock(&g_guest_gpu_mtx);
     EdenVkMaxwellGpu *gpu = host_ensure_guest_maxwell_gpu();
-    int rc = gpu ? edenvk_maxwell_gpu_submit(gpu, cmd_buf, cmd_size) : -1;
+    int rc = -1;
+    if (gpu) {
+        if (is_gpfifo) {
+            rc = edenvk_maxwell_gpu_submit_gpfifo(
+                gpu,
+                (const uint64_t *)cmd_buf,
+                cmd_size / sizeof(uint64_t)
+            );
+        } else {
+            rc = edenvk_maxwell_gpu_submit(gpu, cmd_buf, cmd_size);
+        }
+    }
     pthread_mutex_unlock(&g_guest_gpu_mtx);
     return rc;
 }
@@ -234,13 +301,31 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
     int poll_rc = 0;
     bool have_win = false;
 
+    uint32_t vi_slot = 0u, vi_nvmap_h = 0u, vi_off = 0u;
+    uint32_t vi_w = 0u, vi_h = 0u, vi_stride = 0u, vi_fmt = 0u;
+    uint64_t vi_cpu_va = 0ULL;
+    bool have_vi_frame = (hle_vi_get_last_queued_frame(
+        &vi_slot, &vi_nvmap_h, &vi_off, &vi_w, &vi_h, &vi_stride, &vi_fmt, &vi_cpu_va) == 0);
+    uint64_t buf_gpu_va = 0ULL;
+    if (have_vi_frame && vi_nvmap_h != 0u) {
+        (void)hle_nvdrv_find_gpu_va(vi_nvmap_h, (uint64_t)vi_off, &buf_gpu_va);
+    }
+
     pthread_mutex_lock(&g_guest_gpu_mtx);
     (void)host_ensure_guest_maxwell_gpu();
     have_win = g_guest_vk_ready && g_guest_vk_ctx.sdl_window != NULL;
     if (have_win) {
         poll_rc = edenvk_poll_events_and_gamepad(&g_guest_vk_ctx, &btns, &lx, &ly, &rx, &ry);
     }
-    int rc = g_guest_maxwell_gpu ? edenvk_maxwell_gpu_present(g_guest_maxwell_gpu, swapchain_idx) : 0;
+    int rc = 0;
+    if (g_guest_maxwell_gpu) {
+        if (have_vi_frame) {
+            rc = edenvk_maxwell_gpu_present_buffer(
+                g_guest_maxwell_gpu, buf_gpu_va, vi_w, vi_h, vi_stride, vi_fmt);
+        } else {
+            rc = edenvk_maxwell_gpu_present(g_guest_maxwell_gpu, swapchain_idx);
+        }
+    }
     pthread_mutex_unlock(&g_guest_gpu_mtx);
 
     if (have_win) {
@@ -313,6 +398,7 @@ static void handle_ipc_client(RunnerIpcContext *ctx, int client_fd) {
         dock_set_split_joycon(&ctx->dock_state, strstr(buf, "true") != NULL);
     } else if (strstr(buf, "set_audio_latency")) {
         ctx->audio_latency_ms = (parse_json_int_field(buf, "\"ms\"", 15) >= 40) ? 40 : 15;
+        deck_audio_out_set_latency_ms((uint32_t)ctx->audio_latency_ms);
     } else if (strstr(buf, "set_swap_ab_glyphs")) {
         ctx->swap_ab_glyphs = (strstr(buf, "true") != NULL);
     } else if (strstr(buf, "set_drs_lock")) {
@@ -418,6 +504,8 @@ int main(int argc, char **argv) {
     const char *title_id = NULL;
     const char *explicit_lib = NULL;
     const char *patches_path = NULL;
+    const char *romfs_arg = NULL;
+    const char *save_dir_arg = NULL;
     int present_test = 0;
     int gpu_compute_test = 0;
     int gpu_maxwell_test = 0;
@@ -425,6 +513,7 @@ int main(int argc, char **argv) {
     int gpu_3d_test = 0;
     int gpu_tex_test = 0;
     int audio_test = 0;
+    bool windowed_flag = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--run") == 0 && i + 1 < argc) {
@@ -433,6 +522,12 @@ int main(int argc, char **argv) {
             explicit_lib = argv[++i];
         } else if (strcmp(argv[i], "--patches") == 0 && i + 1 < argc) {
             patches_path = argv[++i];
+        } else if (strcmp(argv[i], "--romfs") == 0 && i + 1 < argc) {
+            romfs_arg = argv[++i];
+        } else if (strcmp(argv[i], "--save-dir") == 0 && i + 1 < argc) {
+            save_dir_arg = argv[++i];
+        } else if (strcmp(argv[i], "--title-id") == 0 && i + 1 < argc) {
+            title_id = argv[++i];
         } else if (strcmp(argv[i], "--present-test") == 0) {
             present_test = 1;
         } else if (strcmp(argv[i], "--gpu-compute-test") == 0) {
@@ -448,12 +543,23 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--audio-test") == 0) {
             audio_test = 1;
         } else if (strcmp(argv[i], "--windowed") == 0) {
-            g_windowed_mode = true;
+            windowed_flag = true;
         }
     }
     {
         const char *win_env = getenv("RECOMPDECK_WINDOWED");
-        if (win_env && win_env[0] != '\0' && strcmp(win_env, "0") != 0) {
+        const char *headless_env = getenv("RECOMPDECK_HEADLESS");
+        const char *disp_env = getenv("DISPLAY");
+        const char *wayland_env = getenv("WAYLAND_DISPLAY");
+        bool force_headless = (headless_env && strcmp(headless_env, "1") == 0) ||
+                              (win_env && strcmp(win_env, "0") == 0);
+        if (windowed_flag) {
+            g_windowed_mode = true;
+        } else if (force_headless) {
+            g_windowed_mode = false;
+        } else if ((win_env && win_env[0] != '\0' && strcmp(win_env, "0") != 0) ||
+                   (disp_env && disp_env[0] != '\0') ||
+                   (wayland_env && wayland_env[0] != '\0')) {
             g_windowed_mode = true;
         }
         if (title_id && title_id[0] != '\0') {
@@ -467,8 +573,11 @@ int main(int argc, char **argv) {
         return deck_audio_out_selftest() == 0 ? 0 : 1;
     }
 
+    enforce_radv_and_steam_env(title_id ? title_id : "0000000000000000");
+
     if (gpu_compute_test || gpu_maxwell_test || gpu_draw_test || gpu_3d_test || gpu_tex_test) {
         EdenVkContext vctx;
+        memset(&vctx, 0, sizeof(vctx));
         if (edenvk_init_device(&vctx) != 0) {
             return 1;
         }
@@ -483,6 +592,7 @@ int main(int argc, char **argv) {
 
     if (present_test) {
         EdenVkContext vctx;
+        memset(&vctx, 0, sizeof(vctx));
         if (edenvk_init_windowed_swapchain(&vctx, "RecompDeck", 1280, 800) != 0) {
             return 1;
         }
@@ -507,8 +617,6 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
 
-    enforce_radv_and_steam_env(title_id ? title_id : "0000000000000000");
-
     const char *data_root = getenv("RECOMPDECK_DATA_DIR");
     if (!data_root) data_root = DEFAULT_DATA_ROOT;
 
@@ -517,7 +625,16 @@ int main(int argc, char **argv) {
         snprintf(lib_path, sizeof(lib_path), "%s", explicit_lib);
     } else {
         snprintf(lib_path, sizeof(lib_path), "%s/games/%s/libgame.so", data_root, title_id);
-        snprintf(g_save_dir, sizeof(g_save_dir), "%s/saves/%s", data_root, title_id);
+    }
+    {
+        const char *save_env = getenv("RECOMPDECK_SAVE_DIR");
+        const char *eff_save = (save_dir_arg && save_dir_arg[0]) ? save_dir_arg
+                             : ((save_env && save_env[0]) ? save_env : NULL);
+        if (eff_save) {
+            snprintf(g_save_dir, sizeof(g_save_dir), "%s", eff_save);
+        } else if (title_id && title_id[0]) {
+            snprintf(g_save_dir, sizeof(g_save_dir), "%s/saves/%s", data_root, title_id);
+        }
     }
 
     /* Allocate non-zero guest_base virtual memory arena (no sudo / vm.mmap_min_addr=0) */
@@ -542,9 +659,21 @@ int main(int argc, char **argv) {
         }
     }
     hle_kernel_init(guest_base, GUEST_ARENA_SIZE);
-    const char *romfs_env = getenv("RECOMPDECK_ROMFS_ROOT");
-    if (romfs_env && romfs_env[0]) {
-        hle_fs_set_romfs_root(romfs_env);
+    {
+        const char *romfs_env = getenv("RECOMPDECK_ROMFS_ROOT");
+        const char *eff_romfs = (romfs_arg && romfs_arg[0]) ? romfs_arg : romfs_env;
+        if (eff_romfs && eff_romfs[0]) {
+            hle_fs_set_romfs_root(eff_romfs);
+        }
+        if (g_save_dir[0] != '\0') {
+            hle_fs_set_save_root(g_save_dir);
+        }
+        if (title_id && title_id[0] != '\0') {
+            uint64_t tid = strtoull(title_id, NULL, 16);
+            if (tid != 0ULL) {
+                hle_kernel_set_program_id(tid);
+            }
+        }
     }
     /* --load <file>@<hexaddr>: copy pre-relocated segment images into guest memory */
     for (int i = 1; i + 1 < argc; i++) {
@@ -723,6 +852,7 @@ int main(int argc, char **argv) {
     };
     hle_set_thread_runtime((hle_lookup_fn_t)dlsym(handle, "recomp_lookup_fn"), &api);
     g_runner_guest_base = guest_base;
+    edenvk_set_gmmu_resolver(NULL, host_gmmu_resolve_cb, NULL);
     hle_set_gpu_hooks(host_nvn_submit_commands, host_nvn_present_frame);
 
     dual_unwinder_install_handlers();
@@ -747,6 +877,8 @@ int main(int argc, char **argv) {
     edenvk_config_init(&ipc_ctx.gpu_cfg, ZEN2_MAX_SHADER_THREADS);
     virtual_clock_init(&ipc_ctx.vclock);
     ipc_ctx.audio_latency_ms = 15;
+    deck_audio_out_set_latency_ms((uint32_t)ipc_ctx.audio_latency_ms);
+    (void)deck_audio_out_init(48000u, 2u);
 
     const char *sock_path = getenv("RECOMPDECK_SOCK_PATH");
     if (!sock_path) sock_path = DEFAULT_SOCK_PATH;
@@ -763,6 +895,21 @@ int main(int argc, char **argv) {
         epoll_ctl(ipc_ctx.ep_fd, EPOLL_CTL_ADD, ipc_ctx.stop_efd, &ev_stop);
         if (pthread_create(&ipc_thread, NULL, ipc_epoll_thread_main, &ipc_ctx) == 0) {
             ipc_thread_started = true;
+        }
+    }
+
+    bool input_pump_started = false;
+    pthread_t input_pump_thread;
+    if (g_windowed_mode) {
+        pthread_mutex_lock(&g_guest_gpu_mtx);
+        (void)host_ensure_guest_maxwell_gpu();
+        bool have_win = g_guest_vk_ready && g_guest_vk_ctx.sdl_window != NULL;
+        pthread_mutex_unlock(&g_guest_gpu_mtx);
+        if (have_win) {
+            g_input_pump_stop = 0;
+            if (pthread_create(&input_pump_thread, NULL, input_pump_thread_main, NULL) == 0) {
+                input_pump_started = true;
+            }
         }
     }
 
@@ -810,8 +957,13 @@ int main(int argc, char **argv) {
         }
     }
     hle_threads_shutdown();
+    if (input_pump_started) {
+        g_input_pump_stop = 1;
+        pthread_join(input_pump_thread, NULL);
+    }
     hle_set_thread_runtime(NULL, NULL);
     hle_set_gpu_hooks(NULL, NULL);
+    edenvk_set_gmmu_resolver(NULL, NULL, NULL);
     host_shutdown_guest_maxwell_gpu();
     deck_audio_out_shutdown();
 

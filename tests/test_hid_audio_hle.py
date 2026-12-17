@@ -319,6 +319,12 @@ int main(void) {
     if (get_u32(out_p + 0x40u + 0xB0u + 0x10u + 0x08u) != 0u) return 65;
 
     /* Second RequestUpdate hits end_offset=240 -> played_wave_buffers becomes 1 */
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24));
+    put_u32(tls + 4, 8u);
+    encode_ab(tls + 8, in_va, 0x40ULL + 0xB0ULL + 0x20ULL + 0x170ULL);
+    encode_ab(tls + 20, out_va, 0x1000ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 4u); /* RequestUpdate */
     if (hle_ipc_handle_cmif(audren_h, tls, sizeof(tls)) != 0) return 66;
     if (get_u32(out_p + 0x40u + 0xB0u + 0x10u + 0x08u) != 1u) return 67;
 

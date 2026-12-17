@@ -3,6 +3,7 @@
 #include "deck_audio_out.h"
 #include <miniaudio/miniaudio_cfg.h>
 
+#include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -90,6 +91,89 @@ static void probe_runtime_dir_for_pulse(void) {
     }
 }
 
+static uint64_t audio_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ULL;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+/* Bound PulseAudio connection probe to ~250ms so a hung pipewire-pulse daemon
+   cannot block startup or headless tests indefinitely. */
+static bool pulse_server_responsive(void) {
+    void *lib = dlopen("libpulse.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) {
+        return false;
+    }
+
+    typedef void *(*pa_ml_new_t)(void);
+    typedef void (*pa_ml_free_t)(void *);
+    typedef void *(*pa_ml_api_t)(void *);
+    typedef int (*pa_ml_prep_t)(void *, int);
+    typedef int (*pa_ml_poll_t)(void *);
+    typedef int (*pa_ml_disp_t)(void *);
+    typedef void *(*pa_ctx_new_t)(void *, const char *);
+    typedef void (*pa_ctx_unref_t)(void *);
+    typedef int (*pa_ctx_conn_t)(void *, const char *, int, const void *);
+    typedef void (*pa_ctx_disc_t)(void *);
+    typedef int (*pa_ctx_state_t)(const void *);
+
+    pa_ml_new_t ml_new = NULL;
+    pa_ml_free_t ml_free = NULL;
+    pa_ml_api_t ml_api = NULL;
+    pa_ml_prep_t ml_prep = NULL;
+    pa_ml_poll_t ml_poll = NULL;
+    pa_ml_disp_t ml_disp = NULL;
+    pa_ctx_new_t ctx_new = NULL;
+    pa_ctx_unref_t ctx_unref = NULL;
+    pa_ctx_conn_t ctx_conn = NULL;
+    pa_ctx_disc_t ctx_disc = NULL;
+    pa_ctx_state_t ctx_state = NULL;
+
+    void *s;
+    s = dlsym(lib, "pa_mainloop_new"); memcpy(&ml_new, &s, sizeof(s));
+    s = dlsym(lib, "pa_mainloop_free"); memcpy(&ml_free, &s, sizeof(s));
+    s = dlsym(lib, "pa_mainloop_get_api"); memcpy(&ml_api, &s, sizeof(s));
+    s = dlsym(lib, "pa_mainloop_prepare"); memcpy(&ml_prep, &s, sizeof(s));
+    s = dlsym(lib, "pa_mainloop_poll"); memcpy(&ml_poll, &s, sizeof(s));
+    s = dlsym(lib, "pa_mainloop_dispatch"); memcpy(&ml_disp, &s, sizeof(s));
+    s = dlsym(lib, "pa_context_new"); memcpy(&ctx_new, &s, sizeof(s));
+    s = dlsym(lib, "pa_context_unref"); memcpy(&ctx_unref, &s, sizeof(s));
+    s = dlsym(lib, "pa_context_connect"); memcpy(&ctx_conn, &s, sizeof(s));
+    s = dlsym(lib, "pa_context_disconnect"); memcpy(&ctx_disc, &s, sizeof(s));
+    s = dlsym(lib, "pa_context_get_state"); memcpy(&ctx_state, &s, sizeof(s));
+
+    bool ok = false;
+    if (ml_new && ml_free && ml_api && ml_prep && ml_poll && ml_disp &&
+        ctx_new && ctx_unref && ctx_conn && ctx_disc && ctx_state) {
+        void *ml = ml_new();
+        void *api = ml ? ml_api(ml) : NULL;
+        void *ctx = api ? ctx_new(api, "RecompDeckProbe") : NULL;
+        if (ctx && ctx_conn(ctx, NULL, 2 /* PA_CONTEXT_NOAUTOSPAWN */, NULL) >= 0) {
+            uint64_t deadline = audio_monotonic_ms() + 250ULL;
+            while (audio_monotonic_ms() < deadline) {
+                int st = ctx_state(ctx);
+                if (st == 4 /* PA_CONTEXT_READY */) {
+                    ok = true;
+                    break;
+                }
+                if (st == 5 /* PA_CONTEXT_FAILED */ || st == 6 /* PA_CONTEXT_TERMINATED */) {
+                    break;
+                }
+                if (ml_prep(ml, 25000) < 0) break;
+                if (ml_poll(ml) < 0) break;
+                if (ml_disp(ml) < 0) break;
+            }
+            ctx_disc(ctx);
+        }
+        if (ctx) ctx_unref(ctx);
+        if (ml) ml_free(ml);
+    }
+    dlclose(lib);
+    return ok;
+}
+
 static bool init_device_locked(uint32_t lat_ms) {
     ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
     cfg.playback.format = ma_format_s16;
@@ -136,12 +220,20 @@ static bool ensure_audio_init_locked(void) {
 
     probe_runtime_dir_for_pulse();
 
-    const ma_backend backends[] = {
+    const ma_backend backends_full[] = {
         ma_backend_pulseaudio,
         ma_backend_alsa,
         ma_backend_null,
     };
-    if (ma_context_init(backends, sizeof(backends) / sizeof(backends[0]), NULL, &g_ctx) != MA_SUCCESS) {
+    const ma_backend backends_fallback[] = {
+        ma_backend_null,
+    };
+    bool pulse_ok = pulse_server_responsive();
+    const ma_backend *backends = pulse_ok ? backends_full : backends_fallback;
+    size_t backend_cnt = pulse_ok
+        ? (sizeof(backends_full) / sizeof(backends_full[0]))
+        : (sizeof(backends_fallback) / sizeof(backends_fallback[0]));
+    if (ma_context_init(backends, backend_cnt, NULL, &g_ctx) != MA_SUCCESS) {
         g_init_failed = true;
         return false;
     }

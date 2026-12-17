@@ -430,6 +430,51 @@ int hle_nvdrv_resolve_gpu_va(uint64_t gpu_va, uint64_t *out_cpu_va, uint64_t *ou
     return -1;
 }
 
+int hle_nvdrv_find_gpu_va(uint32_t nvmap_handle, uint64_t offset, uint64_t *out_gpu_va) {
+    if (out_gpu_va) *out_gpu_va = 0ULL;
+    if (nvmap_handle == 0u) return -1;
+
+    pthread_mutex_lock(&g_nv_mtx);
+    size_t preferred = HLE_NV_MAX_FDS;
+    if (g_nv_active_as_fd != 0u) {
+        (void)nv_find_file_locked(g_nv_active_as_fd, &preferred);
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t fidx = 0; fidx < HLE_NV_MAX_FDS; fidx++) {
+            if (pass == 0 && fidx != preferred) continue;
+            if (pass == 1 && fidx == preferred) continue;
+            if (!g_nv_files[fidx].active || g_nv_files[fidx].dev != NVDEV_AS_GPU) continue;
+            for (size_t i = 0; i < HLE_NV_MAX_RANGES; i++) {
+                const HleNvAsMap *am = &g_nv_as_maps[fidx][i];
+                if (!am->active || am->nvmap_handle != nvmap_handle) continue;
+                if (offset >= am->buffer_offset && (offset - am->buffer_offset) < am->size) {
+                    if (out_gpu_va) *out_gpu_va = am->gpu_va + (offset - am->buffer_offset);
+                    pthread_mutex_unlock(&g_nv_mtx);
+                    return 0;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_nv_mtx);
+    return -1;
+}
+
+int hle_nvdrv_has_as_mappings(void) {
+    int has_maps = 0;
+    pthread_mutex_lock(&g_nv_mtx);
+    for (size_t fidx = 0; fidx < HLE_NV_MAX_FDS && !has_maps; fidx++) {
+        if (!g_nv_files[fidx].active || g_nv_files[fidx].dev != NVDEV_AS_GPU) continue;
+        for (size_t i = 0; i < HLE_NV_MAX_RANGES; i++) {
+            if (g_nv_as_maps[fidx][i].active) {
+                has_maps = 1;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_nv_mtx);
+    return has_maps;
+}
+
 int hle_nvdrv_lookup_nvmap(uint32_t handle_or_id, uint64_t *out_cpu_va, uint32_t *out_size) {
     if (out_cpu_va) *out_cpu_va = 0ULL;
     if (out_size) *out_size = 0u;

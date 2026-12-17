@@ -3940,7 +3940,14 @@ extern "C" int edenvk_maxwell_gpu_submit(EdenVkMaxwellGpu *gpu, const void *cmd_
     }
     const size_t word_count = cmd_size / sizeof(uint32_t);
     const uint32_t *words = static_cast<const uint32_t *>(cmd_buf);
-    return ExecutePushbufferWords(gpu, words, word_count);
+    if (ExecutePushbufferWords(gpu, words, word_count) != 0) {
+        return -1;
+    }
+    if (gpu->vk_ctx && gpu->vk_ctx->vk_swapchain == nullptr &&
+        gpu->target_initialized && gpu->rt_addr != 0) {
+        return ReadbackRenderTargetToGuest(gpu);
+    }
+    return 0;
 }
 
 extern "C" int edenvk_maxwell_gpu_submit_gpfifo(
@@ -3966,6 +3973,10 @@ extern "C" int edenvk_maxwell_gpu_submit_gpfifo(
         if (ExecutePushbufferWords(gpu, pb.data(), word_count) != 0) {
             return -1;
         }
+    }
+    if (gpu->vk_ctx && gpu->vk_ctx->vk_swapchain == nullptr &&
+        gpu->target_initialized && gpu->rt_addr != 0) {
+        return ReadbackRenderTargetToGuest(gpu);
     }
     return 0;
 }
