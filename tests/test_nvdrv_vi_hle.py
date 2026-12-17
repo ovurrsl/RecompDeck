@@ -48,6 +48,12 @@ extern int hle_vi_get_last_queued_frame(
     uint32_t *out_format,
     uint64_t *out_cpu_va
 );
+extern int hle_vi_get_last_queued_meta(
+    int64_t *out_timestamp,
+    int32_t out_crop[4],
+    uint32_t *out_scaling_mode,
+    uint32_t *out_transform
+);
 
 static int g_submit_calls = 0;
 static size_t g_last_submit_bytes = 0;
@@ -537,6 +543,123 @@ int main(void) {
     put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 2031u);
     if (hle_ipc_handle_cmif(HLE_HANDLE_VI_DISPLAY, tls, sizeof(tls)) != 0) return 52;
     if (g_present_calls != 1) return 53;
+
+    /* 7b. QUEUE_BUFFER with 8-byte FlattenableHelper prefix {flat_size=0x54, fd_count=0} */
+    uint32_t q_flat_words[24];
+    memset(q_flat_words, 0, sizeof(q_flat_words));
+    q_flat_words[0]  = 0u;          /* slot */
+    q_flat_words[1]  = 0x54u;       /* flat_size (0x30 QueueBufferInput + 0x24 Fence) */
+    q_flat_words[2]  = 0u;          /* fd_count */
+    q_flat_words[3]  = 0x11223344u; /* timestamp lo */
+    q_flat_words[4]  = 0x00000005u; /* timestamp hi */
+    q_flat_words[5]  = 1u;          /* is_auto_timestamp */
+    q_flat_words[6]  = 10u;         /* crop.left */
+    q_flat_words[7]  = 20u;         /* crop.top */
+    q_flat_words[8]  = 1270u;       /* crop.right */
+    q_flat_words[9]  = 700u;        /* crop.bottom */
+    q_flat_words[10] = 2u;          /* scaling_mode */
+    q_flat_words[11] = 4u;          /* transform */
+    size_t qf_len = build_parcel(in_p, "android.gui.IGraphicBufferProducer", q_flat_words, 24u);
+    memset(tls, 0, sizeof(tls)); memset(out_p, 0, 0x100);
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24)); put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, qf_len); encode_ab(tls + 20, out_va, 0x100ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    put_u32(tls + 48, 1u); put_u32(tls + 52, 7u); /* QUEUE_BUFFER */
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_BINDER, tls, sizeof(tls)) != 0) return 75;
+    if (g_present_calls != 2 || g_last_present_slot != 0u) return 76;
+
+    int64_t qts = 0LL;
+    int32_t qcrop[4] = { 0, 0, 0, 0 };
+    uint32_t qscale = 0u, qxform = 0u;
+    if (hle_vi_get_last_queued_meta(&qts, qcrop, &qscale, &qxform) != 0) return 77;
+    if (qts != 0x0000000511223344LL || qcrop[0] != 10 || qcrop[1] != 20 ||
+        qcrop[2] != 1270 || qcrop[3] != 700 || qscale != 2u || qxform != 4u) return 78;
+
+    /* 7c. QUEUE_BUFFER legacy unprefixed parcel (rem=0x24 < 0x4C) remains compatible */
+    uint32_t q_leg_words[10] = {
+        0u, 0xAABBCCDDu, 0x00000001u, 0u, 1u, 2u, 640u, 360u, 1u, 3u
+    };
+    size_t ql_len = build_parcel(in_p, "android.gui.IGraphicBufferProducer", q_leg_words, 10u);
+    memset(tls, 0, sizeof(tls)); memset(out_p, 0, 0x100);
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24)); put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, ql_len); encode_ab(tls + 20, out_va, 0x100ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    put_u32(tls + 48, 1u); put_u32(tls + 52, 7u); /* QUEUE_BUFFER */
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_BINDER, tls, sizeof(tls)) != 0) return 79;
+    if (hle_vi_get_last_queued_meta(&qts, qcrop, &qscale, &qxform) != 0) return 80;
+    if (qts != 0x00000001AABBCCDDLL || qcrop[0] != 1 || qcrop[1] != 2 ||
+        qcrop[2] != 640 || qcrop[3] != 360 || qscale != 1u || qxform != 3u) return 81;
+
+    /* 7d. vi_parse_nv_graphic_buffer fallback: gb+0x74 == 0 -> native_handle+0x10 (gb+0x2C) */
+    uint8_t gb_fb[0x90];
+    memset(gb_fb, 0, sizeof(gb_fb));
+    put_u32(gb_fb + 0x00, 0x47424652u);
+    put_u32(gb_fb + 0x04, 1280u);
+    put_u32(gb_fb + 0x08, 720u);
+    put_u32(gb_fb + 0x0C, 1280u);
+    put_u32(gb_fb + 0x10, 1u);
+    put_u32(gb_fb + 0x2C, nvm_h); /* native_handle+0x10 */
+    put_u32(gb_fb + 0x74, 0u);    /* zero surface hMem triggers fallback */
+    put_u32(gb_fb + 0x78, 0x400u);
+
+    uint32_t pre_fb_words[4 + 0x90 / 4];
+    pre_fb_words[0] = 2u;    /* slot 2 */
+    pre_fb_words[1] = 1u;    /* non_null */
+    pre_fb_words[2] = 0x90u; /* flat_sz low */
+    pre_fb_words[3] = 0u;    /* flat_sz high */
+    memcpy(&pre_fb_words[4], gb_fb, sizeof(gb_fb));
+    size_t pfb_len = build_parcel(in_p, "android.gui.IGraphicBufferProducer", pre_fb_words, 4u + 0x90u / 4u);
+    memset(tls, 0, sizeof(tls)); memset(out_p, 0, 0x100);
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24)); put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, pfb_len); encode_ab(tls + 20, out_va, 0x100ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    put_u32(tls + 48, 1u); put_u32(tls + 52, 14u); /* SET_PREALLOCATED_BUFFER */
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_BINDER, tls, sizeof(tls)) != 0) return 82;
+
+    q_flat_words[0] = 2u;
+    qf_len = build_parcel(in_p, "android.gui.IGraphicBufferProducer", q_flat_words, 24u);
+    memset(tls, 0, sizeof(tls)); memset(out_p, 0, 0x100);
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24)); put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, qf_len); encode_ab(tls + 20, out_va, 0x100ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    put_u32(tls + 48, 1u); put_u32(tls + 52, 7u); /* QUEUE_BUFFER */
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_BINDER, tls, sizeof(tls)) != 0) return 83;
+    if (hle_vi_get_last_queued_frame(&qs, &qh, &qoff, &qw, &qht, &qstr, &qfmt, &qcpu) != 0) return 84;
+    if (qs != 2u || qh != nvm_h || qoff != 0x400u || qcpu != buf_va + 0x400ULL) return 85;
+
+    /* 7e. Short 0x30-byte GraphicBuffer (< 0x7C) still resolves nvmap_handle at gb+0x2C */
+    uint8_t gb_short[0x30];
+    memset(gb_short, 0, sizeof(gb_short));
+    put_u32(gb_short + 0x00, 0x47424652u);
+    put_u32(gb_short + 0x04, 1280u);
+    put_u32(gb_short + 0x08, 720u);
+    put_u32(gb_short + 0x0C, 1280u);
+    put_u32(gb_short + 0x10, 1u);
+    put_u32(gb_short + 0x2C, nvm_h);
+
+    uint32_t pre_short_words[4 + 0x30 / 4];
+    pre_short_words[0] = 2u;
+    pre_short_words[1] = 1u;
+    pre_short_words[2] = 0x30u;
+    pre_short_words[3] = 0u;
+    memcpy(&pre_short_words[4], gb_short, sizeof(gb_short));
+    size_t ps_len = build_parcel(in_p, "android.gui.IGraphicBufferProducer", pre_short_words, 4u + 0x30u / 4u);
+    memset(tls, 0, sizeof(tls)); memset(out_p, 0, 0x100);
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24)); put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, ps_len); encode_ab(tls + 20, out_va, 0x100ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    put_u32(tls + 48, 1u); put_u32(tls + 52, 14u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_BINDER, tls, sizeof(tls)) != 0) return 86;
+
+    qf_len = build_parcel(in_p, "android.gui.IGraphicBufferProducer", q_flat_words, 24u);
+    memset(tls, 0, sizeof(tls)); memset(out_p, 0, 0x100);
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24)); put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, qf_len); encode_ab(tls + 20, out_va, 0x100ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    put_u32(tls + 48, 1u); put_u32(tls + 52, 7u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_BINDER, tls, sizeof(tls)) != 0) return 87;
+    if (hle_vi_get_last_queued_frame(&qs, &qh, &qoff, &qw, &qht, &qstr, &qfmt, &qcpu) != 0) return 88;
+    if (qs != 2u || qh != nvm_h || qoff != 0u || qcpu != buf_va) return 89;
 
     munmap(arena, arena_sz);
     printf("NVDRV_VI_HLE_UNIT_OK\n");
