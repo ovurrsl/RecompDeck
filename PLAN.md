@@ -6,14 +6,13 @@ Son güncelleme: 17 Aralık 2026 (Europe/Istanbul)
 
 | Rol | Ne yapar |
 |-----|----------|
-| **Google Antigravity** | **Kod** — özellik, fix, test, lokal derleme |
-| Cursor IDE / CLI | İsteğe bağlı lokal yardım; **push / gh yok** |
-| **Grok** | **Yalnızca GitHub** — push, PR, merge, repo ayarları |
-| Sen | Kodu Antigravity’ye; “GitHub’a al / PR / merge” Grok’a |
+| **Google Antigravity** | **Kod** — bitince `.agent/handoff.json` → `ready_for_github` |
+| **Grok** | Handoff’u görür → branch / PR / merge (sen araya girmezsin) |
+| Cursor IDE / CLI | Lokal yardım; **push / gh yok** |
 
-Depo: https://github.com/ovurrsl/RecompDeck (özel, `main` korumalı)
-
-Kurallar: `.cursor/rules/github-ownership.mdc` (alwaysApply)
+Köprü: `.agent/skills/github-handoff/SKILL.md` + bu Grok oturumundaki handoff watcher  
+Depo: https://github.com/ovurrsl/RecompDeck (özel, `main` korumalı)  
+Kurallar: `.cursor/rules/github-ownership.mdc`
 
 ## Tamamlananlar
 
