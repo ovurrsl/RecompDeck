@@ -44,9 +44,9 @@
 #define GUEST_CODE_BASE  0x7100000000ULL
 #define GUEST_CODE_SIZE  (256ULL << 20)
 #define GUEST_HEAP_BASE  0x1000000000ULL
-#define GUEST_HEAP_SIZE  (1ULL << 30)
+#define GUEST_HEAP_SIZE  HLE_GUEST_HEAP_MAX_SIZE
 #define GUEST_STACK_BASE 0x70000000ULL
-#define GUEST_STACK_SIZE (2ULL << 20)
+#define GUEST_STACK_SIZE HLE_GUEST_STACK_REGION_SIZE
 #define GUEST_TLS_BASE   0x6FFE0000ULL
 #define GUEST_TLS_SIZE   0x10000ULL
 /* Additional module windows for multi-module titles (sdk / subsdkN loaded
@@ -88,7 +88,9 @@ typedef struct RunnerIpcContext {
 } RunnerIpcContext;
 
 static void handle_signal(int sig) {
-    (void)sig;
+    if (g_should_exit) {
+        _exit(128 + sig);
+    }
     g_should_exit = 1;
 }
 
@@ -501,6 +503,7 @@ int main(int argc, char **argv) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handle_signal;
+    sigfillset(&sa.sa_mask);
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
 
@@ -790,7 +793,8 @@ int main(int argc, char **argv) {
                 }
                 static uint64_t entry_regs[32];
                 memset(entry_regs, 0, sizeof(entry_regs));
-                uint64_t sp = GUEST_STACK_BASE + GUEST_STACK_SIZE - 0x1000;
+                entry_regs[0] = HLE_HANDLE_MAIN_THREAD;
+                uint64_t sp = GUEST_STACK_BASE + HLE_GUEST_MAIN_STACK_SIZE - 0x1000;
                 fprintf(stderr, "[deck-recomp-runner] entry override: calling guest fn at 0x%llX (off 0x%llX)\n",
                         (unsigned long long)(GUEST_CODE_BASE + off), (unsigned long long)off);
                 rc = (int)fn(&api, entry_regs, sp);

@@ -9,12 +9,16 @@
 extern "C" {
 #endif
 
-#define HLE_HID_SHMEM_SIZE  0x40000U
+#define HLE_HID_SHMEM_SIZE          0x40000U
 /* Must match GUEST_HEAP_BASE in src/main.c: this is the arena offset that the
    runner actually mprotect()s PROT_READ|PROT_WRITE for the guest heap. */
-#define HLE_GUEST_HEAP_BASE 0x1000000000ULL
-#define HLE_GUEST_HID_BASE  0x50000000ULL
-#define HLE_GUEST_TLS_BASE  0x6FFE0000ULL
+#define HLE_GUEST_HEAP_BASE         0x1000000000ULL
+#define HLE_GUEST_HEAP_MAX_SIZE     (4ULL << 30)
+#define HLE_GUEST_STACK_BASE        0x70000000ULL
+#define HLE_GUEST_MAIN_STACK_SIZE   (2ULL << 20)
+#define HLE_GUEST_STACK_REGION_SIZE (16ULL << 20)
+#define HLE_GUEST_HID_BASE          0x50000000ULL
+#define HLE_GUEST_TLS_BASE          0x6FFE0000ULL
 
 typedef enum {
     HLE_SVC_SET_HEAP_SIZE        = 0x01,
@@ -32,8 +36,13 @@ typedef enum {
     HLE_SVC_CREATE_THREAD        = 0x08,
     HLE_SVC_START_THREAD         = 0x09,
     HLE_SVC_EXIT_THREAD          = 0x0A,
-    HLE_SVC_SLEEP_THREAD         = 0x0B,
-    HLE_SVC_SIGNAL_EVENT         = 0x11,
+    HLE_SVC_SLEEP_THREAD                  = 0x0B,
+    HLE_SVC_GET_THREAD_PRIORITY           = 0x0C,
+    HLE_SVC_SET_THREAD_PRIORITY           = 0x0D,
+    HLE_SVC_GET_THREAD_CORE_MASK          = 0x0E,
+    HLE_SVC_SET_THREAD_CORE_MASK          = 0x0F,
+    HLE_SVC_GET_CURRENT_PROCESSOR_NUMBER  = 0x10,
+    HLE_SVC_SIGNAL_EVENT                  = 0x11,
     HLE_SVC_CLEAR_EVENT          = 0x12,
     HLE_SVC_GET_CUR_PROC         = 0x13,
     HLE_SVC_MAP_SHARED_MEMORY    = 0x15,
@@ -102,7 +111,8 @@ typedef enum {
     HLE_HANDLE_OE_GPU_ERR_EVENT = 0x1033,
     HLE_HANDLE_OE_LAUNCH_EVENT  = 0x1034,
     HLE_HANDLE_VI_VSYNC_EVENT   = 0x1035,
-    HLE_HANDLE_AUDOUT_EVENT     = 0x1036
+    HLE_HANDLE_AUDOUT_EVENT     = 0x1036,
+    HLE_HANDLE_MAIN_THREAD      = 0x103F
 } hle_handle_t;
 
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size);

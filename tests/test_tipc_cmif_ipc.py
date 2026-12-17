@@ -967,13 +967,26 @@ int _start(void) {
             self.skipTest("No C compiler available")
 
         harness = r"""
+#define _DEFAULT_SOURCE
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include "hle_kernel.h"
 
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
 int main(void) {
-    hle_kernel_init(NULL, 0);
+    uint64_t arena_sz = HLE_GUEST_STACK_BASE + HLE_GUEST_STACK_REGION_SIZE + 0x10000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (arena == MAP_FAILED) return 90;
+    if (mprotect(arena + HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE,
+                 PROT_READ | PROT_WRITE) != 0) return 91;
+    hle_kernel_init(arena, arena_sz);
 
     /* Legacy convention: x0 == 6, x1 == 0 */
     uint64_t r[8];
@@ -982,10 +995,29 @@ int main(void) {
     if (hle_svc_dispatch(HLE_SVC_GET_INFO, r) != 0ULL || r[0] != 0ULL ||
         r[1] != (4ULL * 1024ULL * 1024ULL * 1024ULL)) return 1;
 
-    /* SetHeapSize -> 64 MiB, verify info_id 7 & 22 */
+    /* Horizon svcSetHeapSize ABI: out_ptr in x0, size in x1 */
     memset(r, 0, sizeof(r));
-    r[0] = 0x4000000ULL;
+    r[1] = 0x4000000ULL;
     if (hle_svc_dispatch(HLE_SVC_SET_HEAP_SIZE, r) != 0ULL || r[1] != HLE_GUEST_HEAP_BASE) return 2;
+
+    /* Invalid heap sizes (misaligned or > 4 GiB) fail; size=0 shrinks cleanly */
+    memset(r, 0, sizeof(r));
+    r[0] = 0x701fefb8ULL;
+    r[1] = 0x1000ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_HEAP_SIZE, r) == 0ULL) return 3;
+    memset(r, 0, sizeof(r));
+    r[1] = HLE_GUEST_HEAP_MAX_SIZE + 0x200000ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_HEAP_SIZE, r) == 0ULL) return 4;
+    memset(r, 0, sizeof(r));
+    r[0] = 0x701fefb8ULL;
+    r[1] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_HEAP_SIZE, r) != 0ULL || r[1] != HLE_GUEST_HEAP_BASE) return 5;
+    memset(r, 0, sizeof(r));
+    r[1] = 7ULL;
+    if (hle_svc_dispatch(HLE_SVC_GET_INFO, r) != 0ULL || r[1] != 0ULL) return 6;
+    memset(r, 0, sizeof(r));
+    r[1] = 0x4000000ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_HEAP_SIZE, r) != 0ULL || r[1] != HLE_GUEST_HEAP_BASE) return 7;
 
     const struct {
         uint64_t id;
@@ -997,13 +1029,13 @@ int main(void) {
         { 2ULL,  0ULL, 0x2000000000ULL },
         { 3ULL,  0ULL, 0x1000000000ULL },
         { 4ULL,  0ULL, HLE_GUEST_HEAP_BASE },
-        { 5ULL,  0ULL, 0x40000000ULL },
+        { 5ULL,  0ULL, 4ULL * 1024ULL * 1024ULL * 1024ULL },
         { 6ULL,  0ULL, 4ULL * 1024ULL * 1024ULL * 1024ULL },
         { 7ULL,  0ULL, 0x4000000ULL },
         { 12ULL, 0ULL, 0x08000000ULL },
         { 13ULL, 0ULL, 0x7FF8000000ULL },
         { 14ULL, 0ULL, 0x70000000ULL },
-        { 15ULL, 0ULL, 0x200000ULL },
+        { 15ULL, 0ULL, HLE_GUEST_STACK_REGION_SIZE },
         { 18ULL, 0ULL, 0x0100000000001000ULL },
         { 21ULL, 0ULL, 4ULL * 1024ULL * 1024ULL * 1024ULL },
         { 22ULL, 0ULL, 0x4000000ULL },
@@ -1033,6 +1065,144 @@ int main(void) {
     e1 = r[1];
     if (e0 == 0ULL || e1 == 0ULL || e0 == e1) return 42;
 
+    /* Horizon svcSetHeapSize ABI: out_addr pointer hint in x0, requested size in x1 */
+    memset(r, 0, sizeof(r));
+    r[0] = 0x701fefb8ULL;
+    r[1] = 0xc3000000ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_HEAP_SIZE, r) != 0ULL || r[0] != 0ULL ||
+        r[1] != HLE_GUEST_HEAP_BASE) return 43;
+    memset(r, 0, sizeof(r));
+    r[1] = 7ULL;
+    if (hle_svc_dispatch(HLE_SVC_GET_INFO, r) != 0ULL || r[1] != 0xc3000000ULL) return 44;
+    memset(r, 0, sizeof(r));
+    r[1] = 22ULL;
+    if (hle_svc_dispatch(HLE_SVC_GET_INFO, r) != 0ULL || r[1] != 0xc3000000ULL) return 45;
+
+    /* Notification-only svcBreak returns 0 without exiting */
+    memset(r, 0, sizeof(r));
+    r[0] = 0x80000000ULL;
+    if (hle_svc_dispatch(HLE_SVC_BREAK, r) != 0ULL || r[0] != 0ULL) return 46;
+
+    /* Thread scheduler SVCs (0x0C..0x10) and GetThreadId for main thread */
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_GUEST_STACK_BASE + 0x1000ULL;
+    r[1] = HLE_HANDLE_MAIN_THREAD;
+    if (hle_svc_dispatch(HLE_SVC_GET_THREAD_PRIORITY, r) != 0ULL || r[1] != 44ULL) return 47;
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_HANDLE_MAIN_THREAD;
+    r[1] = 28ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_PRIORITY, r) != 0ULL) return 48;
+    memset(r, 0, sizeof(r));
+    r[1] = HLE_HANDLE_MAIN_THREAD;
+    if (hle_svc_dispatch(HLE_SVC_GET_THREAD_PRIORITY, r) != 0ULL || r[1] != 28ULL) return 49;
+    memset(r, 0, sizeof(r));
+    r[2] = HLE_HANDLE_MAIN_THREAD;
+    if (hle_svc_dispatch(HLE_SVC_GET_THREAD_CORE_MASK, r) != 0ULL ||
+        r[1] != 0xFFFFFFFFULL || r[2] != 0x7ULL) return 50;
+    memset(r, 0, sizeof(r));
+    if (hle_svc_dispatch(HLE_SVC_GET_CURRENT_PROCESSOR_NUMBER, r) != 0ULL || r[0] != 0ULL) return 51;
+    memset(r, 0, sizeof(r));
+    r[1] = HLE_HANDLE_MAIN_THREAD;
+    if (hle_svc_dispatch(HLE_SVC_GET_THREAD_ID, r) != 0ULL || r[1] != 1ULL) return 52;
+
+    /* Invalid thread handles and out-of-range priorities fail loudly */
+    memset(r, 0, sizeof(r));
+    r[1] = 0xDEADULL;
+    if (hle_svc_dispatch(HLE_SVC_GET_THREAD_PRIORITY, r) == 0ULL) return 65;
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_HANDLE_MAIN_THREAD;
+    r[1] = (uint64_t)(uint32_t)-1;
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_PRIORITY, r) == 0ULL) return 66;
+    memset(r, 0, sizeof(r));
+    r[0] = 0xDEADULL;
+    r[1] = 20ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_PRIORITY, r) == 0ULL) return 67;
+
+    /* Main thread wait never reports ready (already exited) */
+    *(uint32_t *)(arena + HLE_GUEST_STACK_BASE + 0x2400ULL) = HLE_HANDLE_MAIN_THREAD;
+    memset(r, 0, sizeof(r));
+    r[1] = HLE_GUEST_STACK_BASE + 0x2400ULL;
+    r[2] = 1ULL;
+    r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, r) == 0ULL) return 68;
+
+    /* Stack alias tracking: Free before map, Mapped after svcMapMemory with Free guard margins, Free after unmap */
+    uint64_t qinfo = HLE_GUEST_STACK_BASE + 0x2000ULL;
+    uint32_t st = 99;
+    uint64_t qsz = 0;
+    memset(r, 0, sizeof(r));
+    r[0] = qinfo; r[2] = HLE_GUEST_STACK_BASE + HLE_GUEST_MAIN_STACK_SIZE;
+    if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL) return 53;
+    memcpy(&qsz, arena + qinfo + 8, 8);
+    memcpy(&st, arena + qinfo + 16, 4);
+    if (st != 0u || qsz != (HLE_GUEST_STACK_REGION_SIZE - HLE_GUEST_MAIN_STACK_SIZE)) return 54;
+
+    memset(arena + HLE_GUEST_STACK_BASE + 0x10000ULL, 0x5A, 0x10000u);
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_GUEST_STACK_BASE + 0x220000ULL;
+    r[1] = HLE_GUEST_STACK_BASE + 0x10000ULL;
+    r[2] = 0x10000ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_MEMORY, r) != 0ULL) return 55;
+    if (arena[HLE_GUEST_STACK_BASE + 0x220000ULL] != 0x5A) return 56;
+
+    /* Guard region just before mapped alias stays Free */
+    memset(r, 0, sizeof(r));
+    r[0] = qinfo; r[2] = HLE_GUEST_STACK_BASE + 0x200000ULL;
+    if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL) return 57;
+    memcpy(&qsz, arena + qinfo + 8, 8);
+    memcpy(&st, arena + qinfo + 16, 4);
+    if (st != 0u || qsz != 0x20000ULL) return 58;
+
+    /* Mapped alias reports state=2 */
+    memset(r, 0, sizeof(r));
+    r[0] = qinfo; r[2] = HLE_GUEST_STACK_BASE + 0x220000ULL;
+    if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL) return 59;
+    memcpy(&qsz, arena + qinfo + 8, 8);
+    memcpy(&st, arena + qinfo + 16, 4);
+    if (st != 2u || qsz != 0x10000ULL) return 60;
+
+    /* Overlapping map fails loudly */
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_GUEST_STACK_BASE + 0x228000ULL;
+    r[1] = HLE_GUEST_STACK_BASE + 0x10000ULL;
+    r[2] = 0x10000ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_MEMORY, r) == 0ULL) return 61;
+
+    /* Mismatched src/size unmap fails without corrupting live alias */
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_GUEST_STACK_BASE + 0x220000ULL;
+    r[1] = HLE_GUEST_STACK_BASE + 0x20000ULL;
+    r[2] = 0x10000ULL;
+    if (hle_svc_dispatch(HLE_SVC_UNMAP_MEMORY, r) == 0ULL) return 69;
+    if (arena[HLE_GUEST_STACK_BASE + 0x220000ULL] != 0x5A) return 70;
+
+    /* Committed vs uncommitted heap query */
+    memset(r, 0, sizeof(r));
+    r[0] = qinfo; r[2] = HLE_GUEST_HEAP_BASE;
+    if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL) return 71;
+    memcpy(&qsz, arena + qinfo + 8, 8);
+    memcpy(&st, arena + qinfo + 16, 4);
+    if (st != 2u || qsz != 0xc3000000ULL) return 72;
+    memset(r, 0, sizeof(r));
+    r[0] = qinfo; r[2] = HLE_GUEST_HEAP_BASE + 0xc3000000ULL;
+    if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL) return 73;
+    memcpy(&qsz, arena + qinfo + 8, 8);
+    memcpy(&st, arena + qinfo + 16, 4);
+    if (st != 0u || qsz != (HLE_GUEST_HEAP_MAX_SIZE - 0xc3000000ULL)) return 74;
+
+    /* Unmap restores Free state */
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_GUEST_STACK_BASE + 0x220000ULL;
+    r[1] = HLE_GUEST_STACK_BASE + 0x10000ULL;
+    r[2] = 0x10000ULL;
+    if (hle_svc_dispatch(HLE_SVC_UNMAP_MEMORY, r) != 0ULL) return 62;
+    memset(r, 0, sizeof(r));
+    r[0] = qinfo; r[2] = HLE_GUEST_STACK_BASE + 0x200000ULL;
+    if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL) return 63;
+    memcpy(&st, arena + qinfo + 16, 4);
+    if (st != 0u) return 64;
+
+    munmap(arena, arena_sz);
     printf("SVC_GET_INFO_OK\n");
     return 0;
 }

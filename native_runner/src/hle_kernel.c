@@ -21,6 +21,8 @@
 #define HLE_RESULT_CANCELLED       0xEC01ULL
 #define HLE_RESULT_INVALID_ADDR    0xF401ULL
 #define HLE_RESULT_INVALID_STATE   0xF201ULL
+#define HLE_RESULT_INVALID_HANDLE  0xE401ULL
+#define HLE_RESULT_INVALID_PARAM   0xD201ULL
 #define HLE_RESULT_OUT_OF_RESOURCE 0xCE01ULL
 #define HLE_WAIT_MASK              0x40000000u
 
@@ -52,6 +54,7 @@ typedef struct {
     int sync_cancelled;
     uint32_t handle;
     uint32_t thread_id;
+    int32_t priority;
     uint64_t entry_pc;
     uint64_t arg;
     uint64_t stack_top;
@@ -77,6 +80,19 @@ static uint64_t g_heap_size = 0;
 static char g_romfs_root[512] = {0};
 static char g_fs_active_relpath[256] = {0};
 static uint32_t g_next_thread_handle = 0x2001u;
+static int32_t g_main_thread_prio = 44;
+static uint64_t g_alias_gen = 1ULL;
+
+#define HLE_MAX_MAPPED_ALIASES 64
+typedef struct {
+    int active;
+    int mapped;
+    uint64_t dst;
+    uint64_t src;
+    uint64_t size;
+    uint64_t gen;
+} HleMappedAlias;
+static HleMappedAlias g_mapped_aliases[HLE_MAX_MAPPED_ALIASES];
 
 static pthread_once_t g_sync_once = PTHREAD_ONCE_INIT;
 /* Lock ordering invariant: never acquire g_sched_mtx while holding g_arb_mtx or vice versa. */
@@ -198,6 +214,9 @@ void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     g_hle_arena_size = guest_arena_size;
     g_heap_size = 0;
     g_next_thread_handle = 0x2001u;
+    g_main_thread_prio = 44;
+    g_alias_gen = 1ULL;
+    memset(g_mapped_aliases, 0, sizeof(g_mapped_aliases));
     g_fs_active_relpath[0] = '\0';
     g_main_sync_cancelled = 0;
     memset(g_hid_shmem_fallback, 0, sizeof(g_hid_shmem_fallback));
@@ -1107,6 +1126,7 @@ static HleEventSlot *hle_find_event_slot_locked(uint32_t handle) {
 
 /* Caller must hold g_sched_mtx. */
 static int hle_handle_is_ready_locked(uint32_t handle) {
+    if (handle == HLE_HANDLE_MAIN_THREAD) return 0;
     HleThreadSlot *slot = hle_find_thread_slot_locked(handle);
     if (slot) return slot->exited != 0;
     HleEventSlot *ev = hle_find_event_slot_locked(handle);
@@ -1137,51 +1157,196 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
     if (!x) return 0xF001ULL;
     pthread_once(&g_sync_once, hle_sync_init_once);
     switch (svc_id) {
-        case HLE_SVC_SET_HEAP_SIZE:
+        case HLE_SVC_SET_HEAP_SIZE: {
+            uint64_t req_size = x[1];
+            if ((req_size & 0x1FFFFFULL) != 0ULL || req_size > HLE_GUEST_HEAP_MAX_SIZE) {
+                x[0] = HLE_RESULT_INVALID_PARAM;
+                return HLE_RESULT_INVALID_PARAM;
+            }
             pthread_mutex_lock(&g_sched_mtx);
-            g_heap_size = x[0]; /* svcSetHeapSize(size): size arrives in x0 */
+            g_heap_size = req_size;
             pthread_mutex_unlock(&g_sched_mtx);
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcSetHeapSize(size=0x%llx) -> 0x%llx\n",
+                        (unsigned long long)req_size, (unsigned long long)HLE_GUEST_HEAP_BASE);
+            }
             x[0] = 0;
             x[1] = HLE_GUEST_HEAP_BASE;
             return 0;
+        }
         case HLE_SVC_SET_MEMORY_PERMISSION:
         case HLE_SVC_SET_PROCESS_MEMORY_PERMISSION:
             /* Guest arena windows are already PROT_READ|PROT_WRITE host-side;
                permission changes are no-ops here (nn::ro::ProtectRelro). */
             x[0] = 0;
             return 0;
-        case HLE_SVC_MAP_MEMORY:
+        case HLE_SVC_MAP_MEMORY: {
             /* svcMapMemory(dst=x0, src=x1, size=x2): both ranges live in the
-               same arena, so this is a host memcpy when fully mapped (copy,
-               not alias — known limitation).  Unmapped ranges fail loudly
-               instead of silently pretending the map happened. */
-            if (x[2] > 0 && x[2] < (1ULL << 32) && hle_guest_range_ok(x[0], x[2]) && hle_guest_range_ok(x[1], x[2])) {
-                memmove(g_hle_guest_base + x[0], g_hle_guest_base + x[1], (size_t)x[2]);
+               same arena, so this is a host memmove when mapped.  For the stack
+               alias region [0x70200000, 0x71000000), reserve the slot first, copy
+               bytes before publishing mapped=1 so readers never observe half-copied
+               alias memory, and reject overlaps cleanly. */
+            uint64_t dst = x[0];
+            uint64_t src = x[1];
+            uint64_t sz = x[2];
+            if (sz > 0ULL && sz < (1ULL << 32) &&
+                hle_guest_range_ok(dst, sz) && hle_guest_range_ok(src, sz)) {
+                uint64_t stack_end = HLE_GUEST_STACK_BASE + HLE_GUEST_STACK_REGION_SIZE;
+                uint64_t main_end = HLE_GUEST_STACK_BASE + HLE_GUEST_MAIN_STACK_SIZE;
+                uint64_t dst_end = dst + sz;
+                HleMappedAlias *reserved_slot = NULL;
+                uint64_t reserved_gen = 0ULL;
+                if (dst >= HLE_GUEST_STACK_BASE && dst < stack_end) {
+                    if (dst_end < dst || dst_end > stack_end || dst < main_end) {
+                        x[0] = HLE_RESULT_INVALID_ADDR;
+                        return HLE_RESULT_INVALID_ADDR;
+                    }
+                    pthread_mutex_lock(&g_sched_mtx);
+                    int conflict = 0;
+                    for (size_t i = 0; i < HLE_MAX_MAPPED_ALIASES; i++) {
+                        if (g_mapped_aliases[i].active) {
+                            uint64_t a_start = g_mapped_aliases[i].dst;
+                            uint64_t a_end = a_start + g_mapped_aliases[i].size;
+                            if (dst < a_end && a_start < dst_end) {
+                                conflict = 1;
+                                break;
+                            }
+                        } else if (!reserved_slot) {
+                            reserved_slot = &g_mapped_aliases[i];
+                        }
+                    }
+                    if (conflict || !reserved_slot) {
+                        pthread_mutex_unlock(&g_sched_mtx);
+                        uint64_t err = conflict ? HLE_RESULT_INVALID_ADDR : HLE_RESULT_OUT_OF_RESOURCE;
+                        x[0] = err;
+                        return err;
+                    }
+                    reserved_gen = g_alias_gen++;
+                    reserved_slot->active = 1;
+                    reserved_slot->mapped = 0;
+                    reserved_slot->dst = dst;
+                    reserved_slot->src = src;
+                    reserved_slot->size = sz;
+                    reserved_slot->gen = reserved_gen;
+                    pthread_mutex_unlock(&g_sched_mtx);
+                }
+                memmove(g_hle_guest_base + dst, g_hle_guest_base + src, (size_t)sz);
+                if (reserved_slot) {
+                    pthread_mutex_lock(&g_sched_mtx);
+                    if (reserved_slot->active && reserved_slot->gen == reserved_gen) {
+                        reserved_slot->mapped = 1;
+                    }
+                    pthread_mutex_unlock(&g_sched_mtx);
+                }
+                if (g_ipc_trace) {
+                    fprintf(stderr, "[IPC] svcMapMemory(dst=0x%llx, src=0x%llx, size=0x%llx) -> 0x0\n",
+                            (unsigned long long)dst, (unsigned long long)src, (unsigned long long)sz);
+                }
                 x[0] = 0;
                 return 0;
             }
             fprintf(stderr, "[HLE] svcMapMemory unmapped range dst=0x%llx src=0x%llx size=0x%llx\n",
-                    (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2]);
-            x[0] = 0xF401ULL;
-            return 0xF401;
-        case HLE_SVC_UNMAP_MEMORY:
-            /* svcUnmapMemory(dst=x0, src=x1, size=x2): clear the dst alias. */
-            if (x[2] > 0 && x[2] < (1ULL << 32) && hle_guest_range_ok(x[0], x[2])) {
-                memset(g_hle_guest_base + x[0], 0, (size_t)x[2]);
+                    (unsigned long long)dst, (unsigned long long)src, (unsigned long long)sz);
+            x[0] = HLE_RESULT_INVALID_ADDR;
+            return HLE_RESULT_INVALID_ADDR;
+        }
+        case HLE_SVC_UNMAP_MEMORY: {
+            /* svcUnmapMemory(dst=x0, src=x1, size=x2): require an active mapped alias
+               whose dst, src, and size all match before zeroing and freeing the slot. */
+            uint64_t dst = x[0];
+            uint64_t src = x[1];
+            uint64_t sz = x[2];
+            if (sz == 0ULL || sz >= (1ULL << 32) || !hle_guest_range_ok(dst, sz)) {
+                x[0] = HLE_RESULT_INVALID_ADDR;
+                return HLE_RESULT_INVALID_ADDR;
+            }
+            pthread_mutex_lock(&g_sched_mtx);
+            HleMappedAlias *slot = NULL;
+            uint64_t slot_gen = 0ULL;
+            for (size_t i = 0; i < HLE_MAX_MAPPED_ALIASES; i++) {
+                if (g_mapped_aliases[i].active && g_mapped_aliases[i].mapped &&
+                    g_mapped_aliases[i].dst == dst && g_mapped_aliases[i].src == src &&
+                    g_mapped_aliases[i].size == sz) {
+                    slot = &g_mapped_aliases[i];
+                    slot_gen = slot->gen;
+                    slot->mapped = 0; /* Keep active=1 while zeroing so no map reuses the range early. */
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_sched_mtx);
+            if (!slot) {
+                x[0] = HLE_RESULT_INVALID_ADDR;
+                return HLE_RESULT_INVALID_ADDR;
+            }
+            memset(g_hle_guest_base + dst, 0, (size_t)sz);
+            pthread_mutex_lock(&g_sched_mtx);
+            if (slot->active && slot->gen == slot_gen) {
+                memset(slot, 0, sizeof(*slot));
+            }
+            pthread_mutex_unlock(&g_sched_mtx);
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcUnmapMemory(dst=0x%llx, src=0x%llx, size=0x%llx) -> 0x0\n",
+                        (unsigned long long)dst, (unsigned long long)src, (unsigned long long)sz);
             }
             x[0] = 0;
             return 0;
+        }
         case HLE_SVC_QUERY_MEMORY: {
             /* svcQueryMemory(info*=x0, addr=x2): write the 40-byte MemoryInfo
                (base,size,state,attr,perm,type) through x0; PageInfo comes
                back in register x1 (real kernel ABI — x1 is NOT a pointer).
-               Size spans to the end of the containing mapped window so
-               region walkers make progress in one step. */
+               The stack region [0x70000000, 0x71000000) reports main stack (2 MiB)
+               as mapped and [0x70200000, 0x71000000) as Free except active aliases;
+               the heap region [0x1000000000, +4 GiB) reports committed vs Free. */
             uint64_t addr = x[2] & ~0xFFFULL;
             uint64_t size = 0x1000;
             uint32_t state = 0x02, perm = 0x03; /* in-window: IPC/RW */
-            int found = 0;
-            if ((const void *)GUEST_WINDOWS != NULL && &GUEST_WINDOWS_COUNT != NULL) {
+            uint64_t stack_end = HLE_GUEST_STACK_BASE + HLE_GUEST_STACK_REGION_SIZE;
+            uint64_t main_end = HLE_GUEST_STACK_BASE + HLE_GUEST_MAIN_STACK_SIZE;
+            uint64_t heap_max_end = HLE_GUEST_HEAP_BASE + HLE_GUEST_HEAP_MAX_SIZE;
+            if (addr >= HLE_GUEST_STACK_BASE && addr < stack_end) {
+                if (addr < main_end) {
+                    size = main_end - addr;
+                    state = 0x02;
+                    perm = 0x03;
+                } else {
+                    int mapped = 0;
+                    uint64_t span_end = stack_end;
+                    pthread_mutex_lock(&g_sched_mtx);
+                    for (size_t i = 0; i < HLE_MAX_MAPPED_ALIASES; i++) {
+                        if (!g_mapped_aliases[i].active || !g_mapped_aliases[i].mapped) continue;
+                        uint64_t a_start = g_mapped_aliases[i].dst;
+                        uint64_t a_end = a_start + g_mapped_aliases[i].size;
+                        if (addr >= a_start && addr < a_end) {
+                            mapped = 1;
+                            span_end = a_end;
+                            break;
+                        }
+                        if (a_start > addr && a_start < span_end) {
+                            span_end = a_start;
+                        }
+                    }
+                    pthread_mutex_unlock(&g_sched_mtx);
+                    size = span_end - addr;
+                    state = mapped ? 0x02u : 0x00u;
+                    perm = mapped ? 0x03u : 0x00u;
+                }
+            } else if (addr >= HLE_GUEST_HEAP_BASE && addr < heap_max_end) {
+                pthread_mutex_lock(&g_sched_mtx);
+                uint64_t committed = (g_heap_size <= HLE_GUEST_HEAP_MAX_SIZE) ? g_heap_size : HLE_GUEST_HEAP_MAX_SIZE;
+                pthread_mutex_unlock(&g_sched_mtx);
+                uint64_t heap_end = HLE_GUEST_HEAP_BASE + committed;
+                if (addr < heap_end) {
+                    size = heap_end - addr;
+                    state = 0x02u;
+                    perm = 0x03u;
+                } else {
+                    size = heap_max_end - addr;
+                    state = 0x00u;
+                    perm = 0x00u;
+                }
+            } else if ((const void *)GUEST_WINDOWS != NULL && &GUEST_WINDOWS_COUNT != NULL) {
+                int found = 0;
                 uint64_t next = 0;
                 for (size_t wi = 0; wi < GUEST_WINDOWS_COUNT; wi++) {
                     uint64_t wb = GUEST_WINDOWS[wi].base, ws = GUEST_WINDOWS[wi].size;
@@ -1200,6 +1365,10 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                 memcpy(info + 8, &size, 8);
                 memcpy(info + 16, &state, 4);
                 memcpy(info + 24, &perm, 4);
+            }
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcQueryMemory(addr=0x%llx) -> state=0x%x size=0x%llx\n",
+                        (unsigned long long)addr, state, (unsigned long long)size);
             }
             x[0] = 0;
             x[1] = 0; /* PageInfo register return */
@@ -1266,29 +1435,45 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             memset(slot, 0, sizeof(*slot));
             slot->in_use = 1;
             slot->handle = slot->thread_id = g_next_thread_handle++;
+            int32_t req_prio = (int32_t)x[4];
+            slot->priority = (req_prio >= 0 && req_prio <= 63) ? req_prio : 44;
             slot->entry_pc = x[1];
             slot->arg = x[2];
             slot->stack_top = x[3];
             slot->tls_va = HLE_GUEST_TLS_BASE + 0x1000ULL + (uint64_t)slot_idx * 0x400ULL;
             uint32_t out_handle = slot->handle;
             pthread_mutex_unlock(&g_sched_mtx);
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcCreateThread(entry=0x%llx, arg=0x%llx, sp=0x%llx, prio=%lld, core=%lld) -> h=0x%x\n",
+                        (unsigned long long)x[1], (unsigned long long)x[2], (unsigned long long)x[3],
+                        (long long)(int32_t)x[4], (long long)(int32_t)x[5], out_handle);
+            }
             x[0] = 0;
             x[1] = out_handle;
             return 0;
         }
         case HLE_SVC_START_THREAD: {
+            uint32_t req_h = (uint32_t)x[0];
             pthread_mutex_lock(&g_sched_mtx);
             if (__atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
                 pthread_mutex_unlock(&g_sched_mtx);
                 if (g_cur_thread_slot != NULL) {
                     longjmp(g_cur_thread_slot->exit_jmp, 1);
                 }
+                if (g_ipc_trace) {
+                    fprintf(stderr, "[IPC] svcStartThread(h=0x%x) -> res=0x%llx\n",
+                            req_h, (unsigned long long)HLE_RESULT_INVALID_STATE);
+                }
                 x[0] = HLE_RESULT_INVALID_STATE;
                 return HLE_RESULT_INVALID_STATE;
             }
-            HleThreadSlot *slot = hle_find_thread_slot_locked((uint32_t)x[0]);
+            HleThreadSlot *slot = hle_find_thread_slot_locked(req_h);
             if (!slot || slot->started) {
                 pthread_mutex_unlock(&g_sched_mtx);
+                if (g_ipc_trace) {
+                    fprintf(stderr, "[IPC] svcStartThread(h=0x%x) -> res=0x%llx\n",
+                            req_h, (unsigned long long)HLE_RESULT_INVALID_STATE);
+                }
                 x[0] = HLE_RESULT_INVALID_STATE;
                 return HLE_RESULT_INVALID_STATE;
             }
@@ -1297,12 +1482,19 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                 slot->exited = 1;
                 pthread_cond_broadcast(&g_wait_cv);
                 pthread_mutex_unlock(&g_sched_mtx);
+                if (g_ipc_trace) {
+                    fprintf(stderr, "[IPC] svcStartThread(h=0x%x) -> res=0x%llx\n", req_h, 0ULL);
+                }
                 x[0] = 0;
                 return 0;
             }
             hle_guest_fn_t fn = g_lookup_fn(slot->entry_pc);
             if (!fn || slot->stack_top == 0) {
                 pthread_mutex_unlock(&g_sched_mtx);
+                if (g_ipc_trace) {
+                    fprintf(stderr, "[IPC] svcStartThread(h=0x%x) -> res=0x%llx\n",
+                            req_h, (unsigned long long)HLE_RESULT_INVALID_ADDR);
+                }
                 x[0] = HLE_RESULT_INVALID_ADDR;
                 return HLE_RESULT_INVALID_ADDR;
             }
@@ -1312,11 +1504,18 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                 slot->started = 0;
                 slot->fn = NULL;
                 pthread_mutex_unlock(&g_sched_mtx);
+                if (g_ipc_trace) {
+                    fprintf(stderr, "[IPC] svcStartThread(h=0x%x) -> res=0x%llx\n",
+                            req_h, (unsigned long long)HLE_RESULT_OUT_OF_RESOURCE);
+                }
                 x[0] = HLE_RESULT_OUT_OF_RESOURCE;
                 return HLE_RESULT_OUT_OF_RESOURCE;
             }
             slot->has_pthread = 1;
             pthread_mutex_unlock(&g_sched_mtx);
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcStartThread(h=0x%x) -> res=0x%llx\n", req_h, 0ULL);
+            }
             x[0] = 0;
             return 0;
         }
@@ -1499,6 +1698,81 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                     longjmp(g_cur_thread_slot->exit_jmp, 1);
                 }
             }
+            x[0] = 0;
+            return 0;
+        case HLE_SVC_GET_THREAD_PRIORITY: {
+            uint32_t th = (uint32_t)x[1];
+            pthread_mutex_lock(&g_sched_mtx);
+            int found = 0;
+            int32_t prio = 44;
+            if (th == 0xFFFF8000u) {
+                prio = g_cur_thread_slot ? g_cur_thread_slot->priority : g_main_thread_prio;
+                found = 1;
+            } else if (th == HLE_HANDLE_MAIN_THREAD) {
+                prio = g_main_thread_prio;
+                found = 1;
+            } else {
+                HleThreadSlot *ts = hle_find_thread_slot_locked(th);
+                if (ts) {
+                    prio = ts->priority;
+                    found = 1;
+                }
+            }
+            pthread_mutex_unlock(&g_sched_mtx);
+            if (!found) {
+                x[0] = HLE_RESULT_INVALID_HANDLE;
+                return HLE_RESULT_INVALID_HANDLE;
+            }
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcGetThreadPriority(h=0x%x) -> %d\n", th, prio);
+            }
+            x[0] = 0;
+            x[1] = (uint64_t)(uint32_t)prio;
+            return 0;
+        }
+        case HLE_SVC_SET_THREAD_PRIORITY: {
+            uint32_t th = (uint32_t)x[0];
+            int32_t prio = (int32_t)x[1];
+            if (prio < 0 || prio > 63) {
+                x[0] = HLE_RESULT_INVALID_PARAM;
+                return HLE_RESULT_INVALID_PARAM;
+            }
+            pthread_mutex_lock(&g_sched_mtx);
+            int found = 0;
+            if (th == HLE_HANDLE_MAIN_THREAD) {
+                g_main_thread_prio = prio;
+                found = 1;
+            } else if (th == 0xFFFF8000u) {
+                if (g_cur_thread_slot) g_cur_thread_slot->priority = prio;
+                else g_main_thread_prio = prio;
+                found = 1;
+            } else {
+                HleThreadSlot *ts = hle_find_thread_slot_locked(th);
+                if (ts) {
+                    ts->priority = prio;
+                    found = 1;
+                }
+            }
+            pthread_mutex_unlock(&g_sched_mtx);
+            if (!found) {
+                x[0] = HLE_RESULT_INVALID_HANDLE;
+                return HLE_RESULT_INVALID_HANDLE;
+            }
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcSetThreadPriority(h=0x%x, prio=%d) -> 0x0\n", th, prio);
+            }
+            x[0] = 0;
+            return 0;
+        }
+        case HLE_SVC_GET_THREAD_CORE_MASK:
+            x[0] = 0;
+            x[1] = 0xFFFFFFFFULL; /* IdealCoreDontCare (-1) */
+            x[2] = 0x7ULL;
+            return 0;
+        case HLE_SVC_SET_THREAD_CORE_MASK:
+            x[0] = 0;
+            return 0;
+        case HLE_SVC_GET_CURRENT_PROCESSOR_NUMBER:
             x[0] = 0;
             return 0;
         case HLE_SVC_SIGNAL_EVENT:
@@ -1694,13 +1968,39 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
         case HLE_SVC_GET_THREAD_ID:
             if (x[1] == 0xFFFF8000ULL || x[1] == 0ULL) {
                 x[1] = g_cur_thread_slot ? (uint64_t)g_cur_thread_slot->thread_id : 1ULL;
+            } else if (x[1] == (uint64_t)HLE_HANDLE_MAIN_THREAD) {
+                x[1] = 1ULL;
             }
             x[0] = 0;
             return 0;
-        case HLE_SVC_BREAK:
-            fprintf(stderr, "[HLE] svcBreak(reason=0x%llx)\n", (unsigned long long)x[0]);
+        case HLE_SVC_BREAK: {
+            uint64_t reason = x[0];
+            uint64_t addr = x[1];
+            uint64_t size = x[2];
+            if (addr != 0ULL && size >= 4ULL && hle_guest_range_ok(addr, 4ULL)) {
+                uint32_t res = 0;
+                memcpy(&res, g_hle_guest_base + addr, 4);
+                uint32_t mod = res & 0x1FFu;
+                uint32_t desc = (res >> 9) & 0x1FFFu;
+                fprintf(stderr,
+                        "[HLE] svcBreak(reason=0x%llx, addr=0x%llx, size=0x%llx, res=0x%08x, mod=%u, desc=%u)\n",
+                        (unsigned long long)reason, (unsigned long long)addr,
+                        (unsigned long long)size, res, mod, desc);
+            } else {
+                fprintf(stderr, "[HLE] svcBreak(reason=0x%llx, addr=0x%llx, size=0x%llx)\n",
+                        (unsigned long long)reason, (unsigned long long)addr,
+                        (unsigned long long)size);
+            }
+            fflush(stderr);
+            if ((reason & 0x80000000ULL) == 0ULL) {
+                const char *exit_on_brk = getenv("RECOMPDECK_EXIT_ON_BREAK");
+                if (exit_on_brk && strcmp(exit_on_brk, "1") == 0) {
+                    _exit(1);
+                }
+            }
             x[0] = 0;
             return 0;
+        }
         case HLE_SVC_OUTPUT_DEBUG_STRING:
             if (x[0] && x[1] > 0 && x[1] < 4096 && hle_guest_range_ok(x[0], x[1])) {
                 fprintf(stderr, "[GUEST] %.*s\n", (int)x[1], (const char *)(g_hle_guest_base + x[0]));
@@ -1725,14 +2025,15 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                 case 2ULL:  value = 0x2000000000ULL; break; /* AliasRegionAddress */
                 case 3ULL:  value = 0x1000000000ULL; break; /* AliasRegionSize */
                 case 4ULL:  value = HLE_GUEST_HEAP_BASE; break; /* HeapRegionAddress */
-                case 5ULL:  value = 0x40000000ULL; break; /* HeapRegionSize */
+                case 5ULL:  value = HLE_GUEST_HEAP_MAX_SIZE; break; /* HeapRegionSize */
                 case 6ULL:  value = 4ULL * 1024ULL * 1024ULL * 1024ULL; break; /* TotalMemorySize */
                 case 7ULL:  value = heap_sz; break; /* UsedMemorySize */
                 case 11ULL: value = 0x5245434F4D50444BULL ^ (sub_id * 0x9E3779B97F4A7C15ULL); break; /* RandomEntropy */
                 case 12ULL: value = 0x08000000ULL; break; /* AslrRegionAddress */
                 case 13ULL: value = 0x7FF8000000ULL; break; /* AslrRegionSize */
-                case 14ULL: value = 0x70000000ULL; break; /* StackRegionAddress */
-                case 15ULL: value = 0x200000ULL; break; /* StackRegionSize */
+                case 14ULL: value = HLE_GUEST_STACK_BASE; break; /* StackRegionAddress */
+                case 15ULL: value = HLE_GUEST_STACK_REGION_SIZE; break; /* StackRegionSize */
+                case 16ULL: value = 0ULL; break; /* SystemResourceSizeTotal */
                 case 18ULL: value = 0x0100000000001000ULL; break; /* ProgramId */
                 case 21ULL: value = 4ULL * 1024ULL * 1024ULL * 1024ULL; break; /* TotalNonSystemMemorySize */
                 case 22ULL: value = heap_sz; break; /* UsedNonSystemMemorySize */
@@ -1740,15 +2041,20 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                 default:    value = 0ULL; break;
             }
             if (g_ipc_trace) {
-                fprintf(stderr, "[IPC] svcGetInfo(id=%llu, sub=%llu) -> 0x%llx\n",
-                        (unsigned long long)info_id, (unsigned long long)sub_id,
-                        (unsigned long long)value);
+                fprintf(stderr, "[IPC] svcGetInfo(id=%llu, handle=0x%llx, sub=%llu) -> 0x%llx\n",
+                        (unsigned long long)info_id, (unsigned long long)x[2],
+                        (unsigned long long)sub_id, (unsigned long long)value);
             }
             x[0] = 0;
             x[1] = value;
             return 0;
         }
         default:
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] unhandled svc=0x%x x0=0x%llx x1=0x%llx x2=0x%llx\n",
+                        svc_id, (unsigned long long)x[0], (unsigned long long)x[1],
+                        (unsigned long long)x[2]);
+            }
             x[0] = 0;
             return 0;
     }
