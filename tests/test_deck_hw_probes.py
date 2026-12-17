@@ -231,6 +231,21 @@ int main(void) {
         self.assertEqual(res.returncode, 0, f"--audio-test failed: {combined}")
         self.assertIn("MINIAUDIO_DECK_OK", combined)
 
+    @unittest.skipIf(sys.platform == "win32", "Linux/SteamOS runtime probe only")
+    def test_maxwell_3d_depth_ubo_indexed_selftest(self):
+        runner = RUNNER_DIR / "deck-recomp-runner"
+        if not runner.is_file():
+            self.skipTest("deck-recomp-runner not built yet")
+        res = subprocess.run(
+            [str(runner), "--gpu-3d-test"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        combined = (res.stdout or "") + (res.stderr or "")
+        self.assertEqual(res.returncode, 0, f"--gpu-3d-test failed: {combined}")
+        self.assertIn("MAXWELL_3D_DEPTH_UBO_OK", combined)
+
 
 if __name__ == "__main__":
     unittest.main()

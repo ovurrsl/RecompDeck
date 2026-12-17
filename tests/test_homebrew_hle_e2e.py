@@ -825,6 +825,175 @@ int _start(void) {
 """
         self.assertEqual(self._run_aarch64_nro(src), 82)
 
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck E2E only")
+    def test_guest_nro_nvdrv_3d_depth_ubo_indexed_e2e(self):
+        src = r"""
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+
+static inline u64 svc_connect_port(const char *name, u32 *out_handle) {
+    register u64 x0 __asm__("x0") = (u64)name;
+    register u64 x1 __asm__("x1");
+    __asm__ volatile("svc #0x1F" : "+r"(x0), "=r"(x1) : : "memory");
+    *out_handle = (u32)x1;
+    return x0;
+}
+
+static inline u64 svc_send_sync(u32 handle) {
+    register u64 x0 __asm__("x0") = (u64)handle;
+    __asm__ volatile("svc #0x21" : "+r"(x0) : : "memory");
+    return x0;
+}
+
+static inline u32 pb_inc(u32 method, u32 count) {
+    return (1u << 29) | ((count & 0x1FFFu) << 16) | (method & 0x1FFFu);
+}
+
+static inline u32 pb_imm(u32 method, u32 val) {
+    return (4u << 29) | ((val & 0x1FFFu) << 16) | (method & 0x1FFFu);
+}
+
+static inline int abs_diff(int a, int b) {
+    return a > b ? (a - b) : (b - a);
+}
+
+static void write_quad(volatile u32 *dst, u32 neg_xy, u32 pos_xy, u32 z, u32 one) {
+    dst[0]  = neg_xy; dst[1]  = neg_xy; dst[2]  = z; dst[3]  = one;
+    dst[4]  = pos_xy; dst[5]  = neg_xy; dst[6]  = z; dst[7]  = one;
+    dst[8]  = pos_xy; dst[9]  = pos_xy; dst[10] = z; dst[11] = one;
+    dst[12] = neg_xy; dst[13] = pos_xy; dst[14] = z; dst[15] = one;
+}
+
+__attribute__((section(".text.start")))
+int _start(void) {
+    volatile u32 *tls = (volatile u32 *)0x6FFE0000ULL;
+    u64 heap = 0x1000000000ULL;
+
+    u32 sm_h = 0;
+    if (svc_connect_port("sm:", &sm_h) != 0 || sm_h == 0) return 1;
+
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 4u; tls[1] = 8u; tls[4] = 0x49434653u; tls[6] = 1u;
+    tls[8] = 0x7264766Eu; tls[9] = 0x00000076u;
+    if (svc_send_sync(sm_h) != 0 || tls[4] != 0x4F434653u) return 2;
+    u32 nvdrv_h = tls[3];
+    if (nvdrv_h == 0) return 3;
+
+    volatile u32 *zptr = (volatile u32 *)heap;
+    for (u32 i = 0; i < 0x1200u; i++) zptr[i] = 0u;
+
+    /* VertexB pass-through shader at heap + 0x0000 */
+    volatile u32 *vs_sph = (volatile u32 *)(heap + 0x0000ULL);
+    vs_sph[0] = 0x461u;
+    volatile u64 *vs_code = (volatile u64 *)(heap + 0x0050ULL);
+    u64 ctrl = 0x001FC000FC0007E0ULL;
+    u64 pred = 7ULL << 16;
+    u64 regz = 255ULL;
+    vs_code[0] = ctrl;
+    vs_code[1] = (0xEFD8ULL << 48) | (3ULL << 47) | (regz << 39) | (0x80ULL << 20) | pred | (regz << 8) | 0ULL;
+    vs_code[2] = (0xEFF0ULL << 48) | (3ULL << 47) | (regz << 39) | (0x70ULL << 20) | pred | (regz << 8) | 0ULL;
+    vs_code[3] = (0xE300ULL << 48) | pred | 15ULL;
+
+    /* Fragment shader (LDC c[1][0..C] -> FragColor0) at heap + 0x1000 */
+    volatile u32 *fs_sph = (volatile u32 *)(heap + 0x1000ULL);
+    fs_sph[0] = 0x1461u;
+    fs_sph[0x48 / 4] = 0xFu;
+    volatile u64 *fs_code = (volatile u64 *)(heap + 0x1050ULL);
+    fs_code[0] = ctrl;
+    fs_code[1] = (0xEF90ULL << 48) | (4ULL << 48) | (1ULL << 36) | pred | (0x0ULL << 20) | (regz << 8) | 0ULL;
+    fs_code[2] = (0xEF90ULL << 48) | (4ULL << 48) | (1ULL << 36) | pred | (0x4ULL << 20) | (regz << 8) | 1ULL;
+    fs_code[3] = (0xEF90ULL << 48) | (4ULL << 48) | (1ULL << 36) | pred | (0x8ULL << 20) | (regz << 8) | 2ULL;
+    fs_code[4] = ctrl;
+    fs_code[5] = (0xEF90ULL << 48) | (4ULL << 48) | (1ULL << 36) | pred | (0xCULL << 20) | (regz << 8) | 3ULL;
+    fs_code[6] = (0xE300ULL << 48) | pred | 15ULL;
+    fs_code[7] = 0ULL;
+
+    u32 f_zero = 0x00000000u, f_half = 0x3F000000u, f_one = 0x3F800000u;
+    u32 f_p08 = 0x3F4CCCCDu, f_n08 = 0xBF4CCCCDu;
+    u32 f_p04 = 0x3ECCCCCDu, f_n04 = 0xBECCCCCDu;
+    u32 f_z75 = 0x3F400000u, f_z25 = 0x3E800000u, f_z90 = 0x3F666666u;
+
+    write_quad((volatile u32 *)(heap + 0x2000ULL), f_n08, f_p08, f_z75, f_one);
+    write_quad((volatile u32 *)(heap + 0x2100ULL), f_n04, f_p04, f_z25, f_one);
+    write_quad((volatile u32 *)(heap + 0x2200ULL), f_n04, f_p04, f_z90, f_one);
+
+    volatile u16 *idx = (volatile u16 *)(heap + 0x2400ULL);
+    idx[0] = 0u; idx[1] = 1u; idx[2] = 2u; idx[3] = 0u; idx[4] = 2u; idx[5] = 3u;
+
+    volatile u32 *ubo0 = (volatile u32 *)(heap + 0x3000ULL);
+    ubo0[0] = f_zero; ubo0[1] = f_one; ubo0[2] = f_zero; ubo0[3] = f_one;
+    volatile u32 *ubo1 = (volatile u32 *)(heap + 0x3100ULL);
+    ubo1[0] = f_one; ubo1[1] = f_zero; ubo1[2] = f_zero; ubo1[3] = f_one;
+    volatile u32 *ubo2 = (volatile u32 *)(heap + 0x3200ULL);
+    ubo2[0] = f_one; ubo2[1] = f_one; ubo2[2] = f_zero; ubo2[3] = f_one;
+
+    volatile u32 *pb = (volatile u32 *)(heap + 0x4000ULL);
+    u32 n = 0;
+    pb[n++] = pb_inc(0x0200u, 5u);
+    pb[n++] = 0x10u; pb[n++] = 0x10000u; pb[n++] = 64u; pb[n++] = 64u; pb[n++] = 0xC7u;
+    pb[n++] = pb_inc(0x0360u, 5u);
+    pb[n++] = f_zero; pb[n++] = f_zero; pb[n++] = f_half; pb[n++] = f_one; pb[n++] = f_one;
+    pb[n++] = pb_imm(0x0674u, 0x3Fu);
+    pb[n++] = pb_imm(0x048Cu, 1u);
+    pb[n++] = pb_imm(0x04B3u, 1u);
+    pb[n++] = pb_imm(0x04C3u, 0x0201u);
+    pb[n++] = pb_inc(0x0582u, 2u);
+    pb[n++] = 0x10u; pb[n++] = 0u;
+    pb[n++] = pb_inc(0x0810u, 2u);
+    pb[n++] = 0x11u; pb[n++] = 0x0000u;
+    pb[n++] = pb_inc(0x0850u, 2u);
+    pb[n++] = 0x51u; pb[n++] = 0x1000u;
+
+    /* Quad 1: Far Green */
+    pb[n++] = pb_inc(0x08E0u, 3u); pb[n++] = 256u; pb[n++] = 0x10u; pb[n++] = 0x3000u;
+    pb[n++] = pb_imm(0x0924u, (1u << 4) | 1u);
+    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = 16u; pb[n++] = 0x10u; pb[n++] = 0x2000u; pb[n++] = 64u;
+    pb[n++] = pb_imm(0x0585u, 4u);
+    pb[n++] = pb_inc(0x05F2u, 7u); pb[n++] = 0x10u; pb[n++] = 0x2400u; pb[n++] = 0u; pb[n++] = 12u; pb[n++] = 1u; pb[n++] = 0u; pb[n++] = 6u;
+
+    /* Quad 2: Near Red */
+    pb[n++] = pb_inc(0x08E0u, 3u); pb[n++] = 256u; pb[n++] = 0x10u; pb[n++] = 0x3100u;
+    pb[n++] = pb_imm(0x0924u, (1u << 4) | 1u);
+    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = 16u; pb[n++] = 0x10u; pb[n++] = 0x2100u; pb[n++] = 64u;
+    pb[n++] = pb_inc(0x05F2u, 7u); pb[n++] = 0x10u; pb[n++] = 0x2400u; pb[n++] = 0u; pb[n++] = 12u; pb[n++] = 1u; pb[n++] = 0u; pb[n++] = 6u;
+
+    /* Quad 3: Behind Yellow (rejected by depth test) */
+    pb[n++] = pb_inc(0x08E0u, 3u); pb[n++] = 256u; pb[n++] = 0x10u; pb[n++] = 0x3200u;
+    pb[n++] = pb_imm(0x0924u, (1u << 4) | 1u);
+    pb[n++] = pb_inc(0x0700u, 4u); pb[n++] = 16u; pb[n++] = 0x10u; pb[n++] = 0x2200u; pb[n++] = 64u;
+    pb[n++] = pb_inc(0x05F2u, 7u); pb[n++] = 0x10u; pb[n++] = 0x2400u; pb[n++] = 0u; pb[n++] = 12u; pb[n++] = 1u; pb[n++] = 0u; pb[n++] = 6u;
+
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 4u; tls[1] = 12u; tls[4] = 0x49434653u; tls[6] = 1u;
+    volatile u64 *args = (volatile u64 *)&tls[8];
+    args[0] = heap + 0x4000ULL;
+    args[1] = (u64)(n * 4u);
+    if (svc_send_sync(nvdrv_h) != 0 || tls[4] != 0x4F434653u) return 4;
+    if ((int)tls[8] != 0) return 5;
+
+    volatile u8 *rt = (volatile u8 *)(heap + 0x10000ULL);
+    u32 bg_off = (2u * 64u + 2u) * 4u;
+    u32 far_off = (32u * 64u + 14u) * 4u;
+    u32 near_off = (32u * 64u + 32u) * 4u;
+    if (abs_diff(rt[bg_off + 0], 0) > 3 || abs_diff(rt[bg_off + 1], 0) > 3 ||
+        abs_diff(rt[bg_off + 2], 128) > 3 || abs_diff(rt[bg_off + 3], 255) > 3) {
+        return 6;
+    }
+    if (abs_diff(rt[far_off + 0], 0) > 3 || abs_diff(rt[far_off + 1], 255) > 3 ||
+        abs_diff(rt[far_off + 2], 0) > 3 || abs_diff(rt[far_off + 3], 255) > 3) {
+        return 7;
+    }
+    if (abs_diff(rt[near_off + 0], 255) > 3 || abs_diff(rt[near_off + 1], 0) > 3 ||
+        abs_diff(rt[near_off + 2], 0) > 3 || abs_diff(rt[near_off + 3], 255) > 3) {
+        return 8;
+    }
+    return 91;
+}
+"""
+        self.assertEqual(self._run_aarch64_nro(src), 91)
+
 
 if __name__ == "__main__":
     unittest.main()
