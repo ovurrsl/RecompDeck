@@ -1,0 +1,243 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+#define _POSIX_C_SOURCE 200809L
+#include "hle_services.h"
+#include <string.h>
+#include <time.h>
+
+static const uint64_t g_default_user_uid[2] = {
+    0x5245434F4D50444BULL,
+    0x0000000000000001ULL
+};
+
+static void fill_calendar_from_posix(int64_t posix_sec, uint8_t out32[32]) {
+    time_t t = (time_t)posix_sec;
+    struct tm tm_val;
+    memset(out32, 0, 32);
+    if (gmtime_r(&t, &tm_val) == NULL) {
+        return;
+    }
+    int16_t year = (int16_t)(tm_val.tm_year + 1900);
+    int8_t month = (int8_t)(tm_val.tm_mon + 1);
+    int8_t day = (int8_t)tm_val.tm_mday;
+    int8_t hour = (int8_t)tm_val.tm_hour;
+    int8_t minute = (int8_t)tm_val.tm_min;
+    int8_t second = (int8_t)tm_val.tm_sec;
+    uint8_t pad = 0;
+    memcpy(out32 + 0, &year, 2);
+    memcpy(out32 + 2, &month, 1);
+    memcpy(out32 + 3, &day, 1);
+    memcpy(out32 + 4, &hour, 1);
+    memcpy(out32 + 5, &minute, 1);
+    memcpy(out32 + 6, &second, 1);
+    memcpy(out32 + 7, &pad, 1);
+
+    uint32_t wday = (uint32_t)tm_val.tm_wday;
+    uint32_t yday = (uint32_t)tm_val.tm_yday;
+    int32_t is_dst = 0;
+    int32_t utc_offset = 0;
+    memcpy(out32 + 8, &wday, 4);
+    memcpy(out32 + 12, &yday, 4);
+    memcpy(out32 + 16, "UTC\0\0\0\0\0", 8);
+    memcpy(out32 + 24, &is_dst, 4);
+    memcpy(out32 + 28, &utc_offset, 4);
+}
+
+/* System CMIF services (apm, time, aoc, pctl, set, acc, lm, nifm, pl, psc). */
+int hle_svc_sys_dispatch(HleCmifCtx *ctx) {
+    uint32_t handle = ctx->handle;
+    uint32_t cmd_id = ctx->cmd_id;
+    uint8_t *payload = ctx->payload;
+
+    if (handle == HLE_HANDLE_APM) {
+        if (cmd_id == 0u) *ctx->out_handle = HLE_HANDLE_APM_SESSION;
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_APM_SESSION) {
+        if (cmd_id == 1u) {
+            uint32_t cfg = 0x00020003u;
+            memcpy(payload, &cfg, 4);
+            *ctx->payload_sz = 4u;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_TIME) {
+        if (cmd_id == 0u || cmd_id == 1u || cmd_id == 4u || cmd_id == 5u) {
+            *ctx->out_handle = HLE_HANDLE_TIME_CLOCK;
+        } else if (cmd_id == 2u) {
+            *ctx->out_handle = HLE_HANDLE_TIME_STEADY;
+        } else if (cmd_id == 3u) {
+            *ctx->out_handle = HLE_HANDLE_TIME_TZ;
+        } else if (cmd_id == 20u) {
+            *ctx->out_copy_handle = HLE_HANDLE_TIME_SHM;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_TIME_STEADY) {
+        if (cmd_id == 0u) {
+            struct timespec mts;
+            int64_t secs = 3600LL;
+            if (clock_gettime(CLOCK_MONOTONIC, &mts) == 0) {
+                secs += (int64_t)mts.tv_sec;
+            }
+            memcpy(payload + 0, &secs, 8);
+            memcpy(payload + 8, hle_internal_time_source_uuid(), 16);
+            *ctx->payload_sz = 24u;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_TIME_CLOCK) {
+        time_t t = time(NULL);
+        int64_t now = (t < 0) ? 1700000000LL : (int64_t)t;
+        if (cmd_id == 0u) {
+            memcpy(payload, &now, 8);
+            *ctx->payload_sz = 8u;
+        } else if (cmd_id == 2u) {
+            int64_t offset = now - 3600LL;
+            int64_t tp = 3600LL;
+            memcpy(payload + 0, &offset, 8);
+            memcpy(payload + 8, &tp, 8);
+            memcpy(payload + 16, hle_internal_time_source_uuid(), 16);
+            *ctx->payload_sz = 32u;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_TIME_TZ) {
+        if (cmd_id == 0u) {
+            memcpy(payload, "UTC", 3);
+            *ctx->payload_sz = 36u;
+        } else if (cmd_id == 2u) {
+            int32_t cnt = 1;
+            memcpy(payload, &cnt, 4);
+            *ctx->payload_sz = 4u;
+        } else if (cmd_id == 5u) {
+            *ctx->payload_sz = 16u;
+        } else if (cmd_id == 6u) {
+            int64_t updated = 3600LL;
+            memcpy(payload + 0, "UTC", 3);
+            memcpy(payload + 40, &updated, 8);
+            memcpy(payload + 48, hle_internal_time_source_uuid(), 16);
+            *ctx->payload_sz = 64u;
+        } else if (cmd_id == 101u) {
+            int64_t posix = 1700000000LL;
+            if (ctx->off + 24u <= ctx->raw_end && ctx->off + 24u <= ctx->tls_len) {
+                memcpy(&posix, ctx->tls_buf + ctx->off + 16u, 8);
+            }
+            fill_calendar_from_posix(posix, payload);
+            *ctx->payload_sz = 32u;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_AOC) {
+        if (cmd_id <= 3u) {
+            int32_t zero = 0;
+            memcpy(payload, &zero, 4);
+            *ctx->payload_sz = 4u;
+        } else if (cmd_id == 4u || cmd_id == 5u) {
+            uint64_t base_id = 0x0100000000002000ULL;
+            memcpy(payload, &base_id, 8);
+            *ctx->payload_sz = 8u;
+        } else if (cmd_id == 8u || cmd_id == 10u) {
+            *ctx->out_copy_handle = HLE_HANDLE_AOC_EVENT;
+        } else if (cmd_id == 9u) {
+            uint64_t ok = 0ULL;
+            memcpy(payload, &ok, 8);
+            *ctx->payload_sz = 8u;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_PCTL) {
+        if (cmd_id == 0u || cmd_id == 1u) {
+            *ctx->out_handle = HLE_HANDLE_PCTL_SVC;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_PCTL_SVC) {
+        if (cmd_id == 1207u || cmd_id == 1432u || cmd_id == 1457u || cmd_id == 1473u) {
+            *ctx->out_copy_handle = HLE_HANDLE_PCTL_EVENT;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_SET || handle == HLE_HANDLE_SET_SYS) {
+        if (cmd_id == 0u) {
+            memcpy(payload, "en-US\0\0\0", 8);
+            *ctx->payload_sz = 8u;
+        } else if (cmd_id == 1u) {
+            int32_t cnt = 1;
+            memcpy(payload, &cnt, 4);
+            *ctx->payload_sz = 4u;
+        } else if (cmd_id == 4u) {
+            int32_t reg = 1;
+            memcpy(payload, &reg, 4);
+            *ctx->payload_sz = 4u;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_ACC) {
+        if (cmd_id == 0u) {
+            int32_t count = 1;
+            memcpy(payload, &count, 4);
+            *ctx->payload_sz = 4u;
+        } else if (cmd_id == 1u || cmd_id == 50u) {
+            uint8_t yes = 1u;
+            memcpy(payload, &yes, 1);
+            *ctx->payload_sz = 4u;
+        } else if (cmd_id == 4u || cmd_id == 51u || cmd_id == 52u) {
+            memcpy(payload, g_default_user_uid, 16);
+            *ctx->payload_sz = 16u;
+        } else if (cmd_id == 5u) {
+            *ctx->out_handle = HLE_HANDLE_ACC_PROFILE;
+        } else if (cmd_id == 101u || cmd_id == 130u) {
+            *ctx->out_handle = HLE_HANDLE_ACC_BAAS;
+        } else if (cmd_id == 150u) {
+            uint8_t locked = 0u;
+            memcpy(payload, &locked, 1);
+            *ctx->payload_sz = 4u;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_ACC_PROFILE) {
+        if (cmd_id == 0u || cmd_id == 1u) {
+            uint64_t ts = 0ULL;
+            memcpy(payload + 0, g_default_user_uid, 16);
+            memcpy(payload + 16, &ts, 8);
+            memcpy(payload + 24, "Player", 6);
+            *ctx->payload_sz = 56u;
+        } else if (cmd_id == 10u) {
+            uint32_t img_sz = 0u;
+            memcpy(payload, &img_sz, 4);
+            *ctx->payload_sz = 4u;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_ACC_BAAS) {
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_LM) {
+        if (cmd_id == 0u) *ctx->out_handle = HLE_HANDLE_LM_LOGGER;
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_NIFM) {
+        if (cmd_id == 4u || cmd_id == 5u) *ctx->out_handle = HLE_HANDLE_NIFM_REQ;
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_PL || handle == HLE_HANDLE_PSC) {
+        return 1;
+    }
+
+    return 0;
+}

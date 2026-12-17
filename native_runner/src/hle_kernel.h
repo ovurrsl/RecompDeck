@@ -118,12 +118,18 @@ typedef enum {
     HLE_HANDLE_TIME_SHM         = 0x103A,
     HLE_HANDLE_TIME_STEADY      = 0x103B,
     HLE_HANDLE_PCTL_EVENT       = 0x103C,
-    HLE_HANDLE_MAIN_THREAD      = 0x103F
+    HLE_HANDLE_SET_SYS          = 0x103D,
+    HLE_HANDLE_PSC              = 0x103E,
+    HLE_HANDLE_MAIN_THREAD      = 0x103F,
+    HLE_HANDLE_ACC_BAAS         = 0x1040,
+    HLE_HANDLE_AUDREN           = 0x1041,
+    HLE_HANDLE_AUDREN_INST      = 0x1042
 } hle_handle_t;
 
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size);
 uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *regs_x0_x7);
 uint32_t hle_service_lookup(const char *name);
+uint64_t hle_get_current_tls_va(void);
 uint8_t *hle_get_hid_shared_mem(void);
 
 /* Minimal HidSharedMemory (0x40000) writer: npad[0] FullKey common state. */

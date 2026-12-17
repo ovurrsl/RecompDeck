@@ -16,6 +16,10 @@ SRCS := \
 	src/nvdec_vaapi.c \
 	src/uma_memory.c \
 	src/hle_kernel.c \
+	src/hle/hle_svc_am.c \
+	src/hle/hle_svc_fs.c \
+	src/hle/hle_svc_sys.c \
+	src/hle/hle_svc_media.c \
 	gpu_edenvk/gpu_edenvk.c \
 	deck_hw/lra_haptics.c \
 	deck_hw/dock_monitor.c \
@@ -65,6 +69,7 @@ HDRS := \
 	src/nvdec_vaapi.h \
 	src/uma_memory.h \
 	src/hle_kernel.h \
+	src/hle/hle_services.h \
 	gpu_edenvk/gpu_edenvk.h \
 	gpu_edenvk/edenvk_vma_sirit.h \
 	gpu_edenvk/edenvk_maxwell_recomp.h \

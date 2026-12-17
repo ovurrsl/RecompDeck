@@ -719,6 +719,7 @@ int main(int argc, char **argv) {
         .nvn_present_frame = host_nvn_present_frame,
         .flush_saves = host_flush_saves,
         .snapshot_regs = dual_unwinder_snapshot_regs,
+        .get_tpidrro_el0 = hle_get_current_tls_va,
     };
     hle_set_thread_runtime((hle_lookup_fn_t)dlsym(handle, "recomp_lookup_fn"), &api);
     g_runner_guest_base = guest_base;

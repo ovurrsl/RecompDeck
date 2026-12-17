@@ -1,0 +1,52 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+#ifndef RECOMP_HLE_SERVICES_H
+#define RECOMP_HLE_SERVICES_H
+
+#include "hle_kernel.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define HLE_IPC_MAX_PAYLOAD 96u
+
+typedef struct {
+    uint32_t handle;
+    uint32_t cmd_id;
+    const uint8_t *tls_buf;
+    size_t off;
+    size_t raw_end;
+    size_t tls_len;
+    uint32_t *out_handle;
+    uint32_t *out_copy_handle;
+    uint32_t *out_result;
+    uint8_t *payload;
+    size_t *payload_sz;
+} HleCmifCtx;
+
+/* Internal bridge helpers implemented in hle_kernel.c (zero lock nesting). */
+uint8_t *hle_internal_guest_base(void);
+int hle_internal_guest_range_ok(uint64_t addr, uint64_t len);
+int hle_internal_ipc_trace(void);
+int hle_internal_oe_pop_msg(uint32_t *out_msg);
+void hle_internal_oe_push_msg(uint32_t msg);
+int hle_internal_gpu_submit(const void *buf, size_t sz);
+int hle_internal_gpu_present(uint32_t idx);
+const uint8_t *hle_internal_time_source_uuid(void);
+
+/* Modular service-family dispatchers (return 1 if handle matched, 0 otherwise). */
+int hle_svc_am_dispatch(HleCmifCtx *ctx);
+int hle_svc_fs_dispatch(HleCmifCtx *ctx);
+int hle_svc_sys_dispatch(HleCmifCtx *ctx);
+int hle_svc_media_dispatch(HleCmifCtx *ctx);
+
+/* Reset FS per-session path state on hle_kernel_init. */
+void hle_fs_reset_state(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RECOMP_HLE_SERVICES_H */

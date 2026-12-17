@@ -18,13 +18,17 @@ def dec(word: int) -> str:
 
 
 class MrsTpidrTests(unittest.TestCase):
-    def test_mrs_tpidrro_el0_reads_guest_tls_base(self):
-        # mrs x8, tpidrro_el0 (sdk+0x14991C)
-        self.assertEqual(dec(0xD53BD068), "x[8] = 0x6FFE0000ULL;")
+    def test_mrs_tpidrro_el0_reads_per_thread_hook(self):
+        # mrs x8, tpidrro_el0 (sdk+0x14991C) -> guarded get_tpidrro_el0() with 0x6FFE0000 fallback
+        out = dec(0xD53BD068)
+        self.assertIn("x[8] =", out)
+        self.assertIn("get_tpidrro_el0", out)
+        self.assertIn("struct_size", out)
+        self.assertIn("0x6FFE0000ULL", out)
 
-    def test_mrs_tpidr_el0_reads_guest_tls_base(self):
+    def test_mrs_tpidr_el0_reads_recomp_tpidr_el0(self):
         # mrs x3, tpidr_el0
-        self.assertEqual(dec(0xD53BD043), "x[3] = 0x6FFE0000ULL;")
+        self.assertEqual(dec(0xD53BD043), "x[3] = recomp_tpidr_el0;")
 
     def test_mrs_cntpct_uses_monotonic_clock(self):
         out = dec(0xD53BE025)  # mrs x5, cntpct_el0
@@ -62,8 +66,9 @@ class MrsTpidrTests(unittest.TestCase):
     def test_msr_fpcr_is_noop_comment(self):
         self.assertEqual(dec(0xD51B4401), "/* msr/hint no-op */")  # msr fpcr, x1
 
-    def test_msr_tpidr_write_is_noop(self):
-        self.assertEqual(dec(0xD51BD056), "/* msr/hint no-op */")  # msr tpidr_el0, x22
+    def test_msr_tpidr_write_updates_recomp_tpidr_el0(self):
+        self.assertEqual(dec(0xD51BD056), "recomp_tpidr_el0 = x[22];")  # msr tpidr_el0, x22
+        self.assertEqual(dec(0xD51BD042), "recomp_tpidr_el0 = x[2];")   # msr tpidr_el0, x2
 
     def test_hint_space_still_noop(self):
         self.assertEqual(dec(0xD503205F), "/* msr/hint no-op */")  # wfe-ish hint
