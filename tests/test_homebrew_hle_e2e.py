@@ -68,7 +68,20 @@ int _start(void) {
     tls[6] = 1u;
     if (svc_send_sync(aud_h) != 0) return 5;
     if (tls[4] != 0x4F434653u) return 6;
+    u32 aud_dev = tls[3];
     u32 sr = tls[8];
+    if (aud_dev == 0) return 7;
+
+    /* audout:u AppendAudioOutBuffer (cmd_id=3) with 2 stereo PCM16 frames */
+    volatile unsigned short *pcm = (volatile unsigned short *)0x1000000000ULL;
+    pcm[0] = 100; pcm[1] = 200; pcm[2] = 300; pcm[3] = 400;
+    for (int i = 0; i < 16; i++) tls[i] = 0;
+    tls[0] = 4u; tls[1] = 10u; tls[4] = 0x49434653u; tls[6] = 3u;
+    volatile u64 *ap = (volatile u64 *)&tls[8];
+    ap[0] = (u64)pcm;
+    ap[1] = 2ULL;
+    if (svc_send_sync(aud_dev) != 0 || tls[4] != 0x4F434653u) return 8;
+    if (ap[0] != 2ULL) return 9;
     return (int)(sr / 1000u); /* Expect 48 */
 }
 """

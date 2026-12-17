@@ -320,6 +320,7 @@ int main(int argc, char **argv) {
     const char *title_id = NULL;
     const char *explicit_lib = NULL;
     const char *patches_path = NULL;
+    int present_test = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--run") == 0 && i + 1 < argc) {
@@ -328,7 +329,19 @@ int main(int argc, char **argv) {
             explicit_lib = argv[++i];
         } else if (strcmp(argv[i], "--patches") == 0 && i + 1 < argc) {
             patches_path = argv[++i];
+        } else if (strcmp(argv[i], "--present-test") == 0) {
+            present_test = 1;
         }
+    }
+
+    if (present_test) {
+        EdenVkContext vctx;
+        if (edenvk_init_windowed_swapchain(&vctx, "RecompDeck", 1280, 800) != 0) {
+            return 1;
+        }
+        int prc = edenvk_present_solid_color(&vctx, 0.1f, 0.4f, 0.8f);
+        edenvk_destroy_device(&vctx);
+        return prc == 0 ? 0 : 1;
     }
 
     if (!title_id && !explicit_lib) {

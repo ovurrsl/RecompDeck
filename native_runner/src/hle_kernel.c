@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
 #include "hle_kernel.h"
+#include "../deck_hw/deck_input.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -232,6 +233,16 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
         memcpy(payload + 8, &fmt, 4);
         memcpy(payload + 12, &st, 4);
         payload_sz = 16;
+    } else if (handle == HLE_HANDLE_AUDOUT_DEV && cmd_id == 3u && off + 32u <= tls_len) {
+        uint64_t pcm_va = 0, frames = 0;
+        memcpy(&pcm_va, tls_buf + off + 16u, 8);
+        memcpy(&frames, tls_buf + off + 24u, 8);
+        uint64_t accepted = 0;
+        if (frames > 0 && frames <= 48000ULL && hle_guest_range_ok(pcm_va, frames * 4ULL)) {
+            accepted = (uint64_t)deck_audio_out_submit((const int16_t *)(g_hle_guest_base + pcm_va), (size_t)frames);
+        }
+        memcpy(payload, &accepted, 8);
+        payload_sz = 8;
     }
 
     uint32_t data_words = (payload_sz > 0 && tls_len >= 48u) ? 12u : 8u;
