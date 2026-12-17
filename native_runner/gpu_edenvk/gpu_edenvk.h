@@ -71,6 +71,8 @@ typedef struct EdenVkContext {
     void *vk_surface;
     void *vk_swapchain;
     uint32_t swapchain_image_count;
+    uint32_t swapchain_width;
+    uint32_t swapchain_height;
 } EdenVkContext;
 
 int edenvk_init_device(EdenVkContext *ctx);

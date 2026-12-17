@@ -461,6 +461,8 @@ int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int wi
         return -1;
     }
     ctx->vk_swapchain = (void *)sc;
+    ctx->swapchain_width = (uint32_t)width;
+    ctx->swapchain_height = (uint32_t)height;
     if (vkGetSwapchainImagesKHR(dev, sc, &ctx->swapchain_image_count, NULL) != VK_SUCCESS ||
         ctx->swapchain_image_count == 0) {
         edenvk_destroy_device(ctx);

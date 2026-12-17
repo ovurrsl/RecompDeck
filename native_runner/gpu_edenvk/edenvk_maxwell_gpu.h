@@ -29,6 +29,10 @@ int edenvk_maxwell_gpu_present(EdenVkMaxwellGpu *gpu, uint32_t swapchain_idx);
    a real indexed/array triangle draw pass on AMD RADV Vulkan with RGBA8 readback. */
 int edenvk_run_maxwell_draw_selftest(EdenVkContext *vk_ctx);
 
+/* 3D Self-test: verifies UBO binding (LDC), D32_SFLOAT depth test/write, multi-draw LOAD
+   render pass preservation, and U16 indexed drawing (DRAW_ELEMENTS) on AMD RADV. */
+int edenvk_run_maxwell_3d_selftest(EdenVkContext *vk_ctx);
+
 #ifdef __cplusplus
 }
 #endif
