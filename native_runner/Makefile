@@ -5,7 +5,7 @@ CFLAGS := -std=c99 -O3 -Wall -Wextra -Werror -fPIC -pthread -Iinclude -Ideck_hw 
 THIRD_PARTY_CFLAGS := -std=c99 -O3 -fPIC -Ithird_party -DVK_NO_PROTOTYPES
 CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -fPIC -pthread -Iinclude -Ideck_hw -Igpu_edenvk -Isrc -isystem third_party -isystem third_party/vma -isystem third_party/sirit/include -isystem third_party/sirit/externals/SPIRV-Headers/include -isystem third_party/eden_common -isystem third_party/fmt -isystem third_party/boost -DFMT_HEADER_ONLY -DVK_NO_PROTOTYPES
 THIRD_PARTY_CXXFLAGS := -std=c++20 -O3 -fPIC -fbracket-depth=1024 -DFMT_HEADER_ONLY -Ithird_party/sirit/include -Ithird_party/sirit/src -Ithird_party/sirit/externals/SPIRV-Headers/include -isystem third_party/eden_common -isystem third_party/fmt -isystem third_party/boost -Ithird_party
-LDFLAGS := -Wl,-s -ldl -pthread
+LDFLAGS := -Wl,-s -ldl -pthread -lm
 
 SRCS := \
 	src/main.c \
@@ -20,11 +20,13 @@ SRCS := \
 	deck_hw/lra_haptics.c \
 	deck_hw/dock_monitor.c \
 	deck_hw/deck_input.c \
+	deck_hw/deck_audio_out.c \
 	deck_hw/virtual_clock.c \
 	deck_hw/swkbd_osk.c
 
 THIRD_PARTY_CSRCS := \
-	third_party/volk/volk.c
+	third_party/volk/volk.c \
+	third_party/miniaudio/miniaudio_impl.c
 
 CXXSRCS := \
 	gpu_edenvk/edenvk_vma_sirit.cpp \
@@ -70,6 +72,7 @@ HDRS := \
 	deck_hw/lra_haptics.h \
 	deck_hw/dock_monitor.h \
 	deck_hw/deck_input.h \
+	deck_hw/deck_audio_out.h \
 	deck_hw/virtual_clock.h \
 	deck_hw/swkbd_osk.h
 

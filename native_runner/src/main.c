@@ -5,6 +5,7 @@
 #include "../deck_hw/lra_haptics.h"
 #include "../deck_hw/virtual_clock.h"
 #include "../deck_hw/swkbd_osk.h"
+#include "../deck_hw/deck_audio_out.h"
 #include "../gpu_edenvk/gpu_edenvk.h"
 #include "../gpu_edenvk/edenvk_vma_sirit.h"
 #include "../gpu_edenvk/edenvk_maxwell_recomp.h"
@@ -383,6 +384,7 @@ int main(int argc, char **argv) {
     int gpu_compute_test = 0;
     int gpu_maxwell_test = 0;
     int gpu_draw_test = 0;
+    int audio_test = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--run") == 0 && i + 1 < argc) {
@@ -399,7 +401,13 @@ int main(int argc, char **argv) {
             gpu_maxwell_test = 1;
         } else if (strcmp(argv[i], "--gpu-draw-test") == 0) {
             gpu_draw_test = 1;
+        } else if (strcmp(argv[i], "--audio-test") == 0) {
+            audio_test = 1;
         }
+    }
+
+    if (audio_test) {
+        return deck_audio_out_selftest() == 0 ? 0 : 1;
     }
 
     if (gpu_compute_test || gpu_maxwell_test || gpu_draw_test) {
@@ -743,6 +751,7 @@ int main(int argc, char **argv) {
     hle_set_thread_runtime(NULL, NULL);
     hle_set_gpu_hooks(NULL, NULL);
     host_shutdown_guest_maxwell_gpu();
+    deck_audio_out_shutdown();
 
     if (ipc_thread_started) {
         uint64_t one = 1ULL;
