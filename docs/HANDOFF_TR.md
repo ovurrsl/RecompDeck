@@ -60,6 +60,8 @@ Sadece istatistik basar; rapor dosyasını geliştirme oturumuna yapıştır.
 Deck'te: `make -C native_runner && python3 -m unittest discover -s tests`, ardından sonucu paylaş.
 Gerçek libnx .nro denemesi: devkitPro ile `switch-examples/graphics/simplegfx` derle.
 
+## NRO/NRR (henüz uygulanmadı)
+`nn::ro::LoadModule` için: derleme öncesi RomFS'teki tüm `.nro` dosyalarını tara, her birini aynı havuzda derle, SHA-256 → fonksiyon tablosu eşlemesini `libgame.so`'ya göm.
+
 ## Değişmez kurallar
-Repoya prod.keys / firmware / ROM konmaz. libgame.so SDL/Vulkan'a bağlanmaz (nm -D denetimi);
-runner SDL3 + Vulkan'a bağlanır. Eklenti MIT, runner AGPL-3.0-or-later.
+`libgame.so` SDL/Vulkan'a bağlanmaz (`nm -D` denetimi); runner SDL3 + Vulkan'a bağlanır. Yerel key/oyun dosyaları geliştirme ve test aşamasında kullanılabilir ama kaynak koda gömülmez, çalışma zamanında oyunla birlikte kullanıcıdan talep edilir.
