@@ -588,6 +588,45 @@ class BitopsExtrNeonTests(unittest.TestCase):
         targets_alias, _ = find_target_pcs_for_module(raw, base, b"", 0, starts, {"fp_simd"})
         self.assertEqual(targets_alias, expected)
 
+    def test_find_fpsimd_functions_matches_tail_p0_p1_dsp_opcodes(self):
+        base = 0x7100D00000
+        new_ops = [
+            0x6EA1D8C1,  # frsqrte v1.4s, v6.4s
+            0x4EA1DA33,  # frecpe v19.4s, v17.4s
+            0x0EA5FC83,  # frsqrts v3.2s, v4.2s, v5.2s
+            0x5E22FC20,  # frecps s0, s1, s2
+            0x2E22F421,  # fmaxp v1.2s, v1.2s, v2.2s
+            0x7EB0F843,  # fminp s3, v2.2s
+            0x6E30F843,  # fmaxv s3, v2.4s
+            0x6EB0F843,  # fminv s3, v2.4s
+            0x7E30D8A1,  # faddp s1, v5.2s
+            0x6F60148F,  # usra v15.2d, v4.2d, #0x20
+            0x6EA1D401,  # fabd v1.4s, v0.4s, v1.4s
+            0x7EA0D580,  # fabd s0, s12, s0
+            0x0E614801,  # sqxtn v1.4h, v0.4s
+            0x2E204820,  # clz v0.8b, v1.8b
+            0x6EA20C20,  # uqadd v0.4s, v1.4s, v2.4s
+            0x4EA22C20,  # sqsub v0.4s, v1.4s, v2.4s
+            0x4EA2A420,  # smaxp v0.4s, v1.4s, v2.4s
+            0x2F82A020,  # umull v0.2d, v1.2s, v2.s[0]
+            0x4F10A420,  # sshll2 v0.4s, v1.8h, #0
+            0xF9802120,  # prfm pldl1keep, [x9, #0x40]
+            0xF8811120,  # prfum pldl1keep, [x9, #0x11]
+            0x180013C4,  # ldr w4, #label
+            0x5EE08420,  # add d0, d1, d0
+            0x4EA20420,  # shadd v0.4s, v1.4s, v2.4s
+            0x4EA2B420,  # sqdmulh v0.4s, v1.4s, v2.4s
+            0x4F82C020,  # sqdmulh v0.4s, v1.4s, v2.s[0]
+            0x2E200820,  # rev32 v0.8b, v1.8b
+            0x4EA29420,  # mla v0.4s, v1.4s, v2.4s
+        ]
+        words = [0xD2800000, 0xD65F03C0]  # +0x00: baseline excluded
+        for op in new_ops:
+            words.extend([op, 0xD65F03C0])
+        raw = b"".join(struct.pack("<I", w) for w in words)
+        starts = [base + i * 8 for i in range(1 + len(new_ops))]
+        self.assertEqual(find_fpsimd_functions(raw, base, starts), starts[1:])
+
     def test_compiled_sha1_empty_and_bitops_execution(self):
         sha1_bytes = _build_sha1_arm64_insns()
         # Second function exercising 64-bit EXTR (Rm!=Rn & imms==0), 64-bit RORV (sh==0 & sh==17),
