@@ -7,10 +7,13 @@
 #include "gpu_edenvk.h"
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+
+static pthread_mutex_t g_edenvk_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 void edenvk_config_init(EdenVkConfig *cfg, uint32_t requested_shader_threads) {
     if (!cfg) return;
@@ -163,6 +166,7 @@ typedef bool (*pfn_SDL_Init)(uint32_t flags);
 typedef void (*pfn_SDL_Quit)(void);
 typedef void *(*pfn_SDL_CreateWindow)(const char *title, int w, int h, uint64_t flags);
 typedef void (*pfn_SDL_DestroyWindow)(void *window);
+typedef bool (*pfn_SDL_GetWindowSizeInPixels)(void *window, int *w, int *h);
 typedef const char * const *(*pfn_SDL_Vulkan_GetInstanceExtensions)(uint32_t *count);
 typedef bool (*pfn_SDL_Vulkan_CreateSurface)(void *window, VkInstance instance, const void *allocator, VkSurfaceKHR *surface);
 typedef bool (*pfn_SDL_PollEvent)(void *event);
@@ -172,6 +176,283 @@ typedef void (*pfn_SDL_CloseGamepad)(void *gamepad);
 typedef bool (*pfn_SDL_GetGamepadButton)(void *gamepad, int button);
 typedef int16_t (*pfn_SDL_GetGamepadAxis)(void *gamepad, int axis);
 typedef void (*pfn_SDL_free)(void *mem);
+
+typedef struct EdenVkSdlSyms {
+    pfn_SDL_Init init;
+    pfn_SDL_Quit quit;
+    pfn_SDL_CreateWindow create_window;
+    pfn_SDL_DestroyWindow destroy_window;
+    pfn_SDL_GetWindowSizeInPixels get_window_size_in_pixels;
+    pfn_SDL_Vulkan_GetInstanceExtensions vk_get_instance_extensions;
+    pfn_SDL_Vulkan_CreateSurface vk_create_surface;
+    pfn_SDL_PollEvent poll_event;
+    pfn_SDL_GetGamepads get_gamepads;
+    pfn_SDL_OpenGamepad open_gamepad;
+    pfn_SDL_CloseGamepad close_gamepad;
+    pfn_SDL_GetGamepadButton get_gamepad_button;
+    pfn_SDL_GetGamepadAxis get_gamepad_axis;
+    pfn_SDL_free sdl_free;
+} EdenVkSdlSyms;
+
+static void edenvk_load_sym(void *lib, const char *name, void *out_fn, size_t fn_sz) {
+    void *sym = lib ? dlsym(lib, name) : NULL;
+    memcpy(out_fn, &sym, fn_sz);
+}
+
+static EdenVkSdlSyms *edenvk_ensure_sdl_syms(EdenVkContext *ctx) {
+    if (!ctx || !ctx->sdl_lib) return NULL;
+    if (ctx->sdl_syms) return (EdenVkSdlSyms *)ctx->sdl_syms;
+
+    EdenVkSdlSyms *s = (EdenVkSdlSyms *)calloc(1u, sizeof(EdenVkSdlSyms));
+    if (!s) return NULL;
+
+    edenvk_load_sym(ctx->sdl_lib, "SDL_Init", &s->init, sizeof(s->init));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_Quit", &s->quit, sizeof(s->quit));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_CreateWindow", &s->create_window, sizeof(s->create_window));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_DestroyWindow", &s->destroy_window, sizeof(s->destroy_window));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_GetWindowSizeInPixels", &s->get_window_size_in_pixels,
+                    sizeof(s->get_window_size_in_pixels));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_Vulkan_GetInstanceExtensions", &s->vk_get_instance_extensions,
+                    sizeof(s->vk_get_instance_extensions));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_Vulkan_CreateSurface", &s->vk_create_surface,
+                    sizeof(s->vk_create_surface));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_PollEvent", &s->poll_event, sizeof(s->poll_event));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepads", &s->get_gamepads, sizeof(s->get_gamepads));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_OpenGamepad", &s->open_gamepad, sizeof(s->open_gamepad));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_CloseGamepad", &s->close_gamepad, sizeof(s->close_gamepad));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepadButton", &s->get_gamepad_button,
+                    sizeof(s->get_gamepad_button));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepadAxis", &s->get_gamepad_axis,
+                    sizeof(s->get_gamepad_axis));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_free", &s->sdl_free, sizeof(s->sdl_free));
+
+    ctx->sdl_syms = s;
+    return s;
+}
+
+static uint32_t edenvk_select_present_queue_family(VkPhysicalDevice phys_dev, VkSurfaceKHR surface) {
+    uint32_t qf_cnt = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(phys_dev, &qf_cnt, NULL);
+    if (qf_cnt == 0) return 0;
+    VkQueueFamilyProperties qprops[32];
+    if (qf_cnt > 32u) qf_cnt = 32u;
+    vkGetPhysicalDeviceQueueFamilyProperties(phys_dev, &qf_cnt, qprops);
+
+    if (surface != VK_NULL_HANDLE && vkGetPhysicalDeviceSurfaceSupportKHR) {
+        for (uint32_t i = 0; i < qf_cnt; i++) {
+            VkBool32 supported = VK_FALSE;
+            VkQueueFlags want = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+            if ((qprops[i].queueFlags & want) == want &&
+                vkGetPhysicalDeviceSurfaceSupportKHR(phys_dev, i, surface, &supported) == VK_SUCCESS &&
+                supported == VK_TRUE) {
+                return i;
+            }
+        }
+        for (uint32_t i = 0; i < qf_cnt; i++) {
+            VkBool32 supported = VK_FALSE;
+            if ((qprops[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+                vkGetPhysicalDeviceSurfaceSupportKHR(phys_dev, i, surface, &supported) == VK_SUCCESS &&
+                supported == VK_TRUE) {
+                return i;
+            }
+        }
+    }
+    return edenvk_select_queue_family(phys_dev);
+}
+
+static uint32_t edenvk_clamp_u32(uint32_t v, uint32_t lo, uint32_t hi) {
+    if (hi < lo) return lo;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static VkCompositeAlphaFlagBitsKHR edenvk_choose_composite_alpha(VkCompositeAlphaFlagsKHR supported) {
+    static const VkCompositeAlphaFlagBitsKHR prefs[] = {
+        VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+        VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+        VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+    };
+    for (size_t i = 0; i < sizeof(prefs) / sizeof(prefs[0]); i++) {
+        if (supported & prefs[i]) return prefs[i];
+    }
+    return VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+}
+
+static VkSurfaceFormatKHR edenvk_choose_surface_format(VkPhysicalDevice phys, VkSurfaceKHR surf) {
+    VkSurfaceFormatKHR chosen = {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+    if (!vkGetPhysicalDeviceSurfaceFormatsKHR) return chosen;
+
+    uint32_t fmt_cnt = 0;
+    if (vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surf, &fmt_cnt, NULL) != VK_SUCCESS || fmt_cnt == 0) {
+        return chosen;
+    }
+    VkSurfaceFormatKHR fmts[64];
+    uint32_t cap = fmt_cnt > 64u ? 64u : fmt_cnt;
+    VkResult fr = vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surf, &cap, fmts);
+    if ((fr != VK_SUCCESS && fr != VK_INCOMPLETE) || cap == 0) return chosen;
+
+    if (cap == 1u && fmts[0].format == VK_FORMAT_UNDEFINED) {
+        return chosen;
+    }
+
+    static const VkFormat preferred[] = {
+        VK_FORMAT_B8G8R8A8_UNORM,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_B8G8R8A8_SRGB,
+        VK_FORMAT_R8G8B8A8_SRGB,
+    };
+    for (size_t p = 0; p < sizeof(preferred) / sizeof(preferred[0]); p++) {
+        for (uint32_t i = 0; i < cap; i++) {
+            if (fmts[i].format == preferred[p] &&
+                fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                return fmts[i];
+            }
+        }
+    }
+    return fmts[0];
+}
+
+static VkPresentModeKHR edenvk_choose_present_mode(VkPhysicalDevice phys, VkSurfaceKHR surf) {
+    if (!vkGetPhysicalDeviceSurfacePresentModesKHR) return VK_PRESENT_MODE_FIFO_KHR;
+    uint32_t pm_cnt = 0;
+    if (vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surf, &pm_cnt, NULL) != VK_SUCCESS || pm_cnt == 0) {
+        return VK_PRESENT_MODE_FIFO_KHR;
+    }
+    VkPresentModeKHR modes[16];
+    uint32_t cap = pm_cnt > 16u ? 16u : pm_cnt;
+    VkResult mr = vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surf, &cap, modes);
+    if ((mr != VK_SUCCESS && mr != VK_INCOMPLETE) || cap == 0) return VK_PRESENT_MODE_FIFO_KHR;
+    for (uint32_t i = 0; i < cap; i++) {
+        if (modes[i] == VK_PRESENT_MODE_FIFO_KHR) return VK_PRESENT_MODE_FIFO_KHR;
+    }
+    return modes[0];
+}
+
+static int edenvk_create_swapchain_locked(EdenVkContext *ctx, int req_width, int req_height) {
+    if (!ctx || !ctx->phys_dev || !ctx->device || !ctx->vk_surface ||
+        !vkCreateSwapchainKHR || !vkGetSwapchainImagesKHR) {
+        return -1;
+    }
+    VkPhysicalDevice phys = (VkPhysicalDevice)ctx->phys_dev;
+    VkDevice dev = (VkDevice)ctx->device;
+    VkSurfaceKHR surf = (VkSurfaceKHR)ctx->vk_surface;
+    VkSwapchainKHR old_sc = (VkSwapchainKHR)ctx->vk_swapchain;
+
+    if (vkGetPhysicalDeviceSurfaceSupportKHR) {
+        VkBool32 supported = VK_FALSE;
+        if (vkGetPhysicalDeviceSurfaceSupportKHR(phys, ctx->graphics_queue_family, surf, &supported) != VK_SUCCESS ||
+            supported != VK_TRUE) {
+            return -1;
+        }
+    }
+
+    VkSurfaceCapabilitiesKHR caps;
+    memset(&caps, 0, sizeof(caps));
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR) {
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surf, &caps) != VK_SUCCESS) {
+            return -1;
+        }
+    } else {
+        caps.minImageCount = 2u;
+        caps.maxImageCount = 8u;
+        caps.currentExtent.width = UINT32_MAX;
+        caps.currentExtent.height = UINT32_MAX;
+        caps.minImageExtent.width = 1u;
+        caps.minImageExtent.height = 1u;
+        caps.maxImageExtent.width = 8192u;
+        caps.maxImageExtent.height = 8192u;
+        caps.supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        caps.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        caps.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        caps.supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    }
+
+    VkExtent2D extent = {0, 0};
+    if (caps.currentExtent.width != UINT32_MAX && caps.currentExtent.height != UINT32_MAX) {
+        extent = caps.currentExtent;
+    } else {
+        int px_w = req_width;
+        int px_h = req_height;
+        EdenVkSdlSyms *syms = (EdenVkSdlSyms *)ctx->sdl_syms;
+        if ((px_w <= 0 || px_h <= 0) && ctx->sdl_window && syms && syms->get_window_size_in_pixels) {
+            syms->get_window_size_in_pixels(ctx->sdl_window, &px_w, &px_h);
+        }
+        if (px_w <= 0) px_w = ctx->swapchain_width ? (int)ctx->swapchain_width : 1280;
+        if (px_h <= 0) px_h = ctx->swapchain_height ? (int)ctx->swapchain_height : 800;
+        extent.width = edenvk_clamp_u32((uint32_t)px_w, caps.minImageExtent.width, caps.maxImageExtent.width);
+        extent.height = edenvk_clamp_u32((uint32_t)px_h, caps.minImageExtent.height, caps.maxImageExtent.height);
+    }
+
+    if (extent.width == 0u || extent.height == 0u) {
+        return -1;
+    }
+
+    uint32_t img_count = caps.minImageCount + 1u;
+    if (caps.maxImageCount > 0u && img_count > caps.maxImageCount) {
+        img_count = caps.maxImageCount;
+    }
+    if (img_count < caps.minImageCount) {
+        img_count = caps.minImageCount;
+    }
+    if (img_count == 0u) img_count = 2u;
+
+    VkSurfaceFormatKHR fmt = edenvk_choose_surface_format(phys, surf);
+    VkPresentModeKHR pmode = edenvk_choose_present_mode(phys, surf);
+    VkCompositeAlphaFlagBitsKHR comp_alpha = edenvk_choose_composite_alpha(caps.supportedCompositeAlpha);
+    VkSurfaceTransformFlagBitsKHR pre_tx =
+        (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+            : caps.currentTransform;
+
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (caps.supportedUsageFlags == 0u || (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+        usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    }
+
+    VkSwapchainCreateInfoKHR sci = {0};
+    sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    sci.surface = surf;
+    sci.minImageCount = img_count;
+    sci.imageFormat = fmt.format;
+    sci.imageColorSpace = fmt.colorSpace;
+    sci.imageExtent = extent;
+    sci.imageArrayLayers = 1u;
+    sci.imageUsage = usage;
+    sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    sci.preTransform = pre_tx;
+    sci.compositeAlpha = comp_alpha;
+    sci.presentMode = pmode;
+    sci.clipped = VK_TRUE;
+    sci.oldSwapchain = old_sc;
+
+    VkSwapchainKHR new_sc = VK_NULL_HANDLE;
+    if (vkCreateSwapchainKHR(dev, &sci, NULL, &new_sc) != VK_SUCCESS || new_sc == VK_NULL_HANDLE) {
+        return -1;
+    }
+
+    uint32_t actual_cnt = 0;
+    if (vkGetSwapchainImagesKHR(dev, new_sc, &actual_cnt, NULL) != VK_SUCCESS || actual_cnt == 0u) {
+        vkDestroySwapchainKHR(dev, new_sc, NULL);
+        return -1;
+    }
+
+    if (old_sc != VK_NULL_HANDLE && vkDestroySwapchainKHR) {
+        vkDestroySwapchainKHR(dev, old_sc, NULL);
+    }
+
+    ctx->vk_swapchain = (void *)new_sc;
+    ctx->swapchain_image_count = actual_cnt;
+    ctx->swapchain_width = extent.width;
+    ctx->swapchain_height = extent.height;
+    ctx->swapchain_format = (uint32_t)fmt.format;
+    ctx->swapchain_color_space = (uint32_t)fmt.colorSpace;
+    ctx->swapchain_composite_alpha = (uint32_t)comp_alpha;
+    ctx->swapchain_present_mode = (uint32_t)pmode;
+    ctx->swapchain_resize_needed = 0u;
+    return 0;
+}
 
 bool edenvk_probe_sdl3(char *out_ver, size_t out_cap) {
     if (out_ver && out_cap > 0) out_ver[0] = '\0';
@@ -270,46 +551,38 @@ int edenvk_create_window_surface(EdenVkContext *ctx, const char *title, int widt
     void *sdl = dlopen("libSDL3.so.0", RTLD_LAZY | RTLD_LOCAL);
     if (!sdl) return -1;
 
-    pfn_SDL_Init sdl_init = NULL;
-    pfn_SDL_CreateWindow sdl_create_win = NULL;
-    pfn_SDL_Vulkan_CreateSurface sdl_vk_surf = NULL;
-    void *s_in = dlsym(sdl, "SDL_Init");
-    void *s_cw = dlsym(sdl, "SDL_CreateWindow");
-    void *s_vs = dlsym(sdl, "SDL_Vulkan_CreateSurface");
-    memcpy(&sdl_init, &s_in, sizeof(sdl_init));
-    memcpy(&sdl_create_win, &s_cw, sizeof(sdl_create_win));
-    memcpy(&sdl_vk_surf, &s_vs, sizeof(sdl_vk_surf));
-
-    if (!sdl_init || !sdl_create_win || !sdl_vk_surf || !sdl_init(0x00000020u)) {
+    ctx->sdl_lib = sdl;
+    EdenVkSdlSyms *syms = edenvk_ensure_sdl_syms(ctx);
+    if (!syms || !syms->init || !syms->create_window || !syms->vk_create_surface ||
+        !syms->init(0x00002020u)) {
+        free(ctx->sdl_syms);
+        ctx->sdl_syms = NULL;
+        ctx->sdl_lib = NULL;
         dlclose(sdl);
         return -1;
     }
 
-    void *win = sdl_create_win(title ? title : "RecompDeck", width, height, 0x10000000ULL);
+    void *win = syms->create_window(title ? title : "RecompDeck", width, height, 0x10000020ULL);
     if (!win) {
-        pfn_SDL_Quit sdl_quit = NULL;
-        void *s_q = dlsym(sdl, "SDL_Quit");
-        memcpy(&sdl_quit, &s_q, sizeof(sdl_quit));
-        if (sdl_quit) sdl_quit();
+        if (syms->quit) syms->quit();
+        free(ctx->sdl_syms);
+        ctx->sdl_syms = NULL;
+        ctx->sdl_lib = NULL;
         dlclose(sdl);
         return -1;
     }
 
     VkSurfaceKHR surf = VK_NULL_HANDLE;
-    if (!sdl_vk_surf(win, (VkInstance)ctx->instance, NULL, &surf) || surf == VK_NULL_HANDLE) {
-        pfn_SDL_DestroyWindow sdl_dw = NULL;
-        pfn_SDL_Quit sdl_quit = NULL;
-        void *s_dw = dlsym(sdl, "SDL_DestroyWindow");
-        void *s_q = dlsym(sdl, "SDL_Quit");
-        memcpy(&sdl_dw, &s_dw, sizeof(sdl_dw));
-        memcpy(&sdl_quit, &s_q, sizeof(sdl_quit));
-        if (sdl_dw) sdl_dw(win);
-        if (sdl_quit) sdl_quit();
+    if (!syms->vk_create_surface(win, (VkInstance)ctx->instance, NULL, &surf) || surf == VK_NULL_HANDLE) {
+        if (syms->destroy_window) syms->destroy_window(win);
+        if (syms->quit) syms->quit();
+        free(ctx->sdl_syms);
+        ctx->sdl_syms = NULL;
+        ctx->sdl_lib = NULL;
         dlclose(sdl);
         return -1;
     }
 
-    ctx->sdl_lib = sdl;
     ctx->sdl_window = win;
     ctx->vk_surface = (void *)surf;
     return 0;
@@ -322,32 +595,25 @@ int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int wi
     void *sdl = dlopen("libSDL3.so.0", RTLD_LAZY | RTLD_LOCAL);
     if (!sdl) return -1;
 
-    pfn_SDL_Init sdl_init = NULL;
-    pfn_SDL_CreateWindow sdl_cw = NULL;
-    pfn_SDL_Vulkan_GetInstanceExtensions sdl_exts = NULL;
-    pfn_SDL_Vulkan_CreateSurface sdl_surf = NULL;
-    void *s_in = dlsym(sdl, "SDL_Init");
-    void *s_cw = dlsym(sdl, "SDL_CreateWindow");
-    void *s_ex = dlsym(sdl, "SDL_Vulkan_GetInstanceExtensions");
-    void *s_vs = dlsym(sdl, "SDL_Vulkan_CreateSurface");
-    memcpy(&sdl_init, &s_in, sizeof(sdl_init));
-    memcpy(&sdl_cw, &s_cw, sizeof(sdl_cw));
-    memcpy(&sdl_exts, &s_ex, sizeof(sdl_exts));
-    memcpy(&sdl_surf, &s_vs, sizeof(sdl_surf));
-    if (!sdl_init || !sdl_cw || !sdl_exts || !sdl_surf || !sdl_init(0x00002020u)) {
+    ctx->sdl_lib = sdl;
+    EdenVkSdlSyms *syms = edenvk_ensure_sdl_syms(ctx);
+    if (!syms || !syms->init || !syms->create_window || !syms->vk_get_instance_extensions ||
+        !syms->vk_create_surface || !syms->init(0x00002020u)) {
+        free(ctx->sdl_syms);
+        ctx->sdl_syms = NULL;
+        ctx->sdl_lib = NULL;
         dlclose(sdl);
         return -1;
     }
 
-    ctx->sdl_lib = sdl;
-    ctx->sdl_window = sdl_cw(title ? title : "RecompDeck", width, height, 0x10000000ULL);
+    ctx->sdl_window = syms->create_window(title ? title : "RecompDeck", width, height, 0x10000020ULL);
     if (!ctx->sdl_window) {
         edenvk_destroy_device(ctx);
         return -1;
     }
 
     uint32_t ext_cnt = 0;
-    const char * const *exts = sdl_exts(&ext_cnt);
+    const char * const *exts = syms->vk_get_instance_extensions(&ext_cnt);
     if (!exts || ext_cnt == 0) {
         edenvk_destroy_device(ctx);
         return -1;
@@ -379,7 +645,7 @@ int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int wi
     ctx->instance = (void *)inst;
 
     VkSurfaceKHR surf = VK_NULL_HANDLE;
-    if (!sdl_surf(ctx->sdl_window, inst, NULL, &surf) || surf == VK_NULL_HANDLE) {
+    if (!syms->vk_create_surface(ctx->sdl_window, inst, NULL, &surf) || surf == VK_NULL_HANDLE) {
         edenvk_destroy_device(ctx);
         return -1;
     }
@@ -400,13 +666,34 @@ int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int wi
     }
 
     VkPhysicalDevice phys = devs[0];
+    if (vkGetPhysicalDeviceSurfaceSupportKHR) {
+        for (uint32_t di = 0; di < cap; di++) {
+            uint32_t qf_cnt = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(devs[di], &qf_cnt, NULL);
+            if (qf_cnt > 32u) qf_cnt = 32u;
+            bool dev_ok = false;
+            for (uint32_t qi = 0; qi < qf_cnt; qi++) {
+                VkBool32 sup = VK_FALSE;
+                if (vkGetPhysicalDeviceSurfaceSupportKHR(devs[di], qi, surf, &sup) == VK_SUCCESS &&
+                    sup == VK_TRUE) {
+                    dev_ok = true;
+                    break;
+                }
+            }
+            if (dev_ok) {
+                phys = devs[di];
+                break;
+            }
+        }
+    }
+
     ctx->phys_dev = (void *)phys;
     VkPhysicalDeviceProperties props;
     memset(&props, 0, sizeof(props));
     vkGetPhysicalDeviceProperties(phys, &props);
     snprintf(ctx->gpu_name, sizeof(ctx->gpu_name), "%s", props.deviceName);
 
-    uint32_t qf_idx = edenvk_select_queue_family(phys);
+    uint32_t qf_idx = edenvk_select_present_queue_family(phys, surf);
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {0};
     qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -434,55 +721,47 @@ int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int wi
     VkQueue q = VK_NULL_HANDLE;
     vkGetDeviceQueue(dev, qf_idx, 0, &q);
     ctx->graphics_queue = (void *)q;
-    if (!ctx->graphics_queue || !vkCreateSwapchainKHR || !vkGetSwapchainImagesKHR) {
+    if (!ctx->graphics_queue) {
         edenvk_destroy_device(ctx);
         return -1;
     }
 
-    VkSwapchainCreateInfoKHR sci = {0};
-    sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-    sci.surface = surf;
-    sci.minImageCount = 2;
-    sci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
-    sci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    sci.imageExtent.width = (uint32_t)width;
-    sci.imageExtent.height = (uint32_t)height;
-    sci.imageArrayLayers = 1;
-    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    sci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-    sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    sci.clipped = VK_TRUE;
-
-    VkSwapchainKHR sc = VK_NULL_HANDLE;
-    if (vkCreateSwapchainKHR(dev, &sci, NULL, &sc) != VK_SUCCESS || sc == VK_NULL_HANDLE) {
-        edenvk_destroy_device(ctx);
-        return -1;
-    }
-    ctx->vk_swapchain = (void *)sc;
-    ctx->swapchain_width = (uint32_t)width;
-    ctx->swapchain_height = (uint32_t)height;
-    if (vkGetSwapchainImagesKHR(dev, sc, &ctx->swapchain_image_count, NULL) != VK_SUCCESS ||
-        ctx->swapchain_image_count == 0) {
+    pthread_mutex_lock(&g_edenvk_mtx);
+    int sc_rc = edenvk_create_swapchain_locked(ctx, width, height);
+    pthread_mutex_unlock(&g_edenvk_mtx);
+    if (sc_rc != 0) {
         edenvk_destroy_device(ctx);
         return -1;
     }
     return 0;
 }
 
+int edenvk_recreate_swapchain(EdenVkContext *ctx, int width, int height) {
+    if (!ctx || !ctx->vk_lib || !ctx->instance || !ctx->phys_dev || !ctx->device || !ctx->vk_surface) {
+        return -1;
+    }
+    pthread_mutex_lock(&g_edenvk_mtx);
+    VkInstance inst = (VkInstance)ctx->instance;
+    VkDevice dev = (VkDevice)ctx->device;
+    volkLoadInstanceOnly(inst);
+    volkLoadDevice(dev);
+    if (vkDeviceWaitIdle) {
+        (void)vkDeviceWaitIdle(dev);
+    }
+    int rc = edenvk_create_swapchain_locked(ctx, width, height);
+    pthread_mutex_unlock(&g_edenvk_mtx);
+    return rc;
+}
+
 int edenvk_present_solid_color(EdenVkContext *ctx, float r, float g, float b) {
     if (!ctx || !ctx->vk_lib || !ctx->instance || !ctx->device || !ctx->graphics_queue || !ctx->vk_swapchain) return -1;
     VkDevice dev = (VkDevice)ctx->device;
     VkQueue queue = (VkQueue)ctx->graphics_queue;
-    VkSwapchainKHR swapchain = (VkSwapchainKHR)ctx->vk_swapchain;
 
     volkLoadDevice(dev);
-
-    VkImage imgs[8] = {0};
-    uint32_t img_cnt = ctx->swapchain_image_count > 8u ? 8u : ctx->swapchain_image_count;
-    VkResult sir = vkGetSwapchainImagesKHR(dev, swapchain, &img_cnt, imgs);
-    if ((sir != VK_SUCCESS && sir != VK_INCOMPLETE) || img_cnt == 0) return -1;
+    if (ctx->swapchain_resize_needed) {
+        (void)edenvk_recreate_swapchain(ctx, 0, 0);
+    }
 
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
@@ -511,8 +790,22 @@ int edenvk_present_solid_color(EdenVkContext *ctx, float r, float g, float b) {
     if (vkCreateSemaphore(dev, &sem_ci, NULL, &sem_done) != VK_SUCCESS) goto cleanup;
     if (vkCreateFence(dev, &fci, NULL, &fence) != VK_SUCCESS) goto cleanup;
 
+    VkSwapchainKHR swapchain = (VkSwapchainKHR)ctx->vk_swapchain;
     uint32_t idx = 0;
     VkResult ar = vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, sem_avail, VK_NULL_HANDLE, &idx);
+    if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+        if (edenvk_recreate_swapchain(ctx, 0, 0) != 0) goto cleanup;
+        swapchain = (VkSwapchainKHR)ctx->vk_swapchain;
+        vkDestroySemaphore(dev, sem_avail, NULL);
+        sem_avail = VK_NULL_HANDLE;
+        if (vkCreateSemaphore(dev, &sem_ci, NULL, &sem_avail) != VK_SUCCESS) goto cleanup;
+        ar = vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, sem_avail, VK_NULL_HANDLE, &idx);
+    }
+
+    VkImage imgs[16] = {0};
+    uint32_t img_cnt = ctx->swapchain_image_count > 16u ? 16u : ctx->swapchain_image_count;
+    VkResult sir = vkGetSwapchainImagesKHR(dev, swapchain, &img_cnt, imgs);
+    if ((sir != VK_SUCCESS && sir != VK_INCOMPLETE) || img_cnt == 0) goto cleanup;
     if ((ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) || idx >= img_cnt) goto cleanup;
 
     VkCommandBufferBeginInfo bi = {0};
@@ -576,13 +869,16 @@ int edenvk_present_solid_color(EdenVkContext *ctx, float r, float g, float b) {
     pi.pSwapchains = &swapchain;
     pi.pImageIndices = &idx;
     VkResult pr = vkQueuePresentKHR(queue, &pi);
-    if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) {
-        (void)vkQueueWaitIdle(queue);
-        goto cleanup;
-    }
-
     (void)vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
     (void)vkQueueWaitIdle(queue);
+    if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || ar == VK_SUBOPTIMAL_KHR) {
+        (void)edenvk_recreate_swapchain(ctx, 0, 0);
+        rc = 0;
+        goto cleanup;
+    }
+    if (pr != VK_SUCCESS) {
+        goto cleanup;
+    }
     rc = 0;
 
 cleanup:
@@ -591,6 +887,121 @@ cleanup:
     if (sem_avail) vkDestroySemaphore(dev, sem_avail, NULL);
     if (pool) vkDestroyCommandPool(dev, pool, NULL);
     return rc;
+}
+
+static int32_t edenvk_clamp_stick_i32(int32_t v) {
+    if (v > 32767) return 32767;
+    if (v < -32767) return -32767;
+    return v;
+}
+
+static int edenvk_poll_events_locked(EdenVkContext *ctx) {
+    if (!ctx || !ctx->sdl_lib) return 0;
+    EdenVkSdlSyms *syms = edenvk_ensure_sdl_syms(ctx);
+    if (!syms) return 0;
+
+    int should_quit = 0;
+    if (syms->poll_event) {
+        union { uint64_t align[16]; uint8_t bytes[128]; } ev;
+        memset(&ev, 0, sizeof(ev));
+        while (syms->poll_event(ev.bytes)) {
+            uint32_t ev_type = 0;
+            memcpy(&ev_type, ev.bytes, 4);
+            if (ev_type == 0x100u) { /* SDL_EVENT_QUIT */
+                should_quit = 1;
+            } else if (ev_type == 0x206u || ev_type == 0x207u) {
+                /* SDL_EVENT_WINDOW_RESIZED / SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED */
+                ctx->swapchain_resize_needed = 1u;
+            } else if (ev_type == 0x650u && !ctx->sdl_gamepad && syms->open_gamepad) {
+                /* SDL_EVENT_GAMEPAD_ADDED */
+                uint32_t which = 0;
+                memcpy(&which, ev.bytes + 8, 4);
+                if (which != 0u) {
+                    ctx->sdl_gamepad = syms->open_gamepad(which);
+                }
+            } else if (ev_type == 0x651u && ctx->sdl_gamepad) {
+                /* SDL_EVENT_GAMEPAD_REMOVED */
+                if (syms->close_gamepad) syms->close_gamepad(ctx->sdl_gamepad);
+                ctx->sdl_gamepad = NULL;
+            }
+        }
+    }
+
+    if (!ctx->sdl_gamepad && syms->get_gamepads && syms->open_gamepad) {
+        int cnt = 0;
+        uint32_t *ids = syms->get_gamepads(&cnt);
+        if (ids) {
+            if (cnt > 0) ctx->sdl_gamepad = syms->open_gamepad(ids[0]);
+            if (syms->sdl_free) syms->sdl_free(ids);
+        }
+    }
+
+    uint64_t mask = 0;
+    int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+    if (ctx->sdl_gamepad) {
+        if (syms->get_gamepad_button) {
+            /* Map SDL_GamepadButton -> Guest HidNpadButton bits */
+            static const struct { int sdl_b; int guest_bit; } map[] = {
+                {0, 1}, {1, 0}, {2, 3}, {3, 2},        /* A/B/X/Y */
+                {4, 11}, {6, 10}, {7, 4}, {8, 5},      /* Minus/Plus/L3/R3 */
+                {9, 6}, {10, 7},                       /* L/R */
+                {11, 13}, {12, 15}, {13, 12}, {14, 14} /* DPad U/D/L/R */
+            };
+            for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+                if (syms->get_gamepad_button(ctx->sdl_gamepad, map[i].sdl_b)) {
+                    mask |= (1ULL << map[i].guest_bit);
+                }
+            }
+        }
+        if (syms->get_gamepad_axis) {
+            lx = edenvk_clamp_stick_i32((int32_t)syms->get_gamepad_axis(ctx->sdl_gamepad, 0));
+            ly = edenvk_clamp_stick_i32(-(int32_t)syms->get_gamepad_axis(ctx->sdl_gamepad, 1));
+            rx = edenvk_clamp_stick_i32((int32_t)syms->get_gamepad_axis(ctx->sdl_gamepad, 2));
+            ry = edenvk_clamp_stick_i32(-(int32_t)syms->get_gamepad_axis(ctx->sdl_gamepad, 3));
+            /* SDL_GAMEPAD_AXIS_LEFT_TRIGGER (4) -> ZL bit 8, RIGHT_TRIGGER (5) -> ZR bit 9 */
+            if (syms->get_gamepad_axis(ctx->sdl_gamepad, 4) > 8192) mask |= (1ULL << 8);
+            if (syms->get_gamepad_axis(ctx->sdl_gamepad, 5) > 8192) mask |= (1ULL << 9);
+        }
+    }
+    ctx->last_buttons = mask;
+    ctx->last_lx = lx;
+    ctx->last_ly = ly;
+    ctx->last_rx = rx;
+    ctx->last_ry = ry;
+    return should_quit;
+}
+
+int edenvk_poll_events(EdenVkContext *ctx) {
+    if (!ctx || !ctx->sdl_lib) return 0;
+    pthread_mutex_lock(&g_edenvk_mtx);
+    int should_quit = edenvk_poll_events_locked(ctx);
+    pthread_mutex_unlock(&g_edenvk_mtx);
+    return should_quit;
+}
+
+int edenvk_get_gamepad_state(
+    EdenVkContext *ctx,
+    uint64_t *out_buttons,
+    int32_t *out_lx,
+    int32_t *out_ly,
+    int32_t *out_rx,
+    int32_t *out_ry
+) {
+    if (out_buttons) *out_buttons = 0;
+    if (out_lx) *out_lx = 0;
+    if (out_ly) *out_ly = 0;
+    if (out_rx) *out_rx = 0;
+    if (out_ry) *out_ry = 0;
+    if (!ctx) return -1;
+
+    pthread_mutex_lock(&g_edenvk_mtx);
+    if (out_buttons) *out_buttons = ctx->last_buttons;
+    if (out_lx) *out_lx = ctx->last_lx;
+    if (out_ly) *out_ly = ctx->last_ly;
+    if (out_rx) *out_rx = ctx->last_rx;
+    if (out_ry) *out_ry = ctx->last_ry;
+    pthread_mutex_unlock(&g_edenvk_mtx);
+    return 0;
 }
 
 int edenvk_poll_events_and_gamepad(
@@ -608,81 +1019,20 @@ int edenvk_poll_events_and_gamepad(
     if (out_ry) *out_ry = 0;
     if (!ctx || !ctx->sdl_lib) return 0;
 
-    pfn_SDL_PollEvent poll_ev = NULL;
-    void *s_pe = dlsym(ctx->sdl_lib, "SDL_PollEvent");
-    memcpy(&poll_ev, &s_pe, sizeof(poll_ev));
-
-    int should_quit = 0;
-    if (poll_ev) {
-        union { uint64_t align[16]; uint8_t bytes[128]; } ev;
-        memset(&ev, 0, sizeof(ev));
-        while (poll_ev(ev.bytes)) {
-            uint32_t ev_type = 0;
-            memcpy(&ev_type, ev.bytes, 4);
-            if (ev_type == 0x100u) should_quit = 1; /* SDL_EVENT_QUIT */
-            if (ev_type == 0x651u && ctx->sdl_gamepad) { /* SDL_EVENT_GAMEPAD_REMOVED */
-                pfn_SDL_CloseGamepad sdl_cg = NULL;
-                void *s_cg = dlsym(ctx->sdl_lib, "SDL_CloseGamepad");
-                memcpy(&sdl_cg, &s_cg, sizeof(sdl_cg));
-                if (sdl_cg) sdl_cg(ctx->sdl_gamepad);
-                ctx->sdl_gamepad = NULL;
-            }
-        }
-    }
-
-    if (!ctx->sdl_gamepad) {
-        pfn_SDL_GetGamepads get_gps = NULL;
-        pfn_SDL_OpenGamepad open_gp = NULL;
-        pfn_SDL_free sdl_free = NULL;
-        void *s_gg = dlsym(ctx->sdl_lib, "SDL_GetGamepads");
-        void *s_og = dlsym(ctx->sdl_lib, "SDL_OpenGamepad");
-        void *s_fr = dlsym(ctx->sdl_lib, "SDL_free");
-        memcpy(&get_gps, &s_gg, sizeof(get_gps));
-        memcpy(&open_gp, &s_og, sizeof(open_gp));
-        memcpy(&sdl_free, &s_fr, sizeof(sdl_free));
-        if (get_gps && open_gp) {
-            int cnt = 0;
-            uint32_t *ids = get_gps(&cnt);
-            if (ids) {
-                if (cnt > 0) ctx->sdl_gamepad = open_gp(ids[0]);
-                if (sdl_free) sdl_free(ids);
-            }
-        }
-    }
-
-    if (ctx->sdl_gamepad) {
-        pfn_SDL_GetGamepadButton get_btn = NULL;
-        pfn_SDL_GetGamepadAxis get_ax = NULL;
-        void *s_gb = dlsym(ctx->sdl_lib, "SDL_GetGamepadButton");
-        void *s_ga = dlsym(ctx->sdl_lib, "SDL_GetGamepadAxis");
-        memcpy(&get_btn, &s_gb, sizeof(get_btn));
-        memcpy(&get_ax, &s_ga, sizeof(get_ax));
-        if (get_btn && out_buttons) {
-            /* Map SDL_GamepadButton -> Switch HidNpadButton bits */
-            static const struct { int sdl_b; int sw_bit; } map[] = {
-                {0, 1}, {1, 0}, {2, 3}, {3, 2},   /* A/B/X/Y */
-                {4, 11}, {6, 10}, {7, 4}, {8, 5}, /* Minus/Plus/L3/R3 */
-                {9, 6}, {10, 7},                  /* L/R */
-                {11, 13}, {12, 15}, {13, 12}, {14, 14} /* DPad U/D/L/R */
-            };
-            uint64_t mask = 0;
-            for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
-                if (get_btn(ctx->sdl_gamepad, map[i].sdl_b)) mask |= (1ULL << map[i].sw_bit);
-            }
-            *out_buttons = mask;
-        }
-        if (get_ax) {
-            if (out_lx) *out_lx = (int32_t)get_ax(ctx->sdl_gamepad, 0);
-            if (out_ly) *out_ly = -(int32_t)get_ax(ctx->sdl_gamepad, 1);
-            if (out_rx) *out_rx = (int32_t)get_ax(ctx->sdl_gamepad, 2);
-            if (out_ry) *out_ry = -(int32_t)get_ax(ctx->sdl_gamepad, 3);
-        }
-    }
+    pthread_mutex_lock(&g_edenvk_mtx);
+    int should_quit = edenvk_poll_events_locked(ctx);
+    if (out_buttons) *out_buttons = ctx->last_buttons;
+    if (out_lx) *out_lx = ctx->last_lx;
+    if (out_ly) *out_ly = ctx->last_ly;
+    if (out_rx) *out_rx = ctx->last_rx;
+    if (out_ry) *out_ry = ctx->last_ry;
+    pthread_mutex_unlock(&g_edenvk_mtx);
     return should_quit;
 }
 
 void edenvk_destroy_device(EdenVkContext *ctx) {
     if (!ctx) return;
+    pthread_mutex_lock(&g_edenvk_mtx);
     if (ctx->vk_lib && ctx->instance) {
         VkInstance inst = (VkInstance)ctx->instance;
         volkLoadInstanceOnly(inst);
@@ -701,23 +1051,20 @@ void edenvk_destroy_device(EdenVkContext *ctx) {
         if (vkDestroyInstance) vkDestroyInstance(inst, NULL);
     }
     if (ctx->sdl_lib) {
-        if (ctx->sdl_gamepad) {
-            pfn_SDL_CloseGamepad sdl_cg = NULL;
-            void *s_cg = dlsym(ctx->sdl_lib, "SDL_CloseGamepad");
-            memcpy(&sdl_cg, &s_cg, sizeof(sdl_cg));
-            if (sdl_cg) sdl_cg(ctx->sdl_gamepad);
+        EdenVkSdlSyms *syms = edenvk_ensure_sdl_syms(ctx);
+        if (ctx->sdl_gamepad && syms && syms->close_gamepad) {
+            syms->close_gamepad(ctx->sdl_gamepad);
         }
-        if (ctx->sdl_window) {
-            pfn_SDL_DestroyWindow sdl_dw = NULL;
-            void *s_dw = dlsym(ctx->sdl_lib, "SDL_DestroyWindow");
-            memcpy(&sdl_dw, &s_dw, sizeof(sdl_dw));
-            if (sdl_dw) sdl_dw(ctx->sdl_window);
+        if (ctx->sdl_window && syms && syms->destroy_window) {
+            syms->destroy_window(ctx->sdl_window);
         }
-        pfn_SDL_Quit sdl_quit = NULL;
-        void *s_q = dlsym(ctx->sdl_lib, "SDL_Quit");
-        memcpy(&sdl_quit, &s_q, sizeof(sdl_quit));
-        if (sdl_quit) sdl_quit();
+        if (syms && syms->quit) {
+            syms->quit();
+        }
+        free(ctx->sdl_syms);
+        ctx->sdl_syms = NULL;
         dlclose(ctx->sdl_lib);
     }
     memset(ctx, 0, sizeof(*ctx));
+    pthread_mutex_unlock(&g_edenvk_mtx);
 }
