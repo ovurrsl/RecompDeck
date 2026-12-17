@@ -746,12 +746,19 @@ int edenvk_poll_events_and_gamepad(
 
     int should_quit = 0;
     if (poll_ev) {
-        uint8_t ev[128];
-        memset(ev, 0, sizeof(ev));
-        while (poll_ev(ev)) {
+        union { uint64_t align[16]; uint8_t bytes[128]; } ev;
+        memset(&ev, 0, sizeof(ev));
+        while (poll_ev(ev.bytes)) {
             uint32_t ev_type = 0;
-            memcpy(&ev_type, ev, 4);
+            memcpy(&ev_type, ev.bytes, 4);
             if (ev_type == 0x100u) should_quit = 1; /* SDL_EVENT_QUIT */
+            if (ev_type == 0x651u && ctx->sdl_gamepad) { /* SDL_EVENT_GAMEPAD_REMOVED */
+                pfn_SDL_CloseGamepad sdl_cg = NULL;
+                void *s_cg = dlsym(ctx->sdl_lib, "SDL_CloseGamepad");
+                memcpy(&sdl_cg, &s_cg, sizeof(sdl_cg));
+                if (sdl_cg) sdl_cg(ctx->sdl_gamepad);
+                ctx->sdl_gamepad = NULL;
+            }
         }
     }
 
