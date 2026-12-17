@@ -3,7 +3,7 @@
 #include "../deck_hw/deck_input.h"
 #include <string.h>
 
-/* Media CMIF services (hid, vi, nvdrv, audout, audren). */
+/* Media CMIF services (hid, audout, audren). */
 int hle_svc_media_dispatch(HleCmifCtx *ctx) {
     uint32_t handle = ctx->handle;
     uint32_t cmd_id = ctx->cmd_id;
@@ -16,58 +16,6 @@ int hle_svc_media_dispatch(HleCmifCtx *ctx) {
 
     if (handle == HLE_HANDLE_HID_SHM) {
         if (cmd_id == 0u) *ctx->out_copy_handle = HLE_HANDLE_HID_SHM;
-        return 1;
-    }
-
-    if (handle == HLE_HANDLE_VI) {
-        if (cmd_id == 0u) *ctx->out_handle = HLE_HANDLE_VI_DISPLAY;
-        return 1;
-    }
-
-    if (handle == HLE_HANDLE_VI_DISPLAY) {
-        if (cmd_id >= 100u && cmd_id <= 103u) {
-            *ctx->out_handle = HLE_HANDLE_VI_DISPLAY;
-        } else if (cmd_id == 1010u || cmd_id == 2020u || cmd_id == 2030u) {
-            uint64_t id_val = 1ULL; /* display_id=1 / layer_id=1 */
-            memcpy(payload, &id_val, 8);
-            *ctx->payload_sz = 8u;
-        } else if (cmd_id == 2031u) {
-            int32_t prc = hle_internal_gpu_present(0u);
-            memcpy(payload, &prc, 4);
-            *ctx->payload_sz = 4u;
-        } else if (cmd_id == 5202u) {
-            *ctx->out_copy_handle = HLE_HANDLE_VI_VSYNC_EVENT;
-        }
-        return 1;
-    }
-
-    if (handle == HLE_HANDLE_NVDRV) {
-        uint8_t *gb = hle_internal_guest_base();
-        if (cmd_id == 0u) {
-            uint32_t fd = 1u;
-            memcpy(payload, &fd, 4);
-            *ctx->payload_sz = 4u;
-        } else if (cmd_id == 1u && ctx->off + 32u <= ctx->tls_len) {
-            uint64_t pb_va = 0, pb_sz = 0;
-            memcpy(&pb_va, ctx->tls_buf + ctx->off + 16u, 8);
-            memcpy(&pb_sz, ctx->tls_buf + ctx->off + 24u, 8);
-            int32_t grc = -1;
-            if (pb_sz > 0 && pb_sz <= (1ULL << 20) && (pb_sz & 3ULL) == 0 &&
-                hle_internal_guest_range_ok(pb_va, pb_sz)) {
-                grc = hle_internal_gpu_submit(gb + pb_va, (size_t)pb_sz);
-            }
-            memcpy(payload, &grc, 4);
-            *ctx->payload_sz = 4u;
-        } else if (cmd_id == 2u || cmd_id == 3u || cmd_id == 8u) {
-            int32_t z = 0;
-            memcpy(payload, &z, 4);
-            *ctx->payload_sz = 4u;
-        } else if (cmd_id == 4u) {
-            int32_t z = 0;
-            memcpy(payload, &z, 4);
-            *ctx->payload_sz = 4u;
-            *ctx->out_copy_handle = HLE_HANDLE_VI_VSYNC_EVENT;
-        }
         return 1;
     }
 

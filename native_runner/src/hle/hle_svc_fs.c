@@ -105,6 +105,21 @@ int hle_svc_fs_dispatch(HleCmifCtx *ctx) {
             pthread_mutex_lock(&g_fs_mtx);
             memcpy(g_fs_active_relpath, relpath, sizeof(g_fs_active_relpath));
             pthread_mutex_unlock(&g_fs_mtx);
+        } else if (cmd_id == 0u && ctx->nb > 0u && ctx->off + 32u <= ctx->tls_len) {
+            uint64_t foff = 0, fsz = 0;
+            memcpy(&foff, ctx->tls_buf + ctx->off + 16u, 8);
+            memcpy(&fsz, ctx->tls_buf + ctx->off + 24u, 8);
+            const HleIpcBuf *ob = &ctx->b_bufs[0];
+            uint64_t max_len = (fsz < ob->size) ? fsz : ob->size;
+            char relpath[sizeof(g_fs_active_relpath)];
+            pthread_mutex_lock(&g_fs_mtx);
+            memcpy(relpath, g_fs_active_relpath, sizeof(relpath));
+            pthread_mutex_unlock(&g_fs_mtx);
+            if (max_len > 0ULL && max_len < (1ULL << 26) &&
+                hle_internal_guest_range_ok(ob->addr, max_len)) {
+                (void)hle_fs_read_file(relpath, gb + ob->addr, foff, (size_t)max_len);
+            }
+            *ctx->out_result = 0u;
         } else if (cmd_id == 0u && ctx->off + 40u <= ctx->tls_len) {
             uint64_t foff = 0, fsz = 0, dst_va = 0;
             memcpy(&foff, ctx->tls_buf + ctx->off + 16u, 8);
