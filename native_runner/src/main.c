@@ -7,6 +7,7 @@
 #include "../deck_hw/swkbd_osk.h"
 #include "../gpu_edenvk/gpu_edenvk.h"
 #include "../gpu_edenvk/edenvk_vma_sirit.h"
+#include "../gpu_edenvk/edenvk_maxwell_recomp.h"
 #include "atomic_save.h"
 #include "blackbox_shm.h"
 #include "dual_unwinder.h"
@@ -323,6 +324,7 @@ int main(int argc, char **argv) {
     const char *patches_path = NULL;
     int present_test = 0;
     int gpu_compute_test = 0;
+    int gpu_maxwell_test = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--run") == 0 && i + 1 < argc) {
@@ -335,15 +337,18 @@ int main(int argc, char **argv) {
             present_test = 1;
         } else if (strcmp(argv[i], "--gpu-compute-test") == 0) {
             gpu_compute_test = 1;
+        } else if (strcmp(argv[i], "--gpu-maxwell-test") == 0) {
+            gpu_maxwell_test = 1;
         }
     }
 
-    if (gpu_compute_test) {
+    if (gpu_compute_test || gpu_maxwell_test) {
         EdenVkContext vctx;
         if (edenvk_init_device(&vctx) != 0) {
             return 1;
         }
-        int grc = edenvk_run_vma_sirit_compute_selftest(&vctx);
+        int grc = gpu_maxwell_test ? edenvk_run_maxwell_recomp_selftest(&vctx)
+                                   : edenvk_run_vma_sirit_compute_selftest(&vctx);
         edenvk_destroy_device(&vctx);
         return grc == 0 ? 0 : 1;
     }

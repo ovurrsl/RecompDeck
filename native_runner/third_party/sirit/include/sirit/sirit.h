@@ -55,6 +55,7 @@ public:
 
     /// Patches deferred phi nodes calling the passed function on each phi argument
     void PatchDeferredPhi(const std::function<Id(std::size_t index)>& func);
+    void PatchDeferredPhi(const std::function<std::pair<Id, Id>(std::size_t index, Id parent)>& func);
 
     /// Adds a SPIR-V extension.
     void AddExtension(std::string extension_name);
@@ -1163,6 +1164,10 @@ public:
     // Result is the Value of the invocation identified by the id Id to all active invocations in
     // the group.
     Id OpGroupNonUniformBroadcast(Id result_type, Id scope, Id value, Id id);
+
+    /// Result is the Value of the invocation identified by the id Index to all active invocations in
+    /// the quad.
+    Id OpGroupNonUniformQuadBroadcast(Id result_type, Id scope, Id value, Id index);
 
     // Result is the Value of the invocation identified by the id Id.
     Id OpGroupNonUniformShuffle(Id result_type, Id scope, Id value, Id id);

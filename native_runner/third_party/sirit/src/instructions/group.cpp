@@ -42,6 +42,12 @@ Id Module::OpGroupNonUniformBroadcast(Id result_type, Id scope, Id value, Id id)
                  << id << EndOp{};
 }
 
+Id Module::OpGroupNonUniformQuadBroadcast(Id result_type, Id scope, Id value, Id index) {
+    code->Reserve(6);
+    return *code << OpId{spv::Op::OpGroupNonUniformQuadBroadcast, result_type} << scope
+                 << value << index << EndOp{};
+}
+
 Id Module::OpGroupNonUniformShuffle(Id result_type, Id scope, Id value, Id id) {
     code->Reserve(6);
     return *code << OpId{spv::Op::OpGroupNonUniformShuffle, result_type} << scope << value << id
