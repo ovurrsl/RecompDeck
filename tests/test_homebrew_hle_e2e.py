@@ -152,7 +152,7 @@ static inline u64 svc_map_shmem(u32 handle, u64 addr, u64 size) {
     register u64 x0 __asm__("x0") = (u64)handle;
     register u64 x1 __asm__("x1") = addr;
     register u64 x2 __asm__("x2") = size;
-    __asm__ volatile("svc #0x15" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+    __asm__ volatile("svc #0x13" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
     return x0;
 }
 

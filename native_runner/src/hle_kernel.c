@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #define HLE_MAX_THREADS            60
-#define HLE_MAX_EVENTS             32
+#define HLE_MAX_EVENTS             64
 #define HLE_MAX_DOMAIN_SESSIONS    32
 #define HLE_MAX_DOMAIN_OBJECTS     128
 #define HLE_RESULT_TIMED_OUT       0xEA01ULL
@@ -30,6 +30,7 @@
 typedef struct {
     int active;
     uint32_t handle;
+    uint32_t peer_handle;
     int signaled;
 } HleEventSlot;
 
@@ -79,6 +80,8 @@ static uint64_t g_hle_arena_size = 0;
 static uint8_t g_hid_shmem_fallback[HLE_HID_SHMEM_SIZE];
 static uint64_t g_heap_size = 0;
 static uint32_t g_next_thread_handle = 0x2001u;
+static uint32_t g_next_tmem_handle = 0x3001u;
+static uint32_t g_next_dyn_event_handle = 0x4001u;
 static int32_t g_main_thread_prio = 44;
 static uint64_t g_alias_gen = 1ULL;
 
@@ -208,6 +211,7 @@ void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     pthread_once(&g_sync_once, hle_sync_init_once);
     hle_threads_shutdown();
     hle_fs_reset_state();
+    hle_mem_reset(guest_base, guest_arena_size);
 
     pthread_mutex_lock(&g_arb_mtx);
     g_mtx_wait_head = NULL;
@@ -221,6 +225,8 @@ void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     g_hle_arena_size = guest_arena_size;
     g_heap_size = 0;
     g_next_thread_handle = 0x2001u;
+    g_next_tmem_handle = 0x3001u;
+    g_next_dyn_event_handle = 0x4001u;
     g_main_thread_prio = 44;
     g_alias_gen = 1ULL;
     memset(g_mapped_aliases, 0, sizeof(g_mapped_aliases));
@@ -264,21 +270,25 @@ __attribute__((weak)) extern const size_t GUEST_WINDOWS_COUNT;
    without proving the whole range lies inside a mapped window.  The arena
    reservation alone is NOT enough: most of it is PROT_NONE, so a stray
    offset like a size argument (0x1FE000) would segfault the host. */
-static int hle_guest_range_ok(uint64_t addr, uint64_t len) {
-    if (g_hle_guest_base == NULL || g_hle_arena_size == 0) return 0;
-    if (addr > g_hle_arena_size || len > g_hle_arena_size - addr) return 0;
-    if (len == 0) return 1;
+int hle_internal_is_static_window(uint64_t addr, uint64_t len) {
     if ((const void *)GUEST_WINDOWS != NULL && &GUEST_WINDOWS_COUNT != NULL) {
         for (size_t i = 0; i < GUEST_WINDOWS_COUNT; i++) {
             uint64_t wb = GUEST_WINDOWS[i].base, ws = GUEST_WINDOWS[i].size;
             if (addr >= wb) {
                 uint64_t off = addr - wb;
-                if (off < ws && len <= ws - off) return 1;
+                if (off <= ws && len <= ws - off) return 1;
             }
         }
-        return 0;
     }
-    return 0; /* fail closed: no window table linked — never deref PROT_NONE arena */
+    return 0;
+}
+
+static int hle_guest_range_ok(uint64_t addr, uint64_t len) {
+    if (g_hle_guest_base == NULL || g_hle_arena_size == 0) return 0;
+    if (addr > g_hle_arena_size || len > g_hle_arena_size - addr) return 0;
+    if (len == 0) return 1;
+    if (hle_internal_is_static_window(addr, len)) return 1;
+    return hle_mem_is_mapped(addr, len);
 }
 
 int hle_is_guest_range_mapped(uint64_t addr, uint64_t len) {
@@ -341,6 +351,13 @@ void hle_hid_write_buttons(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx,
     memcpy(state + 36, &reserved, 4);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     memcpy(state + 0, &sampling, 8);
+    {
+        uint64_t mapped_va = hle_mem_get_hid_mapped_va();
+        if (mapped_va != 0ULL && mapped_va != HLE_GUEST_HID_BASE &&
+            hle_guest_range_ok(mapped_va, HLE_HID_SHMEM_SIZE)) {
+            memcpy(g_hle_guest_base + mapped_va, shmem, HLE_HID_SHMEM_SIZE);
+        }
+    }
 }
 
 uint32_t hle_service_lookup(const char *name) {
@@ -1018,6 +1035,10 @@ static void hle_event_signal(uint32_t handle) {
     HleEventSlot *ev = hle_find_event_slot_locked(handle);
     if (ev) {
         ev->signaled = 1;
+        if (ev->peer_handle) {
+            HleEventSlot *pev = hle_find_event_slot_locked(ev->peer_handle);
+            if (pev) pev->signaled = 1;
+        }
         pthread_cond_broadcast(&g_wait_cv);
     }
     pthread_mutex_unlock(&g_sched_mtx);
@@ -1028,6 +1049,10 @@ static void hle_event_clear(uint32_t handle) {
     HleEventSlot *ev = hle_find_event_slot_locked(handle);
     if (ev) {
         ev->signaled = 0;
+        if (ev->peer_handle) {
+            HleEventSlot *pev = hle_find_event_slot_locked(ev->peer_handle);
+            if (pev) pev->signaled = 0;
+        }
     }
     pthread_mutex_unlock(&g_sched_mtx);
 }
@@ -1224,17 +1249,28 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                     state = 0x00u;
                     perm = 0x00u;
                 }
-            } else if ((const void *)GUEST_WINDOWS != NULL && &GUEST_WINDOWS_COUNT != NULL) {
+            } else {
                 int found = 0;
                 uint64_t next = 0;
-                for (size_t wi = 0; wi < GUEST_WINDOWS_COUNT; wi++) {
-                    uint64_t wb = GUEST_WINDOWS[wi].base, ws = GUEST_WINDOWS[wi].size;
-                    if (addr >= wb && addr - wb < ws) { size = ws - (addr - wb); found = 1; break; }
-                    if (wb > addr && (next == 0 || wb < next)) next = wb;
+                if ((const void *)GUEST_WINDOWS != NULL && &GUEST_WINDOWS_COUNT != NULL) {
+                    for (size_t wi = 0; wi < GUEST_WINDOWS_COUNT; wi++) {
+                        uint64_t wb = GUEST_WINDOWS[wi].base, ws = GUEST_WINDOWS[wi].size;
+                        if (addr >= wb && addr - wb < ws) { size = ws - (addr - wb); found = 1; break; }
+                        if (wb > addr && (next == 0 || wb < next)) next = wb;
+                    }
                 }
-                if (!found) { /* PROT_NONE gap: Free region up to the next window */
-                    state = 0x00; perm = 0x00;
-                    size = next ? (next - addr) : 0x10000;
+                if (!found) {
+                    uint64_t dyn_sz = 0, dyn_next = 0;
+                    uint32_t dyn_st = 0, dyn_perm = 0;
+                    if (hle_mem_query(addr, &dyn_sz, &dyn_st, &dyn_perm, &dyn_next)) {
+                        size = dyn_sz;
+                        state = dyn_st;
+                        perm = dyn_perm;
+                    } else {
+                        if (dyn_next > addr && (next == 0 || dyn_next < next)) next = dyn_next;
+                        state = 0x00; perm = 0x00;
+                        size = next ? (next - addr) : 0x10000;
+                    }
                 }
             }
             if (x[0] && hle_guest_range_ok(x[0], 40)) {
@@ -1677,51 +1713,37 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             hle_event_clear((uint32_t)x[0]);
             x[0] = 0;
             return 0;
-        case HLE_SVC_GET_CUR_PROC:
-            x[0] = 0;
-            x[1] = HLE_HANDLE_PROCESS;
-            return 0;
         case HLE_SVC_MAP_SHARED_MEMORY: {
-            /* svcMapSharedMemory(handle=x0, addr=x1, size=x2, perm=x3): populate TimeSharedMemory layout when mapped in-bounds. */
-            uint32_t shm_h = (uint32_t)x[0];
-            uint64_t dst_va = x[1];
-            uint64_t shm_sz = x[2];
+            uint64_t rc = hle_mem_map_shared((uint32_t)x[0], x[1], x[2], (uint32_t)x[3]);
             if (g_ipc_trace) {
-                fprintf(stderr, "[IPC] svcMapSharedMemory(h=0x%x, addr=0x%llx, size=0x%llx)\n",
-                        shm_h, (unsigned long long)dst_va, (unsigned long long)shm_sz);
+                fprintf(stderr, "[IPC] svcMapSharedMemory(h=0x%x, addr=0x%llx, size=0x%llx) -> 0x%llx\n",
+                        (uint32_t)x[0], (unsigned long long)x[1], (unsigned long long)x[2],
+                        (unsigned long long)rc);
             }
-            if (shm_h == HLE_HANDLE_TIME_SHM) {
-                if (shm_sz < 0x1000ULL || !hle_guest_range_ok(dst_va, 0x1000ULL)) {
-                    x[0] = HLE_RESULT_INVALID_ADDR;
-                    return HLE_RESULT_INVALID_ADDR;
-                }
-                uint8_t *shm = g_hle_guest_base + dst_va;
-                memset(shm, 0, 0x1000u);
-                uint64_t steady_ns = 3600ULL * 1000000000ULL;
-                time_t t = time(NULL);
-                int64_t now = (t < 0) ? 1700000000LL : (int64_t)t;
-                int64_t offset = now - 3600LL;
-                int64_t tp = 3600LL;
-                /* 0x008: SteadyClockContext */
-                memcpy(shm + 0x008u, &steady_ns, 8);
-                memcpy(shm + 0x010u, g_time_source_uuid, 16);
-                /* 0x040: Local SystemClockContext */
-                memcpy(shm + 0x040u, &offset, 8);
-                memcpy(shm + 0x048u, &tp, 8);
-                memcpy(shm + 0x050u, g_time_source_uuid, 16);
-                /* 0x088: Network SystemClockContext */
-                memcpy(shm + 0x088u, &offset, 8);
-                memcpy(shm + 0x090u, &tp, 8);
-                memcpy(shm + 0x098u, g_time_source_uuid, 16);
-                /* 0x0D8: ContinuousAdjustmentTimePoint (mult=1, div_log2=0) */
-                int64_t mult = 1LL, div_log2 = 0LL;
-                memcpy(shm + 0x0E0u, &mult, 8);
-                memcpy(shm + 0x0E8u, &div_log2, 8);
-                memcpy(shm + 0x0F0u, &offset, 8);
-                memcpy(shm + 0x0F8u, &tp, 8);
-                memcpy(shm + 0x100u, g_time_source_uuid, 16);
+            x[0] = rc;
+            return rc;
+        }
+        case HLE_SVC_UNMAP_SHARED_MEMORY: {
+            uint64_t rc = hle_mem_unmap_shared((uint32_t)x[0], x[1], x[2]);
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcUnmapSharedMemory(h=0x%x, addr=0x%llx, size=0x%llx) -> 0x%llx\n",
+                        (uint32_t)x[0], (unsigned long long)x[1], (unsigned long long)x[2],
+                        (unsigned long long)rc);
             }
+            x[0] = rc;
+            return rc;
+        }
+        case HLE_SVC_CREATE_TRANSFER_MEMORY: {
+            uint64_t addr = x[1], sz = x[2];
+            if (sz == 0 || (addr & 0xFFFULL) != 0 || (sz & 0xFFFULL) != 0) {
+                x[0] = HLE_RESULT_INVALID_ADDR;
+                return HLE_RESULT_INVALID_ADDR;
+            }
+            pthread_mutex_lock(&g_sched_mtx);
+            uint32_t th = g_next_tmem_handle++;
+            pthread_mutex_unlock(&g_sched_mtx);
             x[0] = 0;
+            x[1] = th;
             return 0;
         }
         case HLE_SVC_CLOSE_HANDLE: {
@@ -1739,6 +1761,16 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                     slot->joined = 1;
                     slot->handle = 0;
                     do_join = 1;
+                }
+            }
+            if (h >= 0x4001u) {
+                HleEventSlot *ev = hle_find_event_slot_locked(h);
+                if (ev) {
+                    if (ev->peer_handle) {
+                        HleEventSlot *pev = hle_find_event_slot_locked(ev->peer_handle);
+                        if (pev) pev->peer_handle = 0u;
+                    }
+                    memset(ev, 0, sizeof(*ev));
                 }
             }
             pthread_mutex_unlock(&g_sched_mtx);
@@ -1869,6 +1901,12 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             x[0] = 0;
             return 0;
         }
+        case HLE_SVC_GET_SYSTEM_TICK: {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            x[0] = (uint64_t)ts.tv_sec * 19200000ULL + (uint64_t)ts.tv_nsec * 192ULL / 10000ULL;
+            return x[0];
+        }
         case HLE_SVC_CONNECT_NAMED_PORT: {
             /* Real Horizon ABI passes name pointer in x1 (out_handle in x0); fall back to x0 for legacy tests. */
             uint32_t handle = HLE_HANDLE_SM; /* fallback: service manager itself */
@@ -1901,6 +1939,22 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             x[0] = 0;
             return 0;
         }
+        case HLE_SVC_SEND_SYNC_REQUEST_USER_BUF: {
+            uint64_t buf_va = x[0];
+            uint64_t buf_sz = x[1];
+            uint32_t sess_h = (uint32_t)x[2];
+            if (buf_sz < 16ULL || buf_sz > 0x10000ULL || !hle_guest_range_ok(buf_va, buf_sz)) {
+                x[0] = HLE_RESULT_INVALID_ADDR;
+                return HLE_RESULT_INVALID_ADDR;
+            }
+            (void)hle_ipc_handle_cmif(sess_h, g_hle_guest_base + buf_va, (size_t)buf_sz);
+            x[0] = 0;
+            return 0;
+        }
+        case HLE_SVC_GET_PROCESS_ID:
+            x[0] = 0;
+            x[1] = 0x50ULL;
+            return 0;
         case HLE_SVC_GET_THREAD_ID:
             if (x[1] == 0xFFFF8000ULL || x[1] == 0ULL) {
                 x[1] = g_cur_thread_slot ? (uint64_t)g_cur_thread_slot->thread_id : 1ULL;
@@ -1974,7 +2028,53 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                 case 21ULL: value = 4ULL * 1024ULL * 1024ULL * 1024ULL; break; /* TotalNonSystemMemorySize */
                 case 22ULL: value = heap_sz; break; /* UsedNonSystemMemorySize */
                 case 23ULL: value = 1ULL; break; /* IsApplication */
-                default:    value = 0ULL; break;
+                case HLE_SVC_FLUSH_ENTIRE_DATA_CACHE:
+        case HLE_SVC_FLUSH_DATA_CACHE:
+        case HLE_SVC_SYNCHRONIZE_PREEMPTION_STATE:
+            x[0] = 0;
+            return 0;
+        case HLE_SVC_MAP_PHYSICAL_MEMORY: {
+            uint64_t rc = hle_mem_map_physical(x[0], x[1]);
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcMapPhysicalMemory(addr=0x%llx, size=0x%llx) -> 0x%llx\n",
+                        (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)rc);
+            }
+            x[0] = rc;
+            return rc;
+        }
+        case HLE_SVC_UNMAP_PHYSICAL_MEMORY: {
+            uint64_t rc = hle_mem_unmap_physical(x[0], x[1]);
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcUnmapPhysicalMemory(addr=0x%llx, size=0x%llx) -> 0x%llx\n",
+                        (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)rc);
+            }
+            x[0] = rc;
+            return rc;
+        }
+        case HLE_SVC_CREATE_EVENT: {
+            pthread_mutex_lock(&g_sched_mtx);
+            uint32_t wh = g_next_dyn_event_handle++;
+            uint32_t rh = g_next_dyn_event_handle++;
+            hle_event_register_locked(wh, 0);
+            hle_event_register_locked(rh, 0);
+            HleEventSlot *wev = hle_find_event_slot_locked(wh);
+            HleEventSlot *rev = hle_find_event_slot_locked(rh);
+            if (!wev || !rev) {
+                if (wev) memset(wev, 0, sizeof(*wev));
+                if (rev) memset(rev, 0, sizeof(*rev));
+                pthread_mutex_unlock(&g_sched_mtx);
+                x[0] = HLE_RESULT_OUT_OF_RESOURCE;
+                return HLE_RESULT_OUT_OF_RESOURCE;
+            }
+            wev->peer_handle = rh;
+            rev->peer_handle = wh;
+            pthread_mutex_unlock(&g_sched_mtx);
+            x[0] = 0;
+            x[1] = wh;
+            x[2] = rh;
+            return 0;
+        }
+        default:    value = 0ULL; break;
             }
             if (g_ipc_trace) {
                 fprintf(stderr, "[IPC] svcGetInfo(id=%llu, handle=0x%llx, sub=%llu) -> 0x%llx\n",
@@ -1983,6 +2083,52 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             }
             x[0] = 0;
             x[1] = value;
+            return 0;
+        }
+        case HLE_SVC_FLUSH_ENTIRE_DATA_CACHE:
+        case HLE_SVC_FLUSH_DATA_CACHE:
+        case HLE_SVC_SYNCHRONIZE_PREEMPTION_STATE:
+            x[0] = 0;
+            return 0;
+        case HLE_SVC_MAP_PHYSICAL_MEMORY: {
+            uint64_t rc = hle_mem_map_physical(x[0], x[1]);
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcMapPhysicalMemory(addr=0x%llx, size=0x%llx) -> 0x%llx\n",
+                        (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)rc);
+            }
+            x[0] = rc;
+            return rc;
+        }
+        case HLE_SVC_UNMAP_PHYSICAL_MEMORY: {
+            uint64_t rc = hle_mem_unmap_physical(x[0], x[1]);
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcUnmapPhysicalMemory(addr=0x%llx, size=0x%llx) -> 0x%llx\n",
+                        (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)rc);
+            }
+            x[0] = rc;
+            return rc;
+        }
+        case HLE_SVC_CREATE_EVENT: {
+            pthread_mutex_lock(&g_sched_mtx);
+            uint32_t wh = g_next_dyn_event_handle++;
+            uint32_t rh = g_next_dyn_event_handle++;
+            hle_event_register_locked(wh, 0);
+            hle_event_register_locked(rh, 0);
+            HleEventSlot *wev = hle_find_event_slot_locked(wh);
+            HleEventSlot *rev = hle_find_event_slot_locked(rh);
+            if (!wev || !rev) {
+                if (wev) memset(wev, 0, sizeof(*wev));
+                if (rev) memset(rev, 0, sizeof(*rev));
+                pthread_mutex_unlock(&g_sched_mtx);
+                x[0] = HLE_RESULT_OUT_OF_RESOURCE;
+                return HLE_RESULT_OUT_OF_RESOURCE;
+            }
+            wev->peer_handle = rh;
+            rev->peer_handle = wh;
+            pthread_mutex_unlock(&g_sched_mtx);
+            x[0] = 0;
+            x[1] = wh;
+            x[2] = rh;
             return 0;
         }
         default:

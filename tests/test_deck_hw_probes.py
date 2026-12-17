@@ -157,6 +157,7 @@ int main(void) {
                 str(RUNNER_DIR / "third_party" / "volk" / "volk.c"),
                 str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
                 str(RUNNER_DIR / "src" / "hle_kernel.c"),
+                str(RUNNER_DIR / "src" / "hle" / "hle_mem.c"),
                 str(RUNNER_DIR / "src" / "hle" / "hle_svc_am.c"),
                 str(RUNNER_DIR / "src" / "hle" / "hle_svc_fs.c"),
                 str(RUNNER_DIR / "src" / "hle" / "hle_svc_sys.c"),

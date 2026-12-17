@@ -16,6 +16,7 @@ SRCS := \
 	src/nvdec_vaapi.c \
 	src/uma_memory.c \
 	src/hle_kernel.c \
+	src/hle/hle_mem.c \
 	src/hle/hle_svc_am.c \
 	src/hle/hle_svc_fs.c \
 	src/hle/hle_svc_sys.c \
