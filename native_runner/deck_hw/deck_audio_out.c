@@ -28,6 +28,11 @@ static bool g_rb_ready = false;
 static bool g_dev_ready = false;
 static bool g_init_failed = false;
 static uint64_t g_frames_played = 0ULL;
+static uint64_t g_underrun_events = 0ULL;
+static uint64_t g_underrun_frames = 0ULL;
+static uint64_t g_last_logged_underrun_events = 0ULL;
+static uint64_t g_last_underrun_log_ms = 0ULL;
+static uint32_t g_audio_active = 0u;
 static uint32_t g_latency_ms = 15u;
 static uint32_t g_active_latency_ms = 15u;
 static char g_backend_name[64] = "none";
@@ -67,6 +72,10 @@ static void audio_data_callback(ma_device *dev, void *pOutput, const void *pInpu
     } else {
         total_played = __atomic_load_n(&g_frames_played, __ATOMIC_RELAXED);
     }
+    if (remaining > 0u && __atomic_load_n(&g_audio_active, __ATOMIC_RELAXED) != 0u) {
+        __atomic_add_fetch(&g_underrun_events, 1ULL, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_underrun_frames, (uint64_t)remaining, __ATOMIC_RELAXED);
+    }
 
     pthread_mutex_lock(&g_cb_mtx);
     deck_audio_progress_cb_t cb = g_progress_cb;
@@ -75,6 +84,14 @@ static void audio_data_callback(ma_device *dev, void *pOutput, const void *pInpu
     if (cb != NULL) {
         cb(total_played, user);
     }
+}
+
+static uint64_t audio_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ULL;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
 #ifndef _WIN32
@@ -90,14 +107,6 @@ static void probe_runtime_dir_for_pulse(void) {
     if (access(pulse_sock, F_OK) == 0) {
         setenv("XDG_RUNTIME_DIR", runtime_dir, 0);
     }
-}
-
-static uint64_t audio_monotonic_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0ULL;
-    }
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
 /* Bound PulseAudio connection probe to ~250ms so a hung pipewire-pulse daemon
@@ -273,6 +282,11 @@ static bool ensure_audio_init_locked(void) {
     snprintf(g_backend_name, sizeof(g_backend_name), "%s", bname ? bname : "unknown");
 
     __atomic_store_n(&g_frames_played, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_underrun_events, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_underrun_frames, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_audio_active, 0u, __ATOMIC_RELAXED);
+    g_last_logged_underrun_events = 0ULL;
+    g_last_underrun_log_ms = 0ULL;
     return true;
 }
 
@@ -343,6 +357,24 @@ size_t deck_audio_backend_submit(const int16_t *pcm, size_t frames) {
         ma_pcm_rb_commit_write(&g_rb, chunk);
         written += (size_t)chunk;
     }
+    if (written > 0u) {
+        __atomic_store_n(&g_audio_active, 1u, __ATOMIC_RELAXED);
+    }
+    uint64_t ur_ev = __atomic_load_n(&g_underrun_events, __ATOMIC_RELAXED);
+    if (ur_ev > g_last_logged_underrun_events) {
+        uint64_t now_ms = audio_monotonic_ms();
+        if (g_last_underrun_log_ms == 0ULL || (now_ms - g_last_underrun_log_ms) >= 5000ULL ||
+            (ur_ev - g_last_logged_underrun_events) >= 200ULL) {
+            uint64_t ur_fr = __atomic_load_n(&g_underrun_frames, __ATOMIC_RELAXED);
+            uint64_t played = __atomic_load_n(&g_frames_played, __ATOMIC_RELAXED);
+            fprintf(stderr,
+                    "[deck-audio] ringbuffer underrun: events=%llu frames=%llu played=%llu\n",
+                    (unsigned long long)ur_ev, (unsigned long long)ur_fr,
+                    (unsigned long long)played);
+            g_last_logged_underrun_events = ur_ev;
+            g_last_underrun_log_ms = now_ms;
+        }
+    }
     pthread_mutex_unlock(&g_audio_mtx);
     return written;
 }
@@ -386,6 +418,10 @@ size_t deck_audio_out_submit_channels(const int16_t *pcm, size_t frames, uint32_
 
 void deck_audio_out_shutdown(void) {
     pthread_mutex_lock(&g_audio_mtx);
+    uint64_t ur_ev = __atomic_load_n(&g_underrun_events, __ATOMIC_RELAXED);
+    uint64_t ur_fr = __atomic_load_n(&g_underrun_frames, __ATOMIC_RELAXED);
+    uint64_t played = __atomic_load_n(&g_frames_played, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_audio_active, 0u, __ATOMIC_RELAXED);
     if (g_dev_ready) {
         if (ma_device_is_started(&g_dev)) {
             (void)ma_device_stop(&g_dev);
@@ -403,11 +439,25 @@ void deck_audio_out_shutdown(void) {
     }
     g_init_failed = false;
     snprintf(g_backend_name, sizeof(g_backend_name), "none");
+    if (ur_ev > 0ULL) {
+        fprintf(stderr,
+                "[deck-audio] shutdown summary: underrun_events=%llu underrun_frames=%llu played=%llu\n",
+                (unsigned long long)ur_ev, (unsigned long long)ur_fr,
+                (unsigned long long)played);
+    }
     pthread_mutex_unlock(&g_audio_mtx);
 }
 
 uint64_t deck_audio_out_frames_played(void) {
     return __atomic_load_n(&g_frames_played, __ATOMIC_RELAXED);
+}
+
+uint64_t deck_audio_out_underrun_events(void) {
+    return __atomic_load_n(&g_underrun_events, __ATOMIC_RELAXED);
+}
+
+uint64_t deck_audio_out_underrun_frames(void) {
+    return __atomic_load_n(&g_underrun_frames, __ATOMIC_RELAXED);
 }
 
 const char *deck_audio_out_backend_name(void) {

@@ -4,7 +4,11 @@ OBJ_DIR := build_obj
 CFLAGS := -std=c99 -O3 -Wall -Wextra -Werror -fPIC -pthread -Iinclude -Ideck_hw -Igpu_edenvk -Isrc -isystem third_party -DVK_NO_PROTOTYPES
 THIRD_PARTY_CFLAGS := -std=c99 -O3 -fPIC -Ithird_party -DVK_NO_PROTOTYPES
 CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -fPIC -pthread -Iinclude -Ideck_hw -Igpu_edenvk -Isrc -isystem third_party -isystem third_party/vma -isystem third_party/sirit/include -isystem third_party/sirit/externals/SPIRV-Headers/include -isystem third_party/eden_common -isystem third_party/fmt -isystem third_party/boost -DFMT_HEADER_ONLY -DVK_NO_PROTOTYPES
-THIRD_PARTY_CXXFLAGS := -std=c++20 -O3 -fPIC -fbracket-depth=1024 -DFMT_HEADER_ONLY -Ithird_party/sirit/include -Ithird_party/sirit/src -Ithird_party/sirit/externals/SPIRV-Headers/include -isystem third_party/eden_common -isystem third_party/fmt -isystem third_party/boost -Ithird_party
+THIRD_PARTY_CXXFLAGS := -std=c++20 -O3 -fPIC -DFMT_HEADER_ONLY -Ithird_party/sirit/include -Ithird_party/sirit/src -Ithird_party/sirit/externals/SPIRV-Headers/include -isystem third_party/eden_common -isystem third_party/fmt -isystem third_party/boost -Ithird_party
+# -fbracket-depth is clang-only; GCC rejects it.
+ifneq (,$(findstring clang,$(shell $(CXX) --version 2>/dev/null)))
+THIRD_PARTY_CXXFLAGS += -fbracket-depth=1024
+endif
 LDFLAGS := -Wl,-s -ldl -pthread -lm
 
 SRCS := \

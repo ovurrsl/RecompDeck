@@ -18,6 +18,8 @@ size_t deck_audio_out_submit_channels(const int16_t *pcm, size_t frames, uint32_
 void deck_audio_out_downmix_51_to_stereo(const int16_t *src_6ch, int16_t *dst_2ch, size_t frames);
 void deck_audio_out_shutdown(void);
 uint64_t deck_audio_out_frames_played(void);
+uint64_t deck_audio_out_underrun_events(void);
+uint64_t deck_audio_out_underrun_frames(void);
 void deck_audio_out_set_latency_ms(uint32_t latency_ms);
 uint32_t deck_audio_out_get_latency_ms(void);
 void deck_audio_out_set_event_cb(deck_audio_progress_cb_t cb, void *user);
