@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability
+    url: https://github.com/ovurrsl/RecompDeck/blob/main/SECURITY.md
+    about: Please report security vulnerabilities via SECURITY.md instead of public issues.
+  - name: Q&A (Discussions)
+    url: https://github.com/ovurrsl/RecompDeck/discussions/categories/q-a
+    about: Use Discussions to ask questions.

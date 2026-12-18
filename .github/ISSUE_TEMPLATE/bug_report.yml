@@ -1,0 +1,63 @@
+name: Bug Report
+description: Report a bug encountered on SteamOS / Linux.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Issue summary
+      description: Briefly and clearly summarize the bug you encountered.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps_to_reproduce
+    attributes:
+      label: Steps to reproduce
+      description: List the steps needed to reproduce the issue.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: false
+
+  - type: dropdown
+    id: device
+    attributes:
+      label: Device
+      options:
+        - Steam Deck LCD
+        - Steam Deck OLED
+        - Steam Machine (2026)
+    validations:
+      required: true
+
+  - type: input
+    id: steamos_version
+    attributes:
+      label: SteamOS version
+      placeholder: e.g. SteamOS 3.6
+    validations:
+      required: false
+
+  - type: input
+    id: recompdeck_version
+    attributes:
+      label: RecompDeck version
+      value: "0.0.1"
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / output
+      description: Paste any relevant logs or terminal output (if available).
+      render: shell
+    validations:
+      required: false
