@@ -58,6 +58,13 @@ typedef struct {
 } HleNvAsMap;
 
 typedef struct {
+    uint64_t gen;
+    uint64_t gpu_va;
+    uint64_t size;
+    uint64_t cpu_va;
+} HleNvAsTlb;
+
+typedef struct {
     int active;
     uint32_t fd;
     HleNvDevType dev;
@@ -73,6 +80,8 @@ typedef struct {
     size_t as_ranges_hi;
     HleNvAsMap *as_maps;
     size_t as_maps_hi;
+    uint64_t as_gen;
+    HleNvAsTlb as_tlb[64];
 } HleNvFile;
 
 typedef struct {
@@ -105,6 +114,7 @@ static uint32_t g_nv_next_syncpt = 1u;
 static uint32_t g_nv_active_as_fd = 0u;
 static HleNvFile g_nv_files[HLE_NV_MAX_FDS];
 static HleNvMapObj g_nv_maps[HLE_NV_MAX_MAPS];
+static size_t g_nv_maps_hi = 0u;
 static uint32_t g_nv_err_logs = 0u;
 static uint32_t g_nv_syncpt_vals[HLE_NV_SYNCPT_MAX];
 static uint32_t g_nv_syncpt_max[HLE_NV_SYNCPT_MAX];
@@ -131,6 +141,7 @@ void hle_nvdrv_reset(void) {
     }
     memset(g_nv_files, 0, sizeof(g_nv_files));
     memset(g_nv_maps, 0, sizeof(g_nv_maps));
+    g_nv_maps_hi = 0u;
     memset(g_nv_syncpt_vals, 0, sizeof(g_nv_syncpt_vals));
     memset(g_nv_syncpt_max, 0, sizeof(g_nv_syncpt_max));
     g_nv_inflight_submits = 0u;
@@ -218,12 +229,21 @@ static HleNvFile *nv_find_file_locked(uint32_t fd, size_t *out_idx) {
 
 static HleNvMapObj *nv_find_map_locked(uint32_t h) {
     if (h == 0u) return NULL;
-    for (size_t i = 0; i < HLE_NV_MAX_MAPS; i++) {
+    for (size_t i = 0; i < g_nv_maps_hi; i++) {
         if (g_nv_maps[i].active && g_nv_maps[i].handle == h) {
             return &g_nv_maps[i];
         }
     }
     return NULL;
+}
+
+static void nv_bump_all_as_gen_locked(void) {
+    for (size_t i = 0; i < HLE_NV_MAX_FDS; i++) {
+        if (g_nv_files[i].active && g_nv_files[i].dev == NVDEV_AS_GPU) {
+            g_nv_files[i].as_gen++;
+            if (g_nv_files[i].as_gen == 0ULL) g_nv_files[i].as_gen = 1ULL;
+        }
+    }
 }
 
 static uint32_t nv_alloc_syncpt_locked(void) {
@@ -257,44 +277,76 @@ static void nv_as_get_regions(const HleNvFile *f, HleNvAsRegion out[2]) {
     out[1].page = big_page;
 }
 
-static void nv_shrink_ranges_hi_locked(HleNvFile *f) {
-    if (!f->as_ranges) {
-        f->as_ranges_hi = 0u;
-        return;
+static size_t nv_as_ranges_lower_bound(const HleNvAsRange *arr, size_t cnt, uint64_t start) {
+    size_t lo = 0u, hi = cnt;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (arr[mid].start < start) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
     }
-    while (f->as_ranges_hi > 0u && !f->as_ranges[f->as_ranges_hi - 1u].active) {
-        f->as_ranges_hi--;
-    }
+    return lo;
 }
 
-static void nv_shrink_maps_hi_locked(HleNvFile *f) {
-    if (!f->as_maps) {
-        f->as_maps_hi = 0u;
-        return;
+static size_t nv_as_maps_lower_bound(const HleNvAsMap *arr, size_t cnt, uint64_t gpu_va) {
+    size_t lo = 0u, hi = cnt;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (arr[mid].gpu_va < gpu_va) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
     }
-    while (f->as_maps_hi > 0u && !f->as_maps[f->as_maps_hi - 1u].active) {
-        f->as_maps_hi--;
+    return lo;
+}
+
+static const HleNvAsMap *nv_as_maps_find_containing(const HleNvAsMap *arr, size_t cnt, uint64_t gpu_va) {
+    if (!arr || cnt == 0u) return NULL;
+    size_t lo = 0u, hi = cnt;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (arr[mid].gpu_va <= gpu_va) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
     }
+    if (lo > 0u) {
+        const HleNvAsMap *am = &arr[lo - 1u];
+        if (am->active && gpu_va >= am->gpu_va && (gpu_va - am->gpu_va) < am->size) {
+            return am;
+        }
+    }
+    return NULL;
 }
 
 static int nv_range_free_locked(size_t fidx, uint64_t start, uint64_t size, int check_resv, int check_maps) {
     if (size == 0ULL || start > UINT64_MAX - size) return 0;
     const HleNvFile *f = &g_nv_files[fidx];
     uint64_t end = start + size;
-    if (check_resv && f->as_ranges) {
-        for (size_t i = 0; i < f->as_ranges_hi; i++) {
-            if (!f->as_ranges[i].active) continue;
-            uint64_t s = f->as_ranges[i].start;
-            uint64_t e = s + f->as_ranges[i].size;
-            if (s < end && start < e) return 0;
+    if (check_resv && f->as_ranges && f->as_ranges_hi > 0u) {
+        size_t pos = nv_as_ranges_lower_bound(f->as_ranges, f->as_ranges_hi, start);
+        if (pos > 0u) {
+            const HleNvAsRange *r = &f->as_ranges[pos - 1u];
+            if (r->active && r->size > start - r->start) return 0;
+        }
+        if (pos < f->as_ranges_hi) {
+            const HleNvAsRange *r = &f->as_ranges[pos];
+            if (r->active && r->start < end) return 0;
         }
     }
-    if (check_maps && f->as_maps) {
-        for (size_t i = 0; i < f->as_maps_hi; i++) {
-            if (!f->as_maps[i].active) continue;
-            uint64_t s = f->as_maps[i].gpu_va;
-            uint64_t e = s + f->as_maps[i].size;
-            if (s < end && start < e) return 0;
+    if (check_maps && f->as_maps && f->as_maps_hi > 0u) {
+        size_t pos = nv_as_maps_lower_bound(f->as_maps, f->as_maps_hi, start);
+        if (pos > 0u) {
+            const HleNvAsMap *m = &f->as_maps[pos - 1u];
+            if (m->active && m->size > start - m->gpu_va) return 0;
+        }
+        if (pos < f->as_maps_hi) {
+            const HleNvAsMap *m = &f->as_maps[pos];
+            if (m->active && m->gpu_va < end) return 0;
         }
     }
     return 1;
@@ -305,65 +357,83 @@ static uint64_t nv_find_gap_locked(size_t fidx, uint64_t lo, uint64_t hi, uint64
     const HleNvFile *f = &g_nv_files[fidx];
     if (align == 0ULL) align = 1ULL;
     uint64_t rem = lo % align;
-    uint64_t cand = (rem == 0ULL) ? lo : (lo + (align - rem));
-    if (cand < lo) return 0ULL;
-    for (;;) {
-        if (cand > hi || size > hi - cand) return 0ULL;
-        uint64_t end = cand + size;
-        uint64_t conflict_end = 0ULL;
-        if (f->as_ranges) {
-            for (size_t i = 0; i < f->as_ranges_hi; i++) {
-                if (f->as_ranges[i].active) {
-                    uint64_t s = f->as_ranges[i].start;
-                    uint64_t e = s + f->as_ranges[i].size;
-                    if (s < end && cand < e && e > conflict_end) conflict_end = e;
-                }
-            }
-        }
-        if (f->as_maps) {
-            for (size_t i = 0; i < f->as_maps_hi; i++) {
-                if (f->as_maps[i].active) {
-                    uint64_t s = f->as_maps[i].gpu_va;
-                    uint64_t e = s + f->as_maps[i].size;
-                    if (s < end && cand < e && e > conflict_end) conflict_end = e;
-                }
-            }
-        }
-        if (conflict_end == 0ULL) return cand;
-        if (conflict_end > hi) return 0ULL;
-        uint64_t r = conflict_end % align;
-        uint64_t next = (r == 0ULL) ? conflict_end : (conflict_end + (align - r));
-        if (next <= cand) return 0ULL;
-        cand = next;
+    uint64_t cand = lo;
+    if (rem != 0ULL) {
+        uint64_t add = align - rem;
+        if (lo > UINT64_MAX - add) return 0ULL;
+        cand = lo + add;
     }
+    if (cand > hi || size > hi - cand) return 0ULL;
+
+    const size_t rcnt = f->as_ranges ? f->as_ranges_hi : 0u;
+    const size_t mcnt = f->as_maps ? f->as_maps_hi : 0u;
+    size_t ri = (rcnt > 0u) ? nv_as_ranges_lower_bound(f->as_ranges, rcnt, cand) : 0u;
+    if (ri > 0u && f->as_ranges[ri - 1u].size > cand - f->as_ranges[ri - 1u].start) ri--;
+    size_t mi = (mcnt > 0u) ? nv_as_maps_lower_bound(f->as_maps, mcnt, cand) : 0u;
+    if (mi > 0u && f->as_maps[mi - 1u].size > cand - f->as_maps[mi - 1u].gpu_va) mi--;
+
+    while (ri < rcnt || mi < mcnt) {
+        if (cand > hi || size > hi - cand) return 0ULL;
+
+        int pick_r;
+        if (ri < rcnt && mi < mcnt) {
+            pick_r = (f->as_ranges[ri].start <= f->as_maps[mi].gpu_va);
+        } else {
+            pick_r = (ri < rcnt);
+        }
+
+        uint64_t s, sz;
+        if (pick_r) {
+            s = f->as_ranges[ri].start;
+            sz = f->as_ranges[ri].size;
+            ri++;
+        } else {
+            s = f->as_maps[mi].gpu_va;
+            sz = f->as_maps[mi].size;
+            mi++;
+        }
+        uint64_t e = (sz <= UINT64_MAX - s) ? (s + sz) : UINT64_MAX;
+        if (e <= cand) continue;
+        if (s >= cand && s - cand >= size) return cand;
+
+        uint64_t r = e % align;
+        uint64_t next = (r == 0ULL) ? e : (e <= UINT64_MAX - (align - r) ? e + (align - r) : 0ULL);
+        if (next == 0ULL) return 0ULL;
+        if (next > cand) cand = next;
+    }
+    if (cand <= hi && size <= hi - cand) return cand;
+    return 0ULL;
 }
 
 static int nv_record_range_locked(size_t fidx, uint64_t start, uint64_t size) {
     HleNvFile *f = &g_nv_files[fidx];
-    if (!f->as_ranges) return -1;
-    for (size_t i = 0; i < HLE_NV_MAX_RANGES; i++) {
-        if (!f->as_ranges[i].active) {
-            f->as_ranges[i].active = 1;
-            f->as_ranges[i].start = start;
-            f->as_ranges[i].size = size;
-            if (i + 1u > f->as_ranges_hi) f->as_ranges_hi = i + 1u;
-            return 0;
-        }
+    if (!f->as_ranges || f->as_ranges_hi >= HLE_NV_MAX_RANGES) return -1;
+    size_t pos = nv_as_ranges_lower_bound(f->as_ranges, f->as_ranges_hi, start);
+    if (pos < f->as_ranges_hi) {
+        memmove(&f->as_ranges[pos + 1u], &f->as_ranges[pos],
+                (f->as_ranges_hi - pos) * sizeof(f->as_ranges[0]));
     }
-    return -1;
+    f->as_ranges[pos].active = 1;
+    f->as_ranges[pos].start = start;
+    f->as_ranges[pos].size = size;
+    f->as_ranges_hi++;
+    return 0;
 }
 
 static int nv_erase_range_locked(size_t fidx, uint64_t start, uint64_t *out_size) {
     if (out_size) *out_size = 0ULL;
     HleNvFile *f = &g_nv_files[fidx];
-    if (!f->as_ranges) return 0;
-    for (size_t i = 0; i < f->as_ranges_hi; i++) {
-        if (f->as_ranges[i].active && f->as_ranges[i].start == start) {
-            if (out_size) *out_size = f->as_ranges[i].size;
-            memset(&f->as_ranges[i], 0, sizeof(f->as_ranges[i]));
-            nv_shrink_ranges_hi_locked(f);
-            return 1;
+    if (!f->as_ranges || f->as_ranges_hi == 0u) return 0;
+    size_t pos = nv_as_ranges_lower_bound(f->as_ranges, f->as_ranges_hi, start);
+    if (pos < f->as_ranges_hi && f->as_ranges[pos].active && f->as_ranges[pos].start == start) {
+        if (out_size) *out_size = f->as_ranges[pos].size;
+        if (pos + 1u < f->as_ranges_hi) {
+            memmove(&f->as_ranges[pos], &f->as_ranges[pos + 1u],
+                    (f->as_ranges_hi - pos - 1u) * sizeof(f->as_ranges[0]));
         }
+        f->as_ranges_hi--;
+        memset(&f->as_ranges[f->as_ranges_hi], 0, sizeof(f->as_ranges[0]));
+        return 1;
     }
     return 0;
 }
@@ -378,72 +448,96 @@ static int nv_record_map_locked(
     uint32_t page_size
 ) {
     HleNvFile *f = &g_nv_files[fidx];
-    if (!f->as_maps) return -1;
-    for (size_t i = 0; i < HLE_NV_MAX_RANGES; i++) {
-        if (!f->as_maps[i].active) {
-            f->as_maps[i].active = 1;
-            f->as_maps[i].gpu_va = gpu_va;
-            f->as_maps[i].size = size;
-            f->as_maps[i].nvmap_handle = nvmap_handle;
-            f->as_maps[i].buffer_offset = buffer_offset;
-            f->as_maps[i].cpu_va = cpu_va;
-            f->as_maps[i].page_size = page_size;
-            if (i + 1u > f->as_maps_hi) f->as_maps_hi = i + 1u;
-            return 0;
-        }
+    if (!f->as_maps || f->as_maps_hi >= HLE_NV_MAX_RANGES) return -1;
+    size_t pos = nv_as_maps_lower_bound(f->as_maps, f->as_maps_hi, gpu_va);
+    if (pos < f->as_maps_hi) {
+        memmove(&f->as_maps[pos + 1u], &f->as_maps[pos],
+                (f->as_maps_hi - pos) * sizeof(f->as_maps[0]));
     }
-    return -1;
+    f->as_maps[pos].active = 1;
+    f->as_maps[pos].gpu_va = gpu_va;
+    f->as_maps[pos].size = size;
+    f->as_maps[pos].nvmap_handle = nvmap_handle;
+    f->as_maps[pos].buffer_offset = buffer_offset;
+    f->as_maps[pos].cpu_va = cpu_va;
+    f->as_maps[pos].page_size = page_size;
+    f->as_maps_hi++;
+    f->as_gen++;
+    if (f->as_gen == 0ULL) f->as_gen = 1ULL;
+    return 0;
 }
 
 static int nv_erase_map_at_locked(size_t fidx, uint64_t gpu_va) {
     HleNvFile *f = &g_nv_files[fidx];
-    if (!f->as_maps) return 0;
-    for (size_t i = 0; i < f->as_maps_hi; i++) {
-        if (f->as_maps[i].active && f->as_maps[i].gpu_va == gpu_va) {
-            memset(&f->as_maps[i], 0, sizeof(f->as_maps[i]));
-            nv_shrink_maps_hi_locked(f);
-            return 1;
+    if (!f->as_maps || f->as_maps_hi == 0u) return 0;
+    size_t pos = nv_as_maps_lower_bound(f->as_maps, f->as_maps_hi, gpu_va);
+    if (pos < f->as_maps_hi && f->as_maps[pos].active && f->as_maps[pos].gpu_va == gpu_va) {
+        if (pos + 1u < f->as_maps_hi) {
+            memmove(&f->as_maps[pos], &f->as_maps[pos + 1u],
+                    (f->as_maps_hi - pos - 1u) * sizeof(f->as_maps[0]));
         }
+        f->as_maps_hi--;
+        memset(&f->as_maps[f->as_maps_hi], 0, sizeof(f->as_maps[0]));
+        f->as_gen++;
+        if (f->as_gen == 0ULL) f->as_gen = 1ULL;
+        return 1;
     }
     return 0;
 }
 
 static int nv_clear_maps_overlapping_locked(size_t fidx, uint64_t start, uint64_t size) {
     HleNvFile *f = &g_nv_files[fidx];
-    if (!f->as_maps || size == 0ULL || start > UINT64_MAX - size) return 0;
+    if (!f->as_maps || f->as_maps_hi == 0u || size == 0ULL || start > UINT64_MAX - size) return 0;
     uint64_t end = start + size;
-    const size_t scan_hi = f->as_maps_hi;
-    for (size_t i = 0; i < scan_hi; i++) {
-        HleNvAsMap *am = &f->as_maps[i];
-        if (!am->active) continue;
-        uint64_t ms = am->gpu_va;
-        uint64_t me = ms + am->size;
-        if (ms >= end || start >= me) continue;
+    size_t idx = nv_as_maps_lower_bound(f->as_maps, f->as_maps_hi, start);
+    if (idx > 0u && f->as_maps[idx - 1u].size > start - f->as_maps[idx - 1u].gpu_va) {
+        idx--;
+    }
 
-        /* Fully covered: remove entry. */
-        if (start <= ms && me <= end) {
-            memset(am, 0, sizeof(*am));
-            continue;
-        }
-        /* Split middle punch-out: keep left prefix and record right suffix. */
+    size_t del_first = 0u;
+    size_t del_count = 0u;
+    int modified = 0;
+
+    for (; idx < f->as_maps_hi; idx++) {
+        HleNvAsMap *am = &f->as_maps[idx];
+        uint64_t ms = am->gpu_va;
+        if (ms >= end) break;
+        uint64_t me = (am->size <= UINT64_MAX - ms) ? (ms + am->size) : UINT64_MAX;
+        if (me <= start) continue;
+
+        /* Split middle punch-out: keep left prefix and insert right suffix in-place. */
         if (ms < start && end < me) {
+            if (f->as_maps_hi >= HLE_NV_MAX_RANGES) return -1;
             uint64_t right_va = end;
             uint64_t right_sz = me - end;
             uint64_t right_delta = right_va - ms;
-            uint64_t right_off = am->buffer_offset + right_delta;
-            uint64_t right_cpu = am->cpu_va ? (am->cpu_va + right_delta) : 0ULL;
-            uint32_t right_h = am->nvmap_handle;
-            uint32_t right_pg = am->page_size;
+            HleNvAsMap right_entry = *am;
+            right_entry.active = 1;
+            right_entry.gpu_va = right_va;
+            right_entry.size = right_sz;
+            right_entry.buffer_offset += right_delta;
+            if (right_entry.cpu_va != 0ULL) right_entry.cpu_va += right_delta;
             am->size = start - ms;
-            if (nv_record_map_locked(fidx, right_va, right_sz, right_h, right_off, right_cpu, right_pg) != 0) {
-                nv_shrink_maps_hi_locked(f);
-                return -1;
+            if (idx + 1u < f->as_maps_hi) {
+                memmove(&f->as_maps[idx + 2u], &f->as_maps[idx + 1u],
+                        (f->as_maps_hi - idx - 1u) * sizeof(f->as_maps[0]));
             }
-            continue;
+            f->as_maps[idx + 1u] = right_entry;
+            f->as_maps_hi++;
+            f->as_gen++;
+            if (f->as_gen == 0ULL) f->as_gen = 1ULL;
+            return 0;
         }
         /* Partial overlap on the right tail of existing map. */
         if (ms < start) {
             am->size = start - ms;
+            modified = 1;
+            continue;
+        }
+        /* Fully covered: mark contiguous span for single-memmove compaction. */
+        if (me <= end) {
+            if (del_count == 0u) del_first = idx;
+            del_count++;
             continue;
         }
         /* Partial overlap on the left head of existing map. */
@@ -452,8 +546,58 @@ static int nv_clear_maps_overlapping_locked(size_t fidx, uint64_t start, uint64_
         am->size = me - end;
         am->buffer_offset += delta;
         if (am->cpu_va != 0ULL) am->cpu_va += delta;
+        modified = 1;
     }
-    nv_shrink_maps_hi_locked(f);
+
+    if (del_count > 0u) {
+        size_t tail = del_first + del_count;
+        if (tail < f->as_maps_hi) {
+            memmove(&f->as_maps[del_first], &f->as_maps[tail],
+                    (f->as_maps_hi - tail) * sizeof(f->as_maps[0]));
+        }
+        f->as_maps_hi -= del_count;
+        memset(&f->as_maps[f->as_maps_hi], 0, del_count * sizeof(f->as_maps[0]));
+        modified = 1;
+    }
+    if (modified) {
+        f->as_gen++;
+        if (f->as_gen == 0ULL) f->as_gen = 1ULL;
+    }
+    return 0;
+}
+
+static int nv_resolve_in_as_file_locked(
+    HleNvFile *f,
+    uint64_t gpu_va,
+    uint64_t *out_cpu_va,
+    uint64_t *out_avail_bytes
+) {
+    HleNvAsTlb *tlb = &f->as_tlb[(gpu_va >> 16) & 63u];
+    if (tlb->gen == f->as_gen && gpu_va >= tlb->gpu_va && (gpu_va - tlb->gpu_va) < tlb->size) {
+        uint64_t delta = gpu_va - tlb->gpu_va;
+        if (out_cpu_va) *out_cpu_va = tlb->cpu_va + delta;
+        if (out_avail_bytes) *out_avail_bytes = tlb->size - delta;
+        return 0;
+    }
+    const HleNvAsMap *am = nv_as_maps_find_containing(f->as_maps, f->as_maps_hi, gpu_va);
+    if (!am) return 1;
+
+    uint64_t delta = gpu_va - am->gpu_va;
+    uint64_t base_cpu = am->cpu_va;
+    if (base_cpu == 0ULL) {
+        HleNvMapObj *m = nv_find_map_locked(am->nvmap_handle);
+        if (m && m->addr != 0ULL) {
+            base_cpu = m->addr + am->buffer_offset;
+        }
+    }
+    if (base_cpu == 0ULL) return -1;
+
+    tlb->gen = f->as_gen;
+    tlb->gpu_va = am->gpu_va;
+    tlb->size = am->size;
+    tlb->cpu_va = base_cpu;
+    if (out_cpu_va) *out_cpu_va = base_cpu + delta;
+    if (out_avail_bytes) *out_avail_bytes = am->size - delta;
     return 0;
 }
 
@@ -467,34 +611,22 @@ int hle_nvdrv_resolve_gpu_va(uint64_t gpu_va, uint64_t *out_cpu_va, uint64_t *ou
     if (g_nv_active_as_fd != 0u) {
         (void)nv_find_file_locked(g_nv_active_as_fd, &preferred);
     }
-    for (int pass = 0; pass < 2; pass++) {
-        for (size_t fidx = 0; fidx < HLE_NV_MAX_FDS; fidx++) {
-            if (pass == 0 && fidx != preferred) continue;
-            if (pass == 1 && fidx == preferred) continue;
-            if (!g_nv_files[fidx].active || g_nv_files[fidx].dev != NVDEV_AS_GPU ||
-                !g_nv_files[fidx].as_maps) continue;
-            for (size_t i = 0; i < g_nv_files[fidx].as_maps_hi; i++) {
-                const HleNvAsMap *am = &g_nv_files[fidx].as_maps[i];
-                if (!am->active) continue;
-                if (gpu_va >= am->gpu_va && (gpu_va - am->gpu_va) < am->size) {
-                    uint64_t delta = gpu_va - am->gpu_va;
-                    uint64_t base_cpu = am->cpu_va;
-                    if (base_cpu == 0ULL) {
-                        HleNvMapObj *m = nv_find_map_locked(am->nvmap_handle);
-                        if (m && m->addr != 0ULL) {
-                            base_cpu = m->addr + am->buffer_offset;
-                        }
-                    }
-                    if (base_cpu == 0ULL) {
-                        pthread_mutex_unlock(&g_nv_mtx);
-                        return -1;
-                    }
-                    if (out_cpu_va) *out_cpu_va = base_cpu + delta;
-                    if (out_avail_bytes) *out_avail_bytes = am->size - delta;
-                    pthread_mutex_unlock(&g_nv_mtx);
-                    return 0;
-                }
-            }
+    if (preferred < HLE_NV_MAX_FDS && g_nv_files[preferred].active &&
+        g_nv_files[preferred].dev == NVDEV_AS_GPU && g_nv_files[preferred].as_maps) {
+        int rc = nv_resolve_in_as_file_locked(&g_nv_files[preferred], gpu_va, out_cpu_va, out_avail_bytes);
+        if (rc <= 0) {
+            pthread_mutex_unlock(&g_nv_mtx);
+            return rc;
+        }
+    }
+    for (size_t fidx = 0; fidx < HLE_NV_MAX_FDS; fidx++) {
+        if (fidx == preferred) continue;
+        if (!g_nv_files[fidx].active || g_nv_files[fidx].dev != NVDEV_AS_GPU ||
+            !g_nv_files[fidx].as_maps) continue;
+        int rc = nv_resolve_in_as_file_locked(&g_nv_files[fidx], gpu_va, out_cpu_va, out_avail_bytes);
+        if (rc <= 0) {
+            pthread_mutex_unlock(&g_nv_mtx);
+            return rc;
         }
     }
     pthread_mutex_unlock(&g_nv_mtx);
@@ -581,6 +713,7 @@ static uint32_t nv_ioctl_nvmap_locked(uint32_t nr, uint8_t *buf, size_t sz) {
                 g_nv_maps[i].size = aligned;
                 g_nv_maps[i].align = 0x1000u;
                 g_nv_maps[i].refs = 1u;
+                if (i + 1u > g_nv_maps_hi) g_nv_maps_hi = i + 1u;
                 wr32(buf, sz, 4u, h);
                 return HLE_NV_OK;
             }
@@ -606,6 +739,7 @@ static uint32_t nv_ioctl_nvmap_locked(uint32_t nr, uint8_t *buf, size_t sz) {
             m->flags = rd32(buf, sz, 8u);
             m->kind = rd32(buf, sz, 16u) & 0xFFu;
             m->addr = rd64(buf, sz, 24u);
+            if (m->addr != 0ULL) nv_bump_all_as_gen_locked();
         }
         m->align = align;
         wr32(buf, sz, 12u, align);
@@ -620,7 +754,13 @@ static uint32_t nv_ioctl_nvmap_locked(uint32_t nr, uint8_t *buf, size_t sz) {
         wr64(buf, sz, 8u, freed ? m->addr : 0ULL);
         wr32(buf, sz, 16u, m->size);
         wr32(buf, sz, 20u, freed ? 0u : 1u);
-        if (freed) memset(m, 0, sizeof(*m));
+        if (freed) {
+            memset(m, 0, sizeof(*m));
+            while (g_nv_maps_hi > 0u && !g_nv_maps[g_nv_maps_hi - 1u].active) {
+                g_nv_maps_hi--;
+            }
+            nv_bump_all_as_gen_locked();
+        }
         return HLE_NV_OK;
     }
     case 0x09u: { /* PARAM */
@@ -1248,6 +1388,7 @@ static uint32_t nv_handle_open(HleCmifCtx *ctx, int32_t *out_fd) {
             g_nv_files[i].as_ranges_hi = 0u;
             g_nv_files[i].as_maps = new_maps;
             g_nv_files[i].as_maps_hi = 0u;
+            g_nv_files[i].as_gen = (dev == NVDEV_AS_GPU) ? 1ULL : 0ULL;
             if (dev == NVDEV_AS_GPU && g_nv_active_as_fd == 0u) {
                 g_nv_active_as_fd = fd;
             }

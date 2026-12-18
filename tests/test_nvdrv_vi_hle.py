@@ -1166,6 +1166,361 @@ int main(void) {
                 out = subprocess.check_output([str(bin_file)], text=True).strip()
             self.assertIn("NVDRV_MAP_BUFFER_EX_0X100_OK", out)
 
+    def test_nvdrv_sorted_gmmu_tlb_stress_unit(self):
+        if sys.platform == "win32":
+            zig = _find_windows_zig()
+            if not zig:
+                self.skipTest("zig.exe not available on Windows")
+        else:
+            cc = shutil.which("gcc") or shutil.which("cc")
+            if not cc:
+                self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+extern int hle_nvdrv_resolve_gpu_va(uint64_t gpu_va, uint64_t *out_cpu_va, uint64_t *out_avail_bytes);
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+int hle_svc_am_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_fs_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_sys_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_vi_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_media_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+void hle_svc_am_reset(void) {}
+void hle_fs_reset_state(void) {}
+void hle_vi_reset(void) {}
+
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+static uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; memcpy(&v, p, 8); return v; }
+
+static void encode_ab(uint8_t *d, uint64_t addr, uint64_t size) {
+    uint32_t d0 = (uint32_t)(size & 0xFFFFFFFFu);
+    uint32_t d1 = (uint32_t)(addr & 0xFFFFFFFFu);
+    uint32_t d2 = (uint32_t)((((addr >> 32) & 0xFu) << 28) |
+                             (((size >> 32) & 0xFu) << 24) |
+                             (((addr >> 36) & 0x3FFFFFu) << 2));
+    put_u32(d + 0, d0);
+    put_u32(d + 4, d1);
+    put_u32(d + 8, d2);
+}
+
+static int nv_open(uint8_t *in_p, uint64_t in_va, const char *path, uint32_t *out_fd) {
+    uint8_t tls[256];
+    memset(tls, 0, sizeof(tls));
+    size_t plen = strlen(path) + 1u;
+    memcpy(in_p, path, plen);
+    put_u32(tls + 0, 4u | (1u << 20));
+    put_u32(tls + 4, 8u);
+    encode_ab(tls + 8, in_va, plen);
+    put_u32(tls + 32, 0x49434653u);
+    put_u32(tls + 40, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0) return -1;
+    if (get_u32(tls + 36) != 0u) return -2;
+    *out_fd = get_u32(tls + 32);
+    return 0;
+}
+
+static uint32_t nv_ioctl1(uint32_t fd, uint32_t cmd, uint64_t in_va, size_t in_sz, uint64_t out_va, size_t out_sz) {
+    uint8_t tls[256];
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24));
+    put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, in_sz);
+    encode_ab(tls + 20, out_va, out_sz);
+    put_u32(tls + 32, 0x49434653u);
+    put_u32(tls + 40, 1u);
+    put_u32(tls + 48, fd);
+    put_u32(tls + 52, cmd);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0) return 0xFFFFFFFFu;
+    return get_u32(tls + 32);
+}
+
+static uint32_t nvmap_create(uint32_t nvmap_fd, uint8_t *in_p, uint64_t in_va, uint8_t *out_p, uint64_t out_va, uint32_t size, uint32_t *out_h) {
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, size);
+    uint32_t rc = nv_ioctl1(nvmap_fd, (3u << 30) | (8u << 16) | (0x01u << 8) | 0x01u, in_va, 8u, out_va, 8u);
+    *out_h = get_u32(out_p + 4);
+    return rc;
+}
+
+static uint32_t nvmap_alloc(uint32_t nvmap_fd, uint8_t *in_p, uint64_t in_va, uint8_t *out_p, uint64_t out_va, uint32_t h, uint64_t addr) {
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, h);
+    put_u32(in_p + 12, 0x1000u);
+    put_u64(in_p + 24, addr);
+    return nv_ioctl1(nvmap_fd, (3u << 30) | (32u << 16) | (0x01u << 8) | 0x04u, in_va, 32u, out_va, 32u);
+}
+
+static uint32_t nvmap_free(uint32_t nvmap_fd, uint8_t *in_p, uint64_t in_va, uint8_t *out_p, uint64_t out_va, uint32_t h) {
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, h);
+    return nv_ioctl1(nvmap_fd, (3u << 30) | (24u << 16) | (0x01u << 8) | 0x05u, in_va, 24u, out_va, 24u);
+}
+
+static uint32_t map_buffer_ex(
+    uint32_t as_fd,
+    uint8_t *in_p,
+    uint64_t in_va,
+    uint8_t *out_p,
+    uint64_t out_va,
+    uint32_t flags,
+    uint32_t handle,
+    uint32_t page_sz,
+    uint64_t buf_off,
+    uint64_t map_sz,
+    uint64_t want,
+    uint64_t *out_gpu_va
+) {
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, flags);
+    put_u32(in_p + 8, handle);
+    put_u32(in_p + 12, page_sz);
+    put_u64(in_p + 16, buf_off);
+    put_u64(in_p + 24, map_sz);
+    put_u64(in_p + 32, want);
+    uint32_t rc = nv_ioctl1(as_fd, (3u << 30) | (40u << 16) | (0x41u << 8) | 0x06u, in_va, 40u, out_va, 40u);
+    if (out_gpu_va) *out_gpu_va = get_u64(out_p + 32);
+    return rc;
+}
+
+static uint32_t unmap_buffer(uint32_t as_fd, uint8_t *in_p, uint64_t in_va, uint8_t *out_p, uint64_t out_va, uint64_t gpu_va) {
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u64(in_p + 0, gpu_va);
+    return nv_ioctl1(as_fd, (3u << 30) | (8u << 16) | (0x41u << 8) | 0x05u, in_va, 8u, out_va, 8u);
+}
+
+static uint32_t remap_one(uint32_t as_fd, uint8_t *in_p, uint64_t in_va, uint8_t *out_p, uint64_t out_va,
+                          uint16_t flags, uint32_t h, uint32_t mem_pg, uint32_t as_pg, uint32_t pages) {
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, (uint32_t)flags);
+    put_u32(in_p + 4, h);
+    put_u32(in_p + 8, mem_pg);
+    put_u32(in_p + 12, as_pg);
+    put_u32(in_p + 16, pages);
+    return nv_ioctl1(as_fd, (3u << 30) | (20u << 16) | (0x41u << 8) | 0x14u, in_va, 20u, out_va, 20u);
+}
+
+static uint32_t alloc_space(uint32_t as_fd, uint8_t *in_p, uint64_t in_va, uint8_t *out_p, uint64_t out_va,
+                            uint32_t pages, uint32_t page_sz, uint32_t flags, uint64_t want, uint64_t *out_offset) {
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, pages);
+    put_u32(in_p + 4, page_sz);
+    put_u32(in_p + 8, flags);
+    put_u64(in_p + 16, want);
+    uint32_t rc = nv_ioctl1(as_fd, (3u << 30) | (24u << 16) | (0x41u << 8) | 0x02u, in_va, 24u, out_va, 24u);
+    if (out_offset) *out_offset = get_u64(out_p + 16);
+    return rc;
+}
+
+static uint32_t free_space(uint32_t as_fd, uint8_t *in_p, uint64_t in_va, uint8_t *out_p, uint64_t out_va,
+                           uint64_t offset, uint32_t pages, uint32_t page_sz) {
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u64(in_p + 0, offset);
+    put_u32(in_p + 8, pages);
+    put_u32(in_p + 12, page_sz);
+    return nv_ioctl1(as_fd, (3u << 30) | (16u << 16) | (0x41u << 8) | 0x03u, in_va, 16u, out_va, 16u);
+}
+
+int main(void) {
+    const uint64_t arena_sz = HLE_GUEST_STACK_BASE + 0x200000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+    if (mprotect(arena + HLE_GUEST_STACK_BASE, 0x100000ULL, PROT_READ | PROT_WRITE) != 0) return 2;
+
+    hle_kernel_init(arena, arena_sz);
+    uint64_t r[8] = {0};
+    r[0] = HLE_GUEST_STACK_BASE;
+    r[1] = 0x100000ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_PHYSICAL_MEMORY, r) != 0ULL) return 3;
+
+    uint64_t in_va = HLE_GUEST_STACK_BASE + 0x1000ULL;
+    uint64_t out_va = HLE_GUEST_STACK_BASE + 0x2000ULL;
+    uint64_t buf_va = HLE_GUEST_STACK_BASE + 0x10000ULL;
+    uint8_t *in_p = arena + in_va;
+    uint8_t *out_p = arena + out_va;
+
+    uint32_t nvmap_fd = 0u, as_fd = 0u;
+    if (nv_open(in_p, in_va, "/dev/nvmap", &nvmap_fd) != 0) return 4;
+    if (nv_open(in_p, in_va, "/dev/nvhost-as-gpu", &as_fd) != 0) return 5;
+
+    const uint64_t va_lo = 0x100000000ULL;
+    const uint64_t va_hi = 0x2000000000ULL;
+    const uint64_t va_split = 0x400000000ULL;
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 8, 0x20000u);
+    put_u64(in_p + 16, va_lo);
+    put_u64(in_p + 24, va_hi);
+    put_u64(in_p + 32, va_split);
+    if (nv_ioctl1(as_fd, (3u << 30) | (40u << 16) | (0x41u << 8) | 0x09u, in_va, 40u, out_va, 40u) != 0u) return 6;
+
+    uint32_t main_h = 0u;
+    if (nvmap_create(nvmap_fd, in_p, in_va, out_p, out_va, 0x80000u, &main_h) != 0u || main_h == 0u) return 7;
+    if (nvmap_alloc(nvmap_fd, in_p, in_va, out_p, out_va, main_h, buf_va) != 0u) return 8;
+
+    /* 1. Map 900 regions in reverse & interleaved order, leaving 0x2000 holes between 0x2000 regions. */
+    enum { N_STRESS = 900 };
+    const uint64_t stress_base = 0x200000000ULL;
+    for (uint32_t step = 0u; step < N_STRESS; step++) {
+        uint32_t idx = (step & 1u) ? (step / 2u) : (N_STRESS - 1u - (step / 2u));
+        uint64_t gva = stress_base + (uint64_t)idx * 0x4000ULL;
+        uint64_t boff = (uint64_t)(idx & 15u) * 0x1000ULL;
+        uint64_t mapped = 0ULL;
+        if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va, 1u, main_h, 0x1000u, boff, 0x2000ULL, gva, &mapped) != 0u ||
+            mapped != gva) {
+            return 10;
+        }
+    }
+
+    uint64_t cpu_va = 0ULL, avail = 0ULL;
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t idx = 0u; idx < N_STRESS; idx++) {
+            uint64_t gva = stress_base + (uint64_t)idx * 0x4000ULL;
+            uint64_t boff = (uint64_t)(idx & 15u) * 0x1000ULL;
+            if (hle_nvdrv_resolve_gpu_va(gva + 0x123ULL, &cpu_va, &avail) != 0) return 11;
+            if (cpu_va != buf_va + boff + 0x123ULL || avail != 0x2000ULL - 0x123ULL) return 12;
+            /* Unmapped gap right after region */
+            if (hle_nvdrv_resolve_gpu_va(gva + 0x2000ULL, &cpu_va, &avail) == 0) return 13;
+        }
+    }
+
+    /* 2. TLB invalidation on UNMAP_BUFFER */
+    uint64_t u_va = stress_base + 5ULL * 0x4000ULL;
+    if (hle_nvdrv_resolve_gpu_va(u_va + 0x10ULL, &cpu_va, &avail) != 0) return 14;
+    if (unmap_buffer(as_fd, in_p, in_va, out_p, out_va, u_va) != 0u) return 15;
+    if (hle_nvdrv_resolve_gpu_va(u_va + 0x10ULL, &cpu_va, &avail) == 0) return 16;
+
+    /* 3. TLB invalidation on Fixed MAP_BUFFER_EX overwrite */
+    uint64_t f_va = stress_base + 6ULL * 0x4000ULL;
+    if (hle_nvdrv_resolve_gpu_va(f_va + 0x20ULL, &cpu_va, &avail) != 0) return 17;
+    uint64_t out_gva = 0ULL;
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va, 1u, main_h, 0x1000u, 0x20000ULL, 0x2000ULL, f_va, &out_gva) != 0u) return 18;
+    if (hle_nvdrv_resolve_gpu_va(f_va + 0x20ULL, &cpu_va, &avail) != 0) return 19;
+    if (cpu_va != buf_va + 0x20020ULL || avail != 0x1FE0ULL) return 20;
+
+    /* 4. TLB invalidation on REMAP */
+    uint64_t r_va = stress_base + 7ULL * 0x4000ULL;
+    if (hle_nvdrv_resolve_gpu_va(r_va + 0x40ULL, &cpu_va, &avail) != 0) return 21;
+    if (remap_one(as_fd, in_p, in_va, out_p, out_va, 0x1000u, main_h, 0x25u, (uint32_t)(r_va / 0x1000ULL), 2u) != 0u) return 22;
+    if (hle_nvdrv_resolve_gpu_va(r_va + 0x40ULL, &cpu_va, &avail) != 0) return 23;
+    if (cpu_va != buf_va + 0x25040ULL || avail != 0x1FC0ULL) return 24;
+
+    /* 5. TLB invalidation on ALLOC_SPACE + FREE_SPACE */
+    uint64_t sp_va = 0ULL;
+    if (alloc_space(as_fd, in_p, in_va, out_p, out_va, 4u, 0x1000u, 1u, 0x300000000ULL, &sp_va) != 0u ||
+        sp_va != 0x300000000ULL) return 25;
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va, 1u, main_h, 0x1000u, 0x3000ULL, 0x2000ULL, sp_va + 0x1000ULL, &out_gva) != 0u) return 26;
+    if (hle_nvdrv_resolve_gpu_va(sp_va + 0x1100ULL, &cpu_va, &avail) != 0) return 27;
+    if (free_space(as_fd, in_p, in_va, out_p, out_va, sp_va, 4u, 0x1000u) != 0u) return 28;
+    if (hle_nvdrv_resolve_gpu_va(sp_va + 0x1100ULL, &cpu_va, &avail) == 0) return 29;
+
+    /* 6. TLB population on delayed NVMAP ALLOC and invalidation on NVMAP FREE */
+    uint32_t dyn_h = 0u;
+    if (nvmap_create(nvmap_fd, in_p, in_va, out_p, out_va, 0x4000u, &dyn_h) != 0u || dyn_h == 0u) return 30;
+    uint64_t d_va = 0x310000000ULL;
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va, 1u, dyn_h, 0x1000u, 0ULL, 0x4000ULL, d_va, &out_gva) != 0u) return 31;
+    if (hle_nvdrv_resolve_gpu_va(d_va + 0x100ULL, &cpu_va, &avail) == 0) return 32;
+    if (nvmap_alloc(nvmap_fd, in_p, in_va, out_p, out_va, dyn_h, buf_va + 0x40000ULL) != 0u) return 33;
+    if (hle_nvdrv_resolve_gpu_va(d_va + 0x100ULL, &cpu_va, &avail) != 0) return 34;
+    if (cpu_va != buf_va + 0x40100ULL || avail != 0x3F00ULL) return 35;
+    if (nvmap_free(nvmap_fd, in_p, in_va, out_p, out_va, dyn_h) != 0u) return 36;
+    if (hle_nvdrv_resolve_gpu_va(d_va + 0x100ULL, &cpu_va, &avail) == 0) return 37;
+
+    /* 7. Middle punch-out via REMAP (mem_handle=0) */
+    uint64_t p_va = 0x320000000ULL;
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va, 1u, main_h, 0x1000u, 0x10000ULL, 0x10000ULL, p_va, &out_gva) != 0u) return 38;
+    if (hle_nvdrv_resolve_gpu_va(p_va + 0x5000ULL, &cpu_va, &avail) != 0) return 39;
+    if (remap_one(as_fd, in_p, in_va, out_p, out_va, 0x1000u, 0u, 0u, (uint32_t)((p_va + 0x4000ULL) / 0x1000ULL), 4u) != 0u) return 40;
+    if (hle_nvdrv_resolve_gpu_va(p_va + 0x1000ULL, &cpu_va, &avail) != 0) return 41;
+    if (cpu_va != buf_va + 0x11000ULL || avail != 0x3000ULL) return 42;
+    if (hle_nvdrv_resolve_gpu_va(p_va + 0x4000ULL, &cpu_va, &avail) == 0) return 43;
+    if (hle_nvdrv_resolve_gpu_va(p_va + 0x7FFFULL, &cpu_va, &avail) == 0) return 44;
+    if (hle_nvdrv_resolve_gpu_va(p_va + 0x8000ULL, &cpu_va, &avail) != 0) return 45;
+    if (cpu_va != buf_va + 0x18000ULL || avail != 0x8000ULL) return 46;
+
+    /* 8. Contiguous multi-map removal + tail/head trimming */
+    uint64_t m_va = 0x330000000ULL;
+    for (uint32_t k = 0u; k < 5u; k++) {
+        if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va, 1u, main_h, 0x1000u,
+                          (uint64_t)k * 0x2000ULL, 0x2000ULL, m_va + (uint64_t)k * 0x2000ULL, &out_gva) != 0u) {
+            return 47;
+        }
+    }
+    if (remap_one(as_fd, in_p, in_va, out_p, out_va, 0x1000u, 0u, 0u, (uint32_t)((m_va + 0x1000ULL) / 0x1000ULL), 8u) != 0u) return 48;
+    if (hle_nvdrv_resolve_gpu_va(m_va + 0x200ULL, &cpu_va, &avail) != 0) return 49;
+    if (cpu_va != buf_va + 0x200ULL || avail != 0xE00ULL) return 50;
+    for (uint64_t off = 0x1000ULL; off < 0x9000ULL; off += 0x1000ULL) {
+        if (hle_nvdrv_resolve_gpu_va(m_va + off, &cpu_va, &avail) == 0) return 51;
+    }
+    if (hle_nvdrv_resolve_gpu_va(m_va + 0x9200ULL, &cpu_va, &avail) != 0) return 52;
+    if (cpu_va != buf_va + 0x8000ULL + 0x1200ULL || avail != 0xE00ULL) return 53;
+
+    /* 9. Dynamic ALLOC_SPACE & MAP_BUFFER_EX gap finding fills exact hole before va_lo + 0x20000 */
+    uint64_t gap_r0 = 0ULL, gap_r1 = 0ULL, gap_dyn = 0ULL;
+    if (alloc_space(as_fd, in_p, in_va, out_p, out_va, 2u, 0x1000u, 1u, va_lo, &gap_r0) != 0u) return 54;
+    if (alloc_space(as_fd, in_p, in_va, out_p, out_va, 2u, 0x1000u, 1u, va_lo + 0x6000ULL, &gap_r1) != 0u) return 55;
+    if (alloc_space(as_fd, in_p, in_va, out_p, out_va, 4u, 0x1000u, 0u, 0x1000ULL, &gap_dyn) != 0u ||
+        gap_dyn != va_lo + 0x2000ULL) return 56;
+    uint64_t gap_map = 0ULL;
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va, 0u, main_h, 0x1000u, 0ULL, 0x4000ULL, 0ULL, &gap_map) != 0u ||
+        gap_map != va_lo + 0x8000ULL) return 57;
+    if (hle_nvdrv_resolve_gpu_va(gap_map + 0x500ULL, &cpu_va, &avail) != 0) return 58;
+    if (cpu_va != buf_va + 0x500ULL || avail != 0x3B00ULL) return 59;
+
+    munmap(arena, (size_t)arena_sz);
+    printf("NVDRV_SORTED_GMMU_TLB_STRESS_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_nv_sorted_tlb.c"
+            c_file.write_text(harness, encoding="utf-8")
+            if sys.platform == "win32":
+                exe_file = tdp / "test_nv_sorted_tlb.exe"
+                cmd = [
+                    str(zig), "cc", "-target", "x86_64-windows-gnu",
+                    "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *NVDRV_UNIT_SRCS,
+                    "-lws2_32", "-o", str(exe_file),
+                ]
+                subprocess.check_call(cmd)
+                out = subprocess.check_output([str(exe_file)], text=True).strip()
+            else:
+                bin_file = tdp / "test_nv_sorted_tlb"
+                cmd = [
+                    cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *NVDRV_UNIT_SRCS,
+                    "-ldl", "-lm", "-o", str(bin_file),
+                ]
+                subprocess.check_call(cmd)
+                out = subprocess.check_output([str(bin_file)], text=True).strip()
+            self.assertIn("NVDRV_SORTED_GMMU_TLB_STRESS_OK", out)
+
     def test_nvdrv_syncpt_inflight_source_invariants(self):
         nvdrv_src = (RUNNER_DIR / "src" / "hle" / "hle_svc_nvdrv.c").read_text(encoding="utf-8")
 
@@ -1177,6 +1532,9 @@ int main(void) {
             "size_t as_ranges_hi;",
             "HleNvAsMap *as_maps;",
             "size_t as_maps_hi;",
+            "uint64_t as_gen;",
+            "HleNvAsTlb as_tlb[64];",
+            "nv_as_maps_find_containing",
             "g_nv_err_logs",
             "[NVDRV_ERR]#%u",
             "g_nv_syncpt_max[HLE_NV_SYNCPT_MAX]",

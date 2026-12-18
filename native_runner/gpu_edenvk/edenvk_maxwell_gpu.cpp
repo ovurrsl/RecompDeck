@@ -95,7 +95,14 @@ constexpr u64 EncodeExitUnconditional() noexcept {
 
 uint64_t HashMix64(uint64_t h, const void *data, size_t len) noexcept {
     const uint8_t *p = static_cast<const uint8_t *>(data);
-    for (size_t i = 0; i < len; i++) {
+    size_t i = 0u;
+    for (; i + 8u <= len; i += 8u) {
+        uint64_t w = 0ULL;
+        std::memcpy(&w, p + i, 8u);
+        h ^= w;
+        h *= 1099511628211ULL;
+    }
+    for (; i < len; i++) {
         h ^= p[i];
         h *= 1099511628211ULL;
     }
@@ -945,7 +952,8 @@ bool IsTracked3dTraceFrame(const EdenVkMaxwellGpu *gpu, uint64_t frame_num) noex
     const uint64_t f0 = gpu->trace.first_3d_present;
     return frame_num == f0 + 2ULL || frame_num == f0 + 15ULL ||
            frame_num == f0 + 60ULL || frame_num == f0 + 120ULL ||
-           frame_num == f0 + 180ULL;
+           frame_num == f0 + 180ULL || frame_num == f0 + 240ULL ||
+           frame_num == f0 + 360ULL || frame_num == f0 + 480ULL;
 }
 
 bool IsCreamTraceCollectFrame(const EdenVkMaxwellGpu *gpu) noexcept {
