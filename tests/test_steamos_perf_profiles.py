@@ -635,6 +635,7 @@ int main(int argc, char **argv) {
                     self._exercise_plugin_ipc(plugin, main_module, received_cmds)
 
             # IPC failure path returns False for mutators and fallback dict for status
+            sock_path.unlink(missing_ok=True)
             sock_path.write_text("broken-socket", encoding="utf-8")
             with (
                 patch.object(main_module, "IPC_SOCK_PATH", str(sock_path)),
