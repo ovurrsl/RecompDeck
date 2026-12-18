@@ -115,6 +115,8 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "frame_ns_tex",
             "frame_ns_sub",
             "gpfifo_fail#",
+            "had_copy_fail",
+            "pipe_exc stage=%s",
         ):
             self.assertIn(req_sym, mgpu_cpp)
 

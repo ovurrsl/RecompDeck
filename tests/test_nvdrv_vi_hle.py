@@ -483,7 +483,7 @@ int main(void) {
     if (g_submit_calls != 1 || g_last_submit_bytes != (size_t)n_ents * 8u) return 34;
     if (g_last_first_entry != ((reserved_va + 0x20000ULL) | (4ULL << 42))) return 35;
     if (g_last_last_entry != ((reserved_va + 0x20000ULL) | ((uint64_t)(4u + n_ents - 1u) << 42))) return 36;
-    if (get_u32(out_p + 16) != sp_id || get_u32(out_p + 20) != 1u) return 37;
+    if (get_u32(out_p + 16) != sp_id || get_u32(out_p + 20) != 2u) return 37;
 
     /* 5b. SUBMIT_GPFIFO_EX retry (0xC018481C) via Ioctl2 */
     put_u64(xin_p, (reserved_va + 0x20000ULL) | (99ULL << 42));
@@ -505,13 +505,13 @@ int main(void) {
     if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0 || get_u32(tls + 32) != 0u) return 71;
     if (g_submit_calls != 2 || g_last_submit_bytes != 8u) return 72;
     if (g_last_first_entry != ((reserved_va + 0x20000ULL) | (99ULL << 42))) return 73;
-    if (get_u32(out_p + 16) != sp_id || get_u32(out_p + 20) != 2u) return 74;
+    if (get_u32(out_p + 16) != sp_id || get_u32(out_p + 20) != 4u) return 74;
 
     /* 6. nvhost-ctrl syncpoint counters & QueryEvent distinct handles */
     memset(in_p, 0, 64); memset(out_p, 0, 64);
     put_u32(in_p + 0, sp_id);
     if (nv_ioctl1(ctrl_fd, (3u << 30) | (8u << 16) | (0x00u << 8) | 0x14u, in_va, 8u, out_va, 8u) != 0) return 38;
-    if (get_u32(out_p + 4) != 2u) return 39;
+    if (get_u32(out_p + 4) != 4u) return 39;
 
     memset(tls, 0, sizeof(tls));
     put_u32(tls + 0, 4u); put_u32(tls + 4, 10u);
@@ -1076,6 +1076,55 @@ int main(void) {
     put_u32(in_p + 16, 2u);
     if (nv_ioctl1(as_fd, (3u << 30) | (20u << 16) | (0x41u << 8) | 0x14u, in_va, 20u, out_va, 20u) != 11u) return 44;
 
+    /* 9. Fixed (flags=1u) MAP_BUFFER_EX overlapping an existing mapping replaces it cleanly */
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      1u, nvm_h, 0x1000u, 0x10000ULL, 0x4000ULL, dyn_va + 0x2000ULL) != 0u) return 45;
+    if (get_u64(out_p + 32) != dyn_va + 0x2000ULL) return 46;
+    if (hle_nvdrv_resolve_gpu_va(dyn_va + 0x2100ULL, &resolved_cpu, &avail) != 0) return 47;
+    if (resolved_cpu != buf_va + 0x10100ULL || avail != 0x3F00ULL) return 48;
+
+    /* 10. ALLOC_SPACE + Fixed MAP_BUFFER_EX + FREE_SPACE clears all as_maps inside freed range */
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, 4u);
+    put_u32(in_p + 4, 0x1000u);
+    if (nv_ioctl1(as_fd, (3u << 30) | (24u << 16) | (0x41u << 8) | 0x02u, in_va, 24u, out_va, 24u) != 0u) return 49;
+    uint64_t space_va = get_u64(out_p + 16);
+    if (space_va == 0ULL) return 50;
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      1u, nvm_h, 0x1000u, 0ULL, 0x2000ULL, space_va + 0x1000ULL) != 0u) return 51;
+    if (hle_nvdrv_resolve_gpu_va(space_va + 0x1100ULL, &resolved_cpu, &avail) != 0) return 52;
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u64(in_p + 0, space_va);
+    put_u32(in_p + 8, 4u);
+    put_u32(in_p + 12, 0x1000u);
+    if (nv_ioctl1(as_fd, (3u << 30) | (16u << 16) | (0x41u << 8) | 0x03u, in_va, 16u, out_va, 16u) != 0u) return 53;
+    if (hle_nvdrv_resolve_gpu_va(space_va + 0x1100ULL, &resolved_cpu, &avail) == 0) return 54;
+
+    /* 11. SUBMIT_GPFIFO syncpt flags: 0x02u (+2), 0x102u (+2+val), out flags=0, 0x101u -> EINVAL(4) */
+    uint32_t gpu_fd = 0u;
+    if (nv_open(in_p, in_va, "/dev/nvhost-gpu", &gpu_fd) != 0) return 55;
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, 64u);
+    if (nv_ioctl1(gpu_fd, (3u << 30) | (24u << 16) | (0x48u << 8) | 0x18u, in_va, 24u, out_va, 24u) != 0u) return 56;
+    uint32_t g_syncpt = get_u32(out_p + 12);
+    if (g_syncpt == 0u) return 57;
+
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 12, 0x02u); /* FenceIncrement */
+    if (nv_ioctl1(gpu_fd, (3u << 30) | (24u << 16) | (0x48u << 8) | 0x08u, in_va, 24u, out_va, 24u) != 0u) return 58;
+    if (get_u32(out_p + 12) != 0u || get_u32(out_p + 16) != g_syncpt || get_u32(out_p + 20) != 2u) return 59;
+
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 12, 0x102u); /* FenceIncrement | IncrementWithValue */
+    put_u32(in_p + 20, 3u);
+    if (nv_ioctl1(gpu_fd, (3u << 30) | (24u << 16) | (0x48u << 8) | 0x08u, in_va, 24u, out_va, 24u) != 0u) return 60;
+    if (get_u32(out_p + 12) != 0u || get_u32(out_p + 16) != g_syncpt || get_u32(out_p + 20) != 7u) return 61;
+
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 12, 0x101u); /* FenceWait | IncrementWithValue -> EINVAL(4) */
+    put_u32(in_p + 20, 1u);
+    if (nv_ioctl1(gpu_fd, (3u << 30) | (24u << 16) | (0x48u << 8) | 0x08u, in_va, 24u, out_va, 24u) != 4u) return 62;
+
     munmap(arena, (size_t)arena_sz);
     printf("NVDRV_MAP_BUFFER_EX_0X100_OK\n");
     return 0;
@@ -1121,7 +1170,15 @@ int main(void) {
         nvdrv_src = (RUNNER_DIR / "src" / "hle" / "hle_svc_nvdrv.c").read_text(encoding="utf-8")
 
         for sym in (
+            "#define HLE_NV_MAX_MAPS         16384u",
+            "#define HLE_NV_MAX_RANGES       16384u",
             "#define HLE_NV_ETIMEDOUT   5u",
+            "HleNvAsRange *as_ranges;",
+            "size_t as_ranges_hi;",
+            "HleNvAsMap *as_maps;",
+            "size_t as_maps_hi;",
+            "g_nv_err_logs",
+            "[NVDRV_ERR]#%u",
             "g_nv_syncpt_max[HLE_NV_SYNCPT_MAX]",
             "g_nv_inflight_submits",
             "g_nv_submit_cv",
@@ -1130,12 +1187,16 @@ int main(void) {
             "pthread_cond_broadcast(&g_nv_submit_cv)",
         ):
             self.assertIn(sym, nvdrv_src)
+        self.assertNotIn("g_nv_as_ranges", nvdrv_src)
+        self.assertNotIn("g_nv_as_maps", nvdrv_src)
 
         reset_s = nvdrv_src.index("void hle_nvdrv_reset(void) {")
         reset_e = nvdrv_src.index("static uint16_t rd16(", reset_s)
         reset_fn = nvdrv_src[reset_s:reset_e]
         self.assertIn("memset(g_nv_syncpt_max, 0, sizeof(g_nv_syncpt_max));", reset_fn)
         self.assertIn("g_nv_inflight_submits = 0u;", reset_fn)
+        self.assertIn("g_nv_err_logs = 0u;", reset_fn)
+        self.assertLess(reset_fn.index("free(g_nv_files[i].as_ranges);"), reset_fn.index("memset(g_nv_files, 0, sizeof(g_nv_files));"))
 
         nvmap_s = nvdrv_src.index("static uint32_t nv_ioctl_nvmap_locked(")
         nvmap_e = nvdrv_src.index("static uint32_t nv_syncpt_wait_locked(", nvmap_s)
@@ -1156,13 +1217,25 @@ int main(void) {
         as_e = nvdrv_src.index("typedef struct {", as_s)
         as_fn = nvdrv_src[as_s:as_e]
         for case_hdr, body_marker in (
-            ("case 0x03u: /* FREE_SPACE */", "nv_erase_range_locked("),
+            ("case 0x03u: { /* FREE_SPACE */", "nv_erase_range_locked("),
             ("case 0x05u: /* UNMAP_BUFFER */", "nv_erase_map_at_locked("),
-            ("if (flags & 0x100u) {", "nv_clear_maps_overlapping_locked("),
+            ("if ((flags & 1u) || ((flags & 0x100u) && want != 0ULL)) {", "nv_clear_maps_overlapping_locked("),
             ("case 0x14u: { /* REMAP */", "nv_clear_maps_overlapping_locked("),
         ):
             cs = as_fn.index(case_hdr)
             self.assertLess(as_fn.index("nv_wait_inflight_locked();", cs), as_fn.index(body_marker, cs))
+        fs_s = as_fn.index("case 0x03u: { /* FREE_SPACE */")
+        fs_e = as_fn.index("case 0x05u:", fs_s)
+        fs_case = as_fn[fs_s:fs_e]
+        self.assertLess(fs_case.index("nv_erase_range_locked(fidx, offset, &freed_sz)"), fs_case.index("nv_clear_maps_overlapping_locked(fidx, offset, freed_sz)"))
+
+        prep_s = nvdrv_src.index("static uint32_t nv_prepare_gpfifo_submit_locked(")
+        prep_e = nvdrv_src.index("static uint32_t nv_ioctl_gpu_locked(", prep_s)
+        prep_fn = nvdrv_src[prep_s:prep_e]
+        self.assertIn("if ((flags & 0x01u) && (flags & 0x100u)) return HLE_NV_EINVAL;", prep_fn)
+        self.assertIn("if (flags & 0x02u) incr += 2u;", prep_fn)
+        self.assertIn("if (flags & 0x100u) incr += fence_val_in;", prep_fn)
+        self.assertIn("wr32(buf, sz, 12u, 0u);", prep_fn)
 
         disp_s = nvdrv_src.index("int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx) {")
         disp_fn = nvdrv_src[disp_s:]
@@ -1304,9 +1377,9 @@ static void *submit_thread_fn(void *arg) {
     memset(a->in_p, 0, 64);
     memset(a->out_p, 0, 64);
     put_u64(a->in_p + 0, a->gpfifo_va);
-    put_u32(a->in_p + 8, 1u);     /* num_entries */
-    put_u32(a->in_p + 12, 0x20u); /* flags: syncpt_incr */
-    put_u32(a->in_p + 20, 1u);    /* incr by 1 */
+    put_u32(a->in_p + 8, 1u);      /* num_entries */
+    put_u32(a->in_p + 12, 0x100u); /* flags: IncrementWithValue */
+    put_u32(a->in_p + 20, 1u);     /* incr by 1 */
     a->ioctl_err = nv_ioctl1(
         a->gpu_fd,
         (3u << 30) | (24u << 16) | (0x48u << 8) | 0x08u,
