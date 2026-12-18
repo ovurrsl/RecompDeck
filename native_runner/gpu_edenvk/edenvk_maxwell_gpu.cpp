@@ -9,6 +9,7 @@
 #include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/environment.h"
+#include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ir/attribute.h"
 #include "shader_recompiler/frontend/ir/basic_block.h"
 #include "shader_recompiler/frontend/ir/program.h"
@@ -178,6 +179,22 @@ struct CachedPipeline {
     uint32_t fs_words = 0;
     uint32_t vibs_count = 0u;
     uint32_t vattrs_count = 0u;
+};
+
+struct CachedComputePipeline {
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkShaderModule cs_module = VK_NULL_HANDLE;
+    Shader::Info info{};
+    Shader::Backend::Bindings bindings{};
+    std::vector<UboSlotMap> ubo_slots;
+    std::vector<SsboSlotMap> ssbo_slots;
+    std::vector<TexBufSlotMap> texbuf_slots;
+    std::vector<ImgBufSlotMap> imgbuf_slots;
+    std::vector<TexSlotMap> tex_slots;
+    std::vector<ImgSlotMap> img_slots;
+    uint32_t cs_words = 0;
 };
 
 struct CachedTexture {
@@ -472,6 +489,7 @@ struct EdenVkMaxwellGpu {
     int32_t present_crop[4]{0, 0, 0, 0};
 
     std::unordered_map<uint64_t, CachedPipeline> pipeline_cache;
+    std::unordered_map<uint64_t, CachedComputePipeline> compute_pipeline_cache;
     VkPipelineCache vk_pipeline_cache = VK_NULL_HANDLE;
     std::unordered_map<uint64_t, CachedTexture> texture_cache;
     std::unordered_map<RtCacheKey, CachedRenderTarget, RtCacheKeyHash> rt_cache;
@@ -555,7 +573,9 @@ struct EdenVkMaxwellGpu {
     uint64_t compute_code_addr = 0;
     uint64_t compute_dispatch_count = 0;
     uint64_t compute_tsc_addr = 0;
+    uint32_t compute_tsc_limit = 0;
     uint64_t compute_tic_addr = 0;
+    uint32_t compute_tic_limit = 0;
     uint32_t compute_tex_cb_index = 0;
 
     /* Maxwell Macro Engine (MME) state */
@@ -804,6 +824,8 @@ struct EdenVkMaxwellGpu {
         };
         uint32_t logged_f1500_lines = 0;
         uint32_t logged_comp_dbg = 0;
+        uint32_t logged_comp_exec = 0;
+        uint32_t logged_comp_img_rt = 0;
         uint32_t logged_rt_dim_mismatch = 0u;
         uint32_t logged_font_draws = 0u;
         uint32_t cream_draw_seq = 0;
@@ -3732,26 +3754,31 @@ void DestroyCachedTexture(VkDevice dev, VmaAllocator alloc, CachedTexture &tex) 
     tex = {};
 }
 
-const CachedTexture *GetOrUploadTexture(
+const CachedTexture *GetOrUploadTextureWithPool(
     EdenVkMaxwellGpu *gpu,
     uint32_t tic_idx,
     uint32_t tsc_idx,
+    uint64_t tic_base,
+    uint32_t tic_limit,
+    uint64_t tsc_base,
+    uint32_t tsc_limit,
+    bool is_compute,
     uint64_t *out_tex_va = nullptr,
     int *out_rt_hit = nullptr
 ) {
     if (out_tex_va) *out_tex_va = 0ULL;
     if (out_rt_hit) *out_rt_hit = 0;
-    if (!gpu || gpu->tic_addr == 0) {
+    if (!gpu || tic_base == 0ULL) {
         return nullptr;
     }
-    if (gpu->tic_limit != 0u && tic_idx > gpu->tic_limit) {
+    if (tic_limit != 0u && tic_idx > tic_limit) {
         return nullptr;
     }
     const uint64_t tic_off = static_cast<uint64_t>(tic_idx) * 32ULL;
-    if (gpu->tic_addr > UINT64_MAX - tic_off) {
+    if (tic_base > UINT64_MAX - tic_off) {
         return nullptr;
     }
-    const uint64_t tic_va = gpu->tic_addr + tic_off;
+    const uint64_t tic_va = tic_base + tic_off;
     uint32_t tic[8]{};
     if (!CopyFromGpuVa(gpu, tic_va, tic, sizeof(tic))) {
         return nullptr;
@@ -3795,11 +3822,11 @@ const CachedTexture *GetOrUploadTexture(
 
     uint32_t tsc[8]{};
     bool has_tsc = false;
-    if (gpu->tsc_addr != 0) {
-        if (gpu->tsc_limit == 0u || tsc_idx <= gpu->tsc_limit) {
+    if (tsc_base != 0ULL) {
+        if (tsc_limit == 0u || tsc_idx <= tsc_limit) {
             const uint64_t tsc_off = static_cast<uint64_t>(tsc_idx) * 32ULL;
-            if (gpu->tsc_addr <= UINT64_MAX - tsc_off &&
-                CopyFromGpuVa(gpu, gpu->tsc_addr + tsc_off, tsc, sizeof(tsc))) {
+            if (tsc_base <= UINT64_MAX - tsc_off &&
+                CopyFromGpuVa(gpu, tsc_base + tsc_off, tsc, sizeof(tsc))) {
                 has_tsc = true;
             } else {
                 std::memset(tsc, 0, sizeof(tsc));
@@ -3928,13 +3955,17 @@ const CachedTexture *GetOrUploadTexture(
             return nullptr;
         };
 
+        const VkPipelineStageFlags sample_dst_stage =
+            is_compute
+                ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                : (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         if (dt) {
             const bool sampled_written_in_batch =
                 gpu->batch_open && !gpu->batch_written_rt_addrs.empty() &&
                 (has_addr(dt->key.addr) || has_addr(tex_va));
             if (TransitionDepthTargetLayoutInline(
                     gpu, *dt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                    sample_dst_stage,
                     VK_ACCESS_SHADER_READ_BIT, sampled_written_in_batch)) {
                 if (GpuTraceEnabled() &&
                     gpu->trace.logged_rt_dim_mismatch < 16u &&
@@ -3966,7 +3997,7 @@ const CachedTexture *GetOrUploadTexture(
                 (has_addr(sampled_addr) || has_addr(tex_va));
             if (TransitionRtLayoutInline(
                     gpu, *rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                    sample_dst_stage,
                     VK_ACCESS_SHADER_READ_BIT, sampled_written_in_batch)) {
                 if (GpuTraceEnabled() &&
                     gpu->trace.logged_rt_dim_mismatch < 16u &&
@@ -4386,8 +4417,12 @@ const CachedTexture *GetOrUploadTexture(
         b2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b2.image = tex.image;
         b2.subresourceRange = rng;
+        const VkPipelineStageFlags upload_dst_stage =
+            is_compute
+                ? (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+                : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         vkCmdPipelineBarrier(gpu->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &b2);
+                             upload_dst_stage, 0u, 0u, nullptr, 0u, nullptr, 1u, &b2);
 
         if (vkEndCommandBuffer(gpu->cmd_buf) != VK_SUCCESS) {
             break;
@@ -4451,6 +4486,26 @@ const CachedTexture *GetOrUploadTexture(
     log_tic_once(false, format_fallback_rgba, true);
     auto [inserted, _] = gpu->texture_cache.emplace(key, tex);
     return &inserted->second;
+}
+
+const CachedTexture *GetOrUploadTexture(
+    EdenVkMaxwellGpu *gpu,
+    uint32_t tic_idx,
+    uint32_t tsc_idx,
+    uint64_t *out_tex_va = nullptr,
+    int *out_rt_hit = nullptr
+) {
+    if (!gpu) {
+        if (out_tex_va) *out_tex_va = 0ULL;
+        if (out_rt_hit) *out_rt_hit = 0;
+        return nullptr;
+    }
+    return GetOrUploadTextureWithPool(
+        gpu, tic_idx, tsc_idx,
+        gpu->tic_addr, gpu->tic_limit,
+        gpu->tsc_addr, gpu->tsc_limit,
+        false, out_tex_va, out_rt_hit
+    );
 }
 
 const CachedTexture *GetOrCreateFallbackWhiteTexture(EdenVkMaxwellGpu *gpu) {
@@ -4555,7 +4610,8 @@ const CachedTexture *GetOrCreateFallbackWhiteTexture(EdenVkMaxwellGpu *gpu) {
         b2.image = tex.image;
         b2.subresourceRange = rng;
         vkCmdPipelineBarrier(gpu->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &b2);
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0u, 0u, nullptr, 0u, nullptr, 1u, &b2);
 
         if (vkEndCommandBuffer(gpu->cmd_buf) != VK_SUCCESS) break;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0u, nullptr, nullptr, 1u, &gpu->cmd_buf, 0u, nullptr};
@@ -9318,6 +9374,914 @@ void ExecuteFermi2DBlit(EdenVkMaxwellGpu *gpu) {
     gpu->dma_generation++;
 }
 
+struct ComputeCbDesc {
+    uint64_t addr = 0ULL;
+    uint32_t size = 0u;
+    bool enabled = false;
+};
+
+class ComputeEnvironment final : public Shader::Environment {
+public:
+    ComputeEnvironment(const EdenVkMaxwellGpu *gpu_in,
+                       uint64_t program_base_in,
+                       u32 start_address_in,
+                       u32 cached_base_in,
+                       std::span<const u64> code_words,
+                       uint32_t bx_in,
+                       uint32_t by_in,
+                       uint32_t bz_in,
+                       uint32_t shmem_size_in,
+                       uint32_t local_mem_size_in,
+                       const std::array<ComputeCbDesc, 8> &cbs_in,
+                       uint64_t tic_addr_in,
+                       uint32_t tic_limit_in)
+        : gpu_{gpu_in},
+          program_base_{program_base_in},
+          cached_base_{cached_base_in},
+          code_{code_words},
+          bx_{bx_in},
+          by_{by_in},
+          bz_{bz_in},
+          shmem_size_{shmem_size_in},
+          local_mem_size_{local_mem_size_in},
+          cbs_{cbs_in},
+          tic_addr_{tic_addr_in},
+          tic_limit_{tic_limit_in} {
+        stage = Shader::Stage::Compute;
+        start_address = start_address_in;
+        is_proprietary_driver = (TextureBoundBuffer() == 2u);
+    }
+
+    [[nodiscard]] u64 ReadInstruction(u32 address) override {
+        if (address >= cached_base_ && ((address - cached_base_) / sizeof(u64)) < code_.size()) {
+            return code_[(address - cached_base_) / sizeof(u64)];
+        }
+        u64 insn = 0ULL;
+        if (!gpu_ || program_base_ > UINT64_MAX - address ||
+            !CopyFromGpuVa(gpu_, program_base_ + address, &insn, sizeof(insn))) {
+            throw Shader::LogicError("Compute ReadInstruction out of bounds at 0x{:x}", address);
+        }
+        return insn;
+    }
+
+    [[nodiscard]] u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override {
+        if (!gpu_ || cbuf_index >= cbs_.size()) {
+            return 0u;
+        }
+        const auto &cb = cbs_[cbuf_index];
+        if (!cb.enabled || cb.addr == 0ULL ||
+            static_cast<uint64_t>(cbuf_offset) + 4ULL > cb.size ||
+            cb.addr > UINT64_MAX - cbuf_offset) {
+            return 0u;
+        }
+        u32 val = 0u;
+        (void)CopyFromGpuVa(gpu_, cb.addr + cbuf_offset, &val, sizeof(val));
+        return val;
+    }
+
+    [[nodiscard]] Shader::TextureType ReadTextureType(u32 raw_handle) override {
+        uint32_t tic[8]{};
+        if (!ReadTicEntry(raw_handle, tic)) {
+            return Shader::TextureType::Color2D;
+        }
+        return DecodeTicTextureType(tic);
+    }
+
+    [[nodiscard]] Shader::TexturePixelFormat ReadTexturePixelFormat(u32 raw_handle) override {
+        uint32_t tic[8]{};
+        if (!ReadTicEntry(raw_handle, tic)) {
+            return Shader::TexturePixelFormat::A8B8G8R8_UNORM;
+        }
+        return DecodeTicFormat(tic).shader_format;
+    }
+
+    [[nodiscard]] bool IsTexturePixelFormatInteger(u32 raw_handle) override {
+        uint32_t tic[8]{};
+        if (!ReadTicEntry(raw_handle, tic)) {
+            return false;
+        }
+        return DecodeTicFormat(tic).is_integer;
+    }
+
+    [[nodiscard]] u32 ReadViewportTransformState() override {
+        return 1u;
+    }
+
+    [[nodiscard]] u32 TextureBoundBuffer() const override {
+        return gpu_ ? gpu_->compute_tex_cb_index : 0u;
+    }
+
+    [[nodiscard]] u32 LocalMemorySize() const override {
+        return local_mem_size_;
+    }
+
+    [[nodiscard]] u32 SharedMemorySize() const override {
+        return shmem_size_;
+    }
+
+    [[nodiscard]] std::array<u32, 3> WorkgroupSize() const override {
+        return {bx_, by_, bz_};
+    }
+
+    [[nodiscard]] bool HasHLEMacroState() const override {
+        return false;
+    }
+
+    [[nodiscard]] std::optional<Shader::ReplaceConstant> GetReplaceConstBuffer(u32 bank,
+                                                                               u32 offset) override {
+        (void)bank;
+        (void)offset;
+        return std::nullopt;
+    }
+
+    void Dump(u64 pipeline_hash, u64 shader_hash) override {
+        (void)pipeline_hash;
+        (void)shader_hash;
+    }
+
+private:
+    bool ReadTicEntry(u32 raw_handle, uint32_t out_tic[8]) const {
+        if (!gpu_ || tic_addr_ == 0ULL) {
+            return false;
+        }
+        const uint32_t tic_idx = raw_handle & 0xFFFFFu;
+        if (tic_limit_ != 0u && tic_idx > tic_limit_) {
+            return false;
+        }
+        const uint64_t off = static_cast<uint64_t>(tic_idx) * 32ULL;
+        if (tic_addr_ > UINT64_MAX - off) {
+            return false;
+        }
+        return CopyFromGpuVa(gpu_, tic_addr_ + off, out_tic, 32ULL);
+    }
+
+    const EdenVkMaxwellGpu *gpu_;
+    uint64_t program_base_;
+    u32 cached_base_;
+    std::span<const u64> code_;
+    uint32_t bx_;
+    uint32_t by_;
+    uint32_t bz_;
+    uint32_t shmem_size_;
+    uint32_t local_mem_size_;
+    std::array<ComputeCbDesc, 8> cbs_;
+    uint64_t tic_addr_;
+    uint32_t tic_limit_;
+};
+
+const CachedComputePipeline *GetOrCreateComputePipeline(
+    EdenVkMaxwellGpu *gpu,
+    uint64_t shader_va,
+    uint32_t prog_start,
+    uint32_t bx,
+    uint32_t by,
+    uint32_t bz,
+    uint32_t shmem_size,
+    uint32_t local_mem_size,
+    const std::array<ComputeCbDesc, 8> &cbs,
+    uint64_t eff_tic_addr,
+    uint32_t eff_tic_limit
+) {
+    if (!gpu || !gpu->vk_ctx || !gpu->vk_ctx->device) {
+        return nullptr;
+    }
+    const uint64_t avail = ClampAvailableGpuBytes(gpu, shader_va, kMaxShaderScanBytes);
+    if (avail < 16ULL) {
+        return nullptr;
+    }
+
+    const uint64_t hash_sz = std::min<uint64_t>(avail, 4096ULL);
+    std::vector<uint8_t> hash_tmp(static_cast<size_t>(hash_sz), 0u);
+    if (!CopyFromGpuVa(gpu, shader_va, hash_tmp.data(), hash_sz)) {
+        return nullptr;
+    }
+    uint64_t head0 = 0ULL;
+    uint64_t head1 = 0ULL;
+    std::memcpy(&head0, hash_tmp.data(), sizeof(head0));
+    std::memcpy(&head1, hash_tmp.data() + sizeof(head0), sizeof(head1));
+    if (head0 == 0ULL && head1 == 0ULL) {
+        return nullptr;
+    }
+
+    uint64_t key = 14695981039346656037ULL;
+    key = HashMix64(key, &shader_va, sizeof(shader_va));
+    key = HashMix64(key, &avail, sizeof(avail));
+    key = HashMix64(key, hash_tmp.data(), hash_tmp.size());
+    const uint32_t state_words[6] = {
+        bx, by, bz, shmem_size, local_mem_size, gpu->compute_tex_cb_index
+    };
+    key = HashMix64(key, state_words, sizeof(state_words));
+
+    if (auto it = gpu->compute_pipeline_cache.find(key); it != gpu->compute_pipeline_cache.end()) {
+        return &it->second;
+    }
+
+    std::vector<uint8_t> code_raw(static_cast<size_t>(avail), 0u);
+    if (!CopyFromGpuVa(gpu, shader_va, code_raw.data(), avail)) {
+        return nullptr;
+    }
+    const size_t word_count = code_raw.size() / sizeof(u64);
+    std::vector<u64> code_words(word_count);
+    std::memcpy(code_words.data(), code_raw.data(), word_count * sizeof(u64));
+
+    Shader::Info program_info{};
+    Shader::Backend::Bindings bindings{};
+    std::vector<uint32_t> spirv;
+    std::vector<UboSlotMap> ubo_slots;
+    std::vector<SsboSlotMap> ssbo_slots;
+    std::vector<TexBufSlotMap> texbuf_slots;
+    std::vector<ImgBufSlotMap> imgbuf_slots;
+    std::vector<TexSlotMap> tex_slots;
+    std::vector<ImgSlotMap> img_slots;
+
+    try {
+        Shader::Profile profile{};
+        profile.supported_spirv = 0x00010300u;
+        profile.unified_descriptor_binding = true;
+        profile.min_ssbo_alignment = 16;
+
+        Shader::HostTranslateInfo host_info{};
+        host_info.min_ssbo_alignment = 16;
+        host_info.ApplyDescriptorLimitPolicy();
+
+        ComputeEnvironment env{
+            gpu, gpu->compute_code_addr, prog_start, prog_start, code_words,
+            bx, by, bz, shmem_size, local_mem_size, cbs, eff_tic_addr, eff_tic_limit
+        };
+        Shader::ObjectPool<Shader::IR::Inst> inst_pool;
+        Shader::ObjectPool<Shader::IR::Block> block_pool;
+        Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_pool;
+        Shader::Maxwell::Flow::CFG cfg{env, flow_pool, env.StartAddress()};
+        Shader::IR::Program program{
+            Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg, host_info)
+        };
+
+        RecordStageDescriptors(0u, VK_SHADER_STAGE_COMPUTE_BIT, program.info,
+                               bindings.unified,
+                               ubo_slots, ssbo_slots, texbuf_slots, imgbuf_slots, tex_slots, img_slots);
+        Shader::RuntimeInfo rt_info{};
+        spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, rt_info, program, bindings);
+        program_info = std::move(program.info);
+    } catch (const std::exception &ex) {
+        if (GpuTraceEnabled() && gpu->trace.logged_pipe_exc < 16u) {
+            gpu->trace.logged_pipe_exc++;
+            std::fprintf(
+                stderr,
+                "[GPU_TRACE] comp_exc va=0x%llx blk=(%ux%ux%u) shmem=0x%x msg=%s\n",
+                static_cast<unsigned long long>(shader_va),
+                bx, by, bz, shmem_size, ex.what()
+            );
+            std::fflush(stderr);
+        }
+        return nullptr;
+    }
+
+    if (spirv.empty() || ubo_slots.size() > kMaxUboSlots) {
+        return nullptr;
+    }
+
+    VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
+    CachedComputePipeline cached{};
+    cached.info = std::move(program_info);
+    cached.bindings = bindings;
+    cached.ubo_slots = std::move(ubo_slots);
+    cached.ssbo_slots = std::move(ssbo_slots);
+    cached.texbuf_slots = std::move(texbuf_slots);
+    cached.imgbuf_slots = std::move(imgbuf_slots);
+    cached.tex_slots = std::move(tex_slots);
+    cached.img_slots = std::move(img_slots);
+    cached.cs_words = static_cast<uint32_t>(spirv.size());
+
+    auto cleanup_cached = [&]() {
+        if (cached.pipeline) vkDestroyPipeline(dev, cached.pipeline, nullptr);
+        if (cached.layout) vkDestroyPipelineLayout(dev, cached.layout, nullptr);
+        if (cached.dsl) vkDestroyDescriptorSetLayout(dev, cached.dsl, nullptr);
+        if (cached.cs_module) vkDestroyShaderModule(dev, cached.cs_module, nullptr);
+    };
+
+    VkShaderModuleCreateInfo sm_ci{};
+    sm_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    sm_ci.codeSize = spirv.size() * sizeof(uint32_t);
+    sm_ci.pCode = spirv.data();
+    if (vkCreateShaderModule(dev, &sm_ci, nullptr, &cached.cs_module) != VK_SUCCESS) {
+        cleanup_cached();
+        return nullptr;
+    }
+
+    const bool has_descriptors = !cached.ubo_slots.empty() || !cached.ssbo_slots.empty() ||
+                                 !cached.texbuf_slots.empty() || !cached.imgbuf_slots.empty() ||
+                                 !cached.tex_slots.empty() || !cached.img_slots.empty();
+    if (has_descriptors) {
+        std::vector<VkDescriptorSetLayoutBinding> layout_bindings;
+        for (const auto &slot : cached.ubo_slots) {
+            layout_bindings.push_back({slot.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        }
+        for (const auto &slot : cached.ssbo_slots) {
+            layout_bindings.push_back({slot.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        }
+        for (const auto &slot : cached.texbuf_slots) {
+            layout_bindings.push_back({slot.binding, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, slot.count, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        }
+        for (const auto &slot : cached.imgbuf_slots) {
+            layout_bindings.push_back({slot.binding, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, slot.count, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        }
+        for (const auto &slot : cached.tex_slots) {
+            layout_bindings.push_back({slot.binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, slot.count, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        }
+        for (const auto &slot : cached.img_slots) {
+            layout_bindings.push_back({slot.binding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, slot.count, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        }
+        VkDescriptorSetLayoutCreateInfo dsl_ci{};
+        dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dsl_ci.bindingCount = static_cast<uint32_t>(layout_bindings.size());
+        dsl_ci.pBindings = layout_bindings.data();
+        if (vkCreateDescriptorSetLayout(dev, &dsl_ci, nullptr, &cached.dsl) != VK_SUCCESS) {
+            cleanup_cached();
+            return nullptr;
+        }
+    }
+
+    VkPipelineLayoutCreateInfo pl_ci{};
+    pl_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pl_ci.setLayoutCount = cached.dsl ? 1u : 0u;
+    pl_ci.pSetLayouts = cached.dsl ? &cached.dsl : nullptr;
+    if (vkCreatePipelineLayout(dev, &pl_ci, nullptr, &cached.layout) != VK_SUCCESS) {
+        cleanup_cached();
+        return nullptr;
+    }
+
+    VkComputePipelineCreateInfo cp_ci{};
+    cp_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cp_ci.stage.module = cached.cs_module;
+    cp_ci.stage.pName = "main";
+    cp_ci.layout = cached.layout;
+    if (vkCreateComputePipelines(dev, gpu->vk_pipeline_cache, 1u, &cp_ci, nullptr, &cached.pipeline) != VK_SUCCESS) {
+        cleanup_cached();
+        return nullptr;
+    }
+
+    auto [ins, ok] = gpu->compute_pipeline_cache.emplace(key, std::move(cached));
+    (void)ok;
+    return &ins->second;
+}
+
+void ExecuteComputeDispatch(EdenVkMaxwellGpu *gpu) {
+    if (!gpu) {
+        return;
+    }
+    (void)FlushPendingDraws(gpu);
+    if (!gpu->vk_ctx || !gpu->vk_ctx->device || !gpu->vk_ctx->graphics_queue ||
+        !gpu->allocator || gpu->compute_qmd_addr == 0ULL) {
+        return;
+    }
+
+    uint32_t qmd[64]{};
+    if (!CopyFromGpuVa(gpu, gpu->compute_qmd_addr, qmd, sizeof(qmd))) {
+        return;
+    }
+
+    const uint32_t prog_start = qmd[0x8];
+    const bool linked_tsc = ((qmd[0xB] >> 30) & 1u) != 0u;
+    const uint32_t gx = qmd[0xC] & 0x7FFFFFFFu;
+    const uint32_t gy = qmd[0xD] & 0xFFFFu;
+    const uint32_t gz = (qmd[0xD] >> 16) & 0xFFFFu;
+    const uint32_t shmem_size = qmd[0x11] & 0x3FFFFu;
+    const uint32_t bx = (qmd[0x12] >> 16) & 0xFFFFu;
+    const uint32_t by = qmd[0x13] & 0xFFFFu;
+    const uint32_t bz = (qmd[0x13] >> 16) & 0xFFFFu;
+    if (gx == 0u || gy == 0u || gz == 0u || bx == 0u || by == 0u || bz == 0u) {
+        return;
+    }
+
+    const uint32_t cb_valid_mask = qmd[0x14] & 0xFFu;
+    std::array<ComputeCbDesc, 8> cbs{};
+    for (uint32_t i = 0u; i < 8u; i++) {
+        const uint32_t w0 = qmd[0x1D + 2u * i];
+        const uint32_t w1 = qmd[0x1E + 2u * i];
+        cbs[i].addr = (static_cast<uint64_t>(w1 & 0xFFu) << 32) | static_cast<uint64_t>(w0);
+        cbs[i].size = (w1 >> 15) & 0x1FFFFu;
+        cbs[i].enabled = ((cb_valid_mask >> i) & 1u) != 0u && cbs[i].addr != 0ULL;
+    }
+
+    const uint32_t local_pos = qmd[0x2D] & 0xFFFFFu;
+    const uint32_t local_neg = qmd[0x2E] & 0xFFFFFu;
+    const uint32_t local_mem_size = (local_pos + local_neg > 0u) ? (local_pos + local_neg) : 0x1000u;
+
+    if (gpu->compute_code_addr > UINT64_MAX - prog_start) {
+        return;
+    }
+    const uint64_t shader_va = gpu->compute_code_addr + prog_start;
+
+    const uint64_t eff_tic_addr = gpu->compute_tic_addr ? gpu->compute_tic_addr : gpu->tic_addr;
+    const uint32_t eff_tic_limit = gpu->compute_tic_addr ? gpu->compute_tic_limit : gpu->tic_limit;
+    const uint64_t eff_tsc_addr = gpu->compute_tsc_addr ? gpu->compute_tsc_addr : gpu->tsc_addr;
+    const uint32_t eff_tsc_limit = gpu->compute_tsc_addr ? gpu->compute_tsc_limit : gpu->tsc_limit;
+
+    const CachedComputePipeline *pipe = GetOrCreateComputePipeline(
+        gpu, shader_va, prog_start, bx, by, bz, shmem_size, local_mem_size,
+        cbs, eff_tic_addr, eff_tic_limit
+    );
+    if (!pipe) {
+        if (GpuTraceEnabled() && gpu->trace.logged_comp_exec < 16u) {
+            gpu->trace.logged_comp_exec++;
+            std::fprintf(
+                stderr,
+                "[GPU_TRACE] comp_exec#%u va=0x%llx grid=(%ux%ux%u) ssbo=0 ubo=0 tex=0 ok=0\n",
+                gpu->trace.logged_comp_exec,
+                static_cast<unsigned long long>(shader_va),
+                gx, gy, gz
+            );
+            std::fflush(stderr);
+        }
+        return;
+    }
+
+    auto read_cb_u32 = [&](uint32_t cbuf_idx, uint32_t offset) -> uint32_t {
+        if (cbuf_idx >= cbs.size()) return 0u;
+        const auto &cb = cbs[cbuf_idx];
+        if (!cb.enabled || cb.addr == 0ULL ||
+            static_cast<uint64_t>(offset) + 4ULL > cb.size ||
+            cb.addr > UINT64_MAX - offset) {
+            return 0u;
+        }
+        uint32_t v = 0u;
+        (void)CopyFromGpuVa(gpu, cb.addr + offset, &v, sizeof(v));
+        return v;
+    };
+    auto read_cb_u64 = [&](uint32_t cbuf_idx, uint32_t offset) -> uint64_t {
+        if (cbuf_idx >= cbs.size()) return 0ULL;
+        const auto &cb = cbs[cbuf_idx];
+        if (!cb.enabled || cb.addr == 0ULL ||
+            static_cast<uint64_t>(offset) + 8ULL > cb.size ||
+            cb.addr > UINT64_MAX - offset) {
+            return 0ULL;
+        }
+        uint64_t v = 0ULL;
+        (void)CopyFromGpuVa(gpu, cb.addr + offset, &v, sizeof(v));
+        return v;
+    };
+    auto clamp_bytes = [&](uint64_t va, uint64_t max_bytes) -> uint64_t {
+        if (va == 0ULL || max_bytes == 0ULL) return 0ULL;
+        if (max_bytes < 32ULL) {
+            uint64_t dummy = 0ULL;
+            if (ResolveGpuVa(gpu, va, max_bytes, dummy)) {
+                return max_bytes;
+            }
+            for (uint64_t n = max_bytes; n >= 4ULL; n -= 4ULL) {
+                if (ResolveGpuVa(gpu, va, n, dummy)) {
+                    return n;
+                }
+            }
+            return 0ULL;
+        }
+        return ClampAvailableGpuBytes(gpu, va, max_bytes);
+    };
+
+    if (!pipe->info.image_descriptors.empty() && eff_tic_addr != 0ULL) {
+        for (const auto &img_desc : pipe->info.image_descriptors) {
+            for (uint32_t c = 0u; c < img_desc.count; c++) {
+                const uint32_t raw_handle = read_cb_u32(
+                    img_desc.cbuf_index,
+                    img_desc.cbuf_offset + (c << img_desc.size_shift)
+                );
+                const uint32_t tic_idx = raw_handle & 0xFFFFFu;
+                if (eff_tic_limit != 0u && tic_idx > eff_tic_limit) {
+                    continue;
+                }
+                const uint64_t tic_off = static_cast<uint64_t>(tic_idx) * 32ULL;
+                if (eff_tic_addr > UINT64_MAX - tic_off) {
+                    continue;
+                }
+                uint32_t tic[8]{};
+                if (!CopyFromGpuVa(gpu, eff_tic_addr + tic_off, tic, sizeof(tic))) {
+                    continue;
+                }
+                const uint64_t img_va =
+                    (static_cast<uint64_t>(tic[2] & 0xFFFFu) << 32) | static_cast<uint64_t>(tic[1]);
+                int att_idx = 0;
+                if (img_va != 0ULL && FindCachedRtAttachmentByGpuVa(gpu, img_va, att_idx) != nullptr) {
+                    if (GpuTraceEnabled() && gpu->trace.logged_comp_img_rt < 16u) {
+                        gpu->trace.logged_comp_img_rt++;
+                        std::fprintf(
+                            stderr,
+                            "[GPU_TRACE] comp_img_rt#%u va=0x%llx img_va=0x%llx att=%d written=%d\n",
+                            gpu->trace.logged_comp_img_rt,
+                            static_cast<unsigned long long>(shader_va),
+                            static_cast<unsigned long long>(img_va),
+                            att_idx,
+                            img_desc.is_written ? 1 : 0
+                        );
+                        std::fflush(stderr);
+                    }
+                }
+            }
+        }
+    }
+
+    struct TempCompBuffer {
+        VkBuffer buf = VK_NULL_HANDLE;
+        VmaAllocation alloc = VK_NULL_HANDLE;
+        VmaAllocationInfo info{};
+        VkDeviceSize size = 0;
+        uint64_t guest_va = 0;
+        uint64_t copy_bytes = 0;
+        bool readback = false;
+    };
+
+    VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
+    VkQueue queue = static_cast<VkQueue>(gpu->vk_ctx->graphics_queue);
+
+    std::vector<TempCompBuffer> temp_ubos;
+    std::vector<TempCompBuffer> temp_ssbos;
+    std::vector<std::pair<VkSampler, VkImageView>> resolved_texs;
+    VkDescriptorPool temp_pool = VK_NULL_HANDLE;
+    VkDescriptorSet temp_ds = VK_NULL_HANDLE;
+    bool ok = false;
+
+    auto create_temp_buf = [&](VkDeviceSize buf_sz, VkBufferUsageFlags usage, bool host_random, TempCompBuffer &out) -> bool {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = buf_sz;
+        bci.usage = usage;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VmaAllocationCreateInfo vaci{};
+        vaci.usage = VMA_MEMORY_USAGE_AUTO;
+        vaci.flags = host_random
+                         ? (VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT)
+                         : (VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                            VMA_ALLOCATION_CREATE_HOST_ACCESS_ALLOW_TRANSFER_INSTEAD_BIT |
+                            VMA_ALLOCATION_CREATE_MAPPED_BIT);
+        vaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        if (vmaCreateBuffer(gpu->allocator, &bci, &vaci, &out.buf, &out.alloc, &out.info) != VK_SUCCESS ||
+            !out.info.pMappedData) {
+            if (out.buf) {
+                vmaDestroyBuffer(gpu->allocator, out.buf, out.alloc);
+                out = {};
+            }
+            return false;
+        }
+        out.size = buf_sz;
+        return true;
+    };
+
+    auto cleanup_temp = [&]() {
+        if (temp_pool != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(dev, temp_pool, nullptr);
+            temp_pool = VK_NULL_HANDLE;
+        }
+        for (auto &b : temp_ssbos) {
+            if (b.buf && gpu->allocator) vmaDestroyBuffer(gpu->allocator, b.buf, b.alloc);
+        }
+        for (auto &b : temp_ubos) {
+            if (b.buf && gpu->allocator) vmaDestroyBuffer(gpu->allocator, b.buf, b.alloc);
+        }
+    };
+
+    do {
+        /* 1. Prepare UBO buffers */
+        temp_ubos.resize(pipe->ubo_slots.size());
+        bool alloc_ok = true;
+        for (size_t s = 0; s < pipe->ubo_slots.size(); s++) {
+            const auto &slot = pipe->ubo_slots[s];
+            const ComputeCbDesc cb = (slot.cbuf_slot < cbs.size()) ? cbs[slot.cbuf_slot] : ComputeCbDesc{};
+            uint64_t copy_sz = 0ULL;
+            if (cb.enabled && cb.addr != 0ULL && cb.size > 0u) {
+                const uint64_t req_sz = std::min<uint64_t>(cb.size, kUboSlotSize);
+                copy_sz = clamp_bytes(cb.addr, req_sz);
+            }
+            const VkDeviceSize buf_sz = std::max<VkDeviceSize>(
+                16ULL, static_cast<VkDeviceSize>((std::max<uint64_t>(copy_sz, 16ULL) + 15ULL) & ~15ULL)
+            );
+            if (!create_temp_buf(buf_sz, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false, temp_ubos[s])) {
+                alloc_ok = false;
+                break;
+            }
+            std::memset(temp_ubos[s].info.pMappedData, 0, static_cast<size_t>(buf_sz));
+            if (copy_sz > 0ULL) {
+                (void)CopyFromGpuVa(gpu, cb.addr, temp_ubos[s].info.pMappedData, copy_sz);
+            }
+            vmaFlushAllocation(gpu->allocator, temp_ubos[s].alloc, 0u, buf_sz);
+        }
+        if (!alloc_ok) break;
+
+        /* 2. Prepare SSBO buffers */
+        constexpr uint64_t kMaxCompSsboBytes = 16ULL * 1024ULL * 1024ULL;
+        temp_ssbos.resize(pipe->ssbo_slots.size());
+        for (size_t s = 0; s < pipe->ssbo_slots.size(); s++) {
+            const auto &slot = pipe->ssbo_slots[s];
+            const uint64_t ssbo_va = read_cb_u64(slot.cbuf_index, slot.cbuf_offset);
+            const uint64_t next_qword = read_cb_u64(slot.cbuf_index, slot.cbuf_offset + 8u);
+            const uint32_t ssbo_sz_lo = static_cast<uint32_t>(next_qword & 0xFFFFFFFFULL);
+            const uint32_t ssbo_sz_hi = static_cast<uint32_t>(next_qword >> 32);
+            const uint64_t req_sz = (ssbo_sz_hi == 0u && ssbo_sz_lo != 0u)
+                                        ? std::min<uint64_t>(ssbo_sz_lo, kMaxCompSsboBytes)
+                                        : kMaxCompSsboBytes;
+            const uint64_t avail = (ssbo_va != 0ULL) ? clamp_bytes(ssbo_va, req_sz) : 0ULL;
+            const VkDeviceSize buf_sz = (avail > 0ULL)
+                                            ? static_cast<VkDeviceSize>((avail + 15ULL) & ~15ULL)
+                                            : 256ULL;
+            if (!create_temp_buf(buf_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                 slot.is_written && avail > 0ULL, temp_ssbos[s])) {
+                alloc_ok = false;
+                break;
+            }
+            std::memset(temp_ssbos[s].info.pMappedData, 0, static_cast<size_t>(buf_sz));
+            if (avail > 0ULL && CopyFromGpuVa(gpu, ssbo_va, temp_ssbos[s].info.pMappedData, avail)) {
+                temp_ssbos[s].guest_va = ssbo_va;
+                temp_ssbos[s].copy_bytes = avail;
+                temp_ssbos[s].readback = slot.is_written;
+            }
+            vmaFlushAllocation(gpu->allocator, temp_ssbos[s].alloc, 0u, buf_sz);
+        }
+        if (!alloc_ok) break;
+
+        /* 3. Resolve textures */
+        if (!pipe->tex_slots.empty()) {
+            size_t total_tex = 0u;
+            for (const auto &slot : pipe->tex_slots) {
+                total_tex += slot.count;
+            }
+            resolved_texs.reserve(total_tex);
+
+            const bool saved_active_rt = gpu->has_active_rt;
+            const bool saved_active_depth = gpu->has_active_depth;
+            gpu->has_active_rt = false;
+            gpu->has_active_depth = false;
+
+            bool tex_ok = true;
+            for (size_t ti = 0u; ti < pipe->tex_slots.size(); ti++) {
+                const auto &slot = pipe->tex_slots[ti];
+                const Shader::TextureDescriptor *tdesc =
+                    (ti < pipe->info.texture_descriptors.size()) ? &pipe->info.texture_descriptors[ti] : nullptr;
+                for (uint32_t c = 0u; c < slot.count; c++) {
+                    const uint32_t shift = tdesc ? tdesc->size_shift : 2u;
+                    const uint32_t off = slot.cbuf_offset + (c << shift);
+                    uint32_t raw_handle = read_cb_u32(slot.cbuf_index, off);
+                    if (tdesc && tdesc->has_secondary) {
+                        const uint32_t sec_raw = read_cb_u32(
+                            tdesc->secondary_cbuf_index, tdesc->secondary_cbuf_offset
+                        );
+                        raw_handle = (raw_handle << tdesc->shift_left) |
+                                     (sec_raw << tdesc->secondary_shift_left);
+                    }
+                    const uint32_t tic_idx = raw_handle & 0xFFFFFu;
+                    const uint32_t tsc_idx = linked_tsc ? tic_idx : ((raw_handle >> 20) & 0xFFFu);
+                    const CachedTexture *tex = GetOrUploadTextureWithPool(
+                        gpu, tic_idx, tsc_idx,
+                        eff_tic_addr, eff_tic_limit,
+                        eff_tsc_addr, eff_tsc_limit,
+                        true
+                    );
+                    if (!tex) {
+                        tex = GetOrCreateFallbackWhiteTexture(gpu);
+                    }
+                    if (!tex) {
+                        tex_ok = false;
+                        break;
+                    }
+                    resolved_texs.push_back({tex->sampler, tex->view});
+                }
+                if (!tex_ok) break;
+            }
+
+            gpu->has_active_rt = saved_active_rt;
+            gpu->has_active_depth = saved_active_depth;
+            if (!tex_ok) break;
+
+            if (gpu->batch_open && !FlushPendingDraws(gpu)) {
+                break;
+            }
+        }
+
+        /* 4. Allocate & populate temporary descriptor set if needed */
+        if (pipe->dsl != VK_NULL_HANDLE) {
+            std::vector<VkDescriptorPoolSize> pool_sizes;
+            if (!pipe->ubo_slots.empty()) {
+                pool_sizes.push_back({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<uint32_t>(pipe->ubo_slots.size())});
+            }
+            if (!pipe->ssbo_slots.empty()) {
+                pool_sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(pipe->ssbo_slots.size())});
+            }
+            uint32_t texbuf_cnt = 0u;
+            for (const auto &s : pipe->texbuf_slots) texbuf_cnt += s.count;
+            if (texbuf_cnt > 0u) {
+                pool_sizes.push_back({VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, texbuf_cnt});
+            }
+            uint32_t imgbuf_cnt = 0u;
+            for (const auto &s : pipe->imgbuf_slots) imgbuf_cnt += s.count;
+            if (imgbuf_cnt > 0u) {
+                pool_sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, imgbuf_cnt});
+            }
+            if (!resolved_texs.empty()) {
+                pool_sizes.push_back({VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, static_cast<uint32_t>(resolved_texs.size())});
+            }
+            uint32_t img_cnt = 0u;
+            for (const auto &s : pipe->img_slots) img_cnt += s.count;
+            if (img_cnt > 0u) {
+                pool_sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, img_cnt});
+            }
+
+            VkDescriptorPoolCreateInfo dp_ci{};
+            dp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            dp_ci.maxSets = 1u;
+            dp_ci.poolSizeCount = static_cast<uint32_t>(pool_sizes.size());
+            dp_ci.pPoolSizes = pool_sizes.data();
+            if (vkCreateDescriptorPool(dev, &dp_ci, nullptr, &temp_pool) != VK_SUCCESS) {
+                break;
+            }
+
+            VkDescriptorSetAllocateInfo ds_ai{};
+            ds_ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            ds_ai.descriptorPool = temp_pool;
+            ds_ai.descriptorSetCount = 1u;
+            ds_ai.pSetLayouts = &pipe->dsl;
+            if (vkAllocateDescriptorSets(dev, &ds_ai, &temp_ds) != VK_SUCCESS) {
+                break;
+            }
+
+            gpu->scratch_buf_infos.clear();
+            gpu->scratch_img_infos.clear();
+            gpu->scratch_buf_views.clear();
+            gpu->scratch_writes.clear();
+            gpu->scratch_buf_infos.reserve(temp_ubos.size() + temp_ssbos.size());
+            gpu->scratch_img_infos.reserve(resolved_texs.size() + img_cnt);
+            gpu->scratch_buf_views.reserve(texbuf_cnt + imgbuf_cnt);
+
+            for (size_t s = 0; s < pipe->ubo_slots.size(); s++) {
+                gpu->scratch_buf_infos.push_back({temp_ubos[s].buf, 0u, temp_ubos[s].size});
+                VkWriteDescriptorSet w{};
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.dstSet = temp_ds;
+                w.dstBinding = pipe->ubo_slots[s].binding;
+                w.descriptorCount = 1u;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                w.pBufferInfo = &gpu->scratch_buf_infos.back();
+                gpu->scratch_writes.push_back(w);
+            }
+            for (size_t s = 0; s < pipe->ssbo_slots.size(); s++) {
+                gpu->scratch_buf_infos.push_back({temp_ssbos[s].buf, 0u, temp_ssbos[s].size});
+                VkWriteDescriptorSet w{};
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.dstSet = temp_ds;
+                w.dstBinding = pipe->ssbo_slots[s].binding;
+                w.descriptorCount = 1u;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                w.pBufferInfo = &gpu->scratch_buf_infos.back();
+                gpu->scratch_writes.push_back(w);
+            }
+            for (const auto &slot : pipe->texbuf_slots) {
+                const size_t first_bv = gpu->scratch_buf_views.size();
+                for (uint32_t c = 0u; c < slot.count; c++) {
+                    gpu->scratch_buf_views.push_back(gpu->fallback_texbuf_view);
+                }
+                VkWriteDescriptorSet w{};
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.dstSet = temp_ds;
+                w.dstBinding = slot.binding;
+                w.descriptorCount = slot.count;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+                w.pTexelBufferView = &gpu->scratch_buf_views[first_bv];
+                gpu->scratch_writes.push_back(w);
+            }
+            for (const auto &slot : pipe->imgbuf_slots) {
+                const size_t first_bv = gpu->scratch_buf_views.size();
+                for (uint32_t c = 0u; c < slot.count; c++) {
+                    gpu->scratch_buf_views.push_back(gpu->fallback_texbuf_view);
+                }
+                VkWriteDescriptorSet w{};
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.dstSet = temp_ds;
+                w.dstBinding = slot.binding;
+                w.descriptorCount = slot.count;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+                w.pTexelBufferView = &gpu->scratch_buf_views[first_bv];
+                gpu->scratch_writes.push_back(w);
+            }
+            size_t tex_cursor = 0u;
+            for (const auto &slot : pipe->tex_slots) {
+                const size_t first_img = gpu->scratch_img_infos.size();
+                for (uint32_t c = 0u; c < slot.count; c++) {
+                    const auto &tv = resolved_texs[tex_cursor++];
+                    gpu->scratch_img_infos.push_back({tv.first, tv.second, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+                }
+                VkWriteDescriptorSet w{};
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.dstSet = temp_ds;
+                w.dstBinding = slot.binding;
+                w.descriptorCount = slot.count;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                w.pImageInfo = &gpu->scratch_img_infos[first_img];
+                gpu->scratch_writes.push_back(w);
+            }
+            for (const auto &slot : pipe->img_slots) {
+                const size_t first_img = gpu->scratch_img_infos.size();
+                for (uint32_t c = 0u; c < slot.count; c++) {
+                    gpu->scratch_img_infos.push_back({VK_NULL_HANDLE, gpu->fallback_storage_view, VK_IMAGE_LAYOUT_GENERAL});
+                }
+                VkWriteDescriptorSet w{};
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.dstSet = temp_ds;
+                w.dstBinding = slot.binding;
+                w.descriptorCount = slot.count;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                w.pImageInfo = &gpu->scratch_img_infos[first_img];
+                gpu->scratch_writes.push_back(w);
+            }
+            if (!gpu->scratch_writes.empty()) {
+                vkUpdateDescriptorSets(dev, static_cast<uint32_t>(gpu->scratch_writes.size()),
+                                       gpu->scratch_writes.data(), 0u, nullptr);
+            }
+        }
+
+        /* 5. Record & submit compute dispatch */
+        if (vkResetFences(dev, 1u, &gpu->fence) != VK_SUCCESS ||
+            vkResetCommandPool(dev, gpu->cmd_pool, 0u) != VK_SUCCESS) {
+            break;
+        }
+        VkCommandBufferBeginInfo cbi{};
+        cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vkBeginCommandBuffer(gpu->cmd_buf, &cbi) != VK_SUCCESS) {
+            break;
+        }
+
+        vkCmdBindPipeline(gpu->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pipeline);
+        if (pipe->dsl != VK_NULL_HANDLE && temp_ds != VK_NULL_HANDLE) {
+            vkCmdBindDescriptorSets(gpu->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout,
+                                    0u, 1u, &temp_ds, 0u, nullptr);
+        }
+        vkCmdDispatch(gpu->cmd_buf, gx, gy, gz);
+
+        VkMemoryBarrier mem_barrier{};
+        mem_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mem_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mem_barrier.dstAccessMask =
+            VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+            VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+            VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(
+            gpu->cmd_buf,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 1u, &mem_barrier, 0u, nullptr, 0u, nullptr
+        );
+
+        if (vkEndCommandBuffer(gpu->cmd_buf) != VK_SUCCESS) {
+            break;
+        }
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1u;
+        si.pCommandBuffers = &gpu->cmd_buf;
+        if (vkQueueSubmit(queue, 1u, &si, gpu->fence) != VK_SUCCESS) {
+            break;
+        }
+        if (vkWaitForFences(dev, 1u, &gpu->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            (void)vkQueueWaitIdle(queue);
+            break;
+        }
+
+        /* 6. Read back written SSBOs to guest RAM */
+        bool wrote_guest = false;
+        for (const auto &ssbo : temp_ssbos) {
+            if (!ssbo.readback || ssbo.guest_va == 0ULL || ssbo.copy_bytes == 0ULL) {
+                continue;
+            }
+            vmaInvalidateAllocation(gpu->allocator, ssbo.alloc, 0u, ssbo.size);
+            if (WriteToGpuVa(gpu, ssbo.guest_va, ssbo.info.pMappedData, ssbo.copy_bytes)) {
+                wrote_guest = true;
+            }
+        }
+        if (wrote_guest) {
+            gpu->dma_generation++;
+        }
+        ok = true;
+    } while (false);
+
+    cleanup_temp();
+
+    if (GpuTraceEnabled() && gpu->trace.logged_comp_exec < 16u) {
+        gpu->trace.logged_comp_exec++;
+        std::fprintf(
+            stderr,
+            "[GPU_TRACE] comp_exec#%u va=0x%llx grid=(%ux%ux%u) ssbo=%zu ubo=%zu tex=%zu ok=%d\n",
+            gpu->trace.logged_comp_exec,
+            static_cast<unsigned long long>(shader_va),
+            gx, gy, gz,
+            pipe->ssbo_slots.size(),
+            pipe->ubo_slots.size(),
+            resolved_texs.size(),
+            ok ? 1 : 0
+        );
+        std::fflush(stderr);
+    }
+}
+
 int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_t method, uint32_t value) {
     /* Puller methods < 0x40 */
     if (method < 0x40u) {
@@ -9489,6 +10453,9 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
             gpu->compute_tsc_addr =
                 (gpu->compute_tsc_addr & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value);
             return 0;
+        case 0x0559u:
+            gpu->compute_tsc_limit = value;
+            return 0;
         case 0x055Du:
             gpu->compute_tic_addr =
                 (gpu->compute_tic_addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32);
@@ -9496,6 +10463,9 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
         case 0x055Eu:
             gpu->compute_tic_addr =
                 (gpu->compute_tic_addr & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value);
+            return 0;
+        case 0x055Fu:
+            gpu->compute_tic_limit = value;
             return 0;
         case 0x0982u:
             gpu->compute_tex_cb_index = value & 0x1Fu;
@@ -9593,6 +10563,7 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
                 RecordCreamEvent(gpu, 3u, 0u, 0u, 0u, 0u,
                                  gpu->compute_qmd_addr, gpu->compute_code_addr);
             }
+            ExecuteComputeDispatch(gpu);
             return 0;
         case 0x00B2u:
         case 0x06C0u:
@@ -10135,6 +11106,13 @@ extern "C" void edenvk_maxwell_gpu_destroy(EdenVkMaxwellGpu *gpu) {
             if (cached.fs_module) vkDestroyShaderModule(dev, cached.fs_module, nullptr);
         }
         gpu->pipeline_cache.clear();
+        for (auto &[_, cached] : gpu->compute_pipeline_cache) {
+            if (cached.pipeline) vkDestroyPipeline(dev, cached.pipeline, nullptr);
+            if (cached.layout) vkDestroyPipelineLayout(dev, cached.layout, nullptr);
+            if (cached.dsl) vkDestroyDescriptorSetLayout(dev, cached.dsl, nullptr);
+            if (cached.cs_module) vkDestroyShaderModule(dev, cached.cs_module, nullptr);
+        }
+        gpu->compute_pipeline_cache.clear();
         for (auto &[_, tex] : gpu->texture_cache) {
             DestroyCachedTexture(dev, gpu->allocator, tex);
         }

@@ -2975,6 +2975,260 @@ int main() {
                 out = subprocess.check_output([str(bin_path)], text=True)
             self.assertIn("WC_OPT_AND_3D_TRACE_OK", out)
 
+    def test_b1c0_compute_dispatch_ssbo_on_gpu(self) -> None:
+        if sys.platform == "win32":
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "build_win_runner", REPO_ROOT / "scripts" / "build_win_runner.py"
+            )
+            mod = importlib.util.module_from_spec(spec)
+            assert spec.loader is not None
+            spec.loader.exec_module(mod)
+            try:
+                zig_bin = mod.discover_zig()
+            except FileNotFoundError:
+                self.skipTest("Zig not found on Windows")
+            obj_dir = RUNNER_DIR / "build_obj_win"
+        else:
+            cxx = shutil.which("g++") or shutil.which("c++")
+            if not cxx:
+                self.skipTest("No C++ compiler available")
+            obj_dir = RUNNER_DIR / "build_obj"
+
+        if not obj_dir.exists():
+            self.skipTest(f"{obj_dir} not built yet")
+
+        objs = [
+            str(p)
+            for p in sorted(obj_dir.rglob("*.o"))
+            if p.name != "main.o"
+        ]
+        if not objs:
+            self.skipTest(f"No object files in {obj_dir}")
+
+        harness = r"""
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "gpu_edenvk.h"
+#include "edenvk_maxwell_gpu.h"
+
+namespace {
+constexpr uint64_t kCtrlNoDep = 0x001FC000FC0007E0ULL;
+constexpr uint64_t kPredTrue = 7ULL << 16;
+
+constexpr uint64_t EncodeS2R(uint32_t dst, uint32_t sr) noexcept {
+    return (0xF0C8ULL << 48) | kPredTrue | (uint64_t(sr & 0xFFu) << 20) | uint64_t(dst & 0xFFu);
+}
+constexpr uint64_t EncodeShlImm(uint32_t dst, uint32_t src, uint32_t imm) noexcept {
+    return (0x3848ULL << 48) | kPredTrue | (uint64_t(imm & 0x7FFFFu) << 20) |
+           (uint64_t(src & 0xFFu) << 8) | uint64_t(dst & 0xFFu);
+}
+constexpr uint64_t EncodeLdc64(uint32_t dst, uint32_t src_reg, uint32_t index, uint32_t offset) noexcept {
+    return (0xEF90ULL << 48) | (5ULL << 48) | (uint64_t(index & 0x1Fu) << 36) | kPredTrue |
+           (uint64_t(offset & 0xFFFFu) << 20) | (uint64_t(src_reg & 0xFFu) << 8) | uint64_t(dst & 0xFFu);
+}
+constexpr uint64_t EncodeIaddReg(uint32_t dst, uint32_t src_a, uint32_t src_b) noexcept {
+    return (0x5C10ULL << 48) | kPredTrue | (uint64_t(src_b & 0xFFu) << 20) |
+           (uint64_t(src_a & 0xFFu) << 8) | uint64_t(dst & 0xFFu);
+}
+constexpr uint64_t EncodeIadd32i(uint32_t dst, uint32_t src_a, uint32_t imm32) noexcept {
+    return (0x1C00ULL << 48) | kPredTrue | (uint64_t(imm32) << 20) |
+           (uint64_t(src_a & 0xFFu) << 8) | uint64_t(dst & 0xFFu);
+}
+constexpr uint64_t EncodeLdgE32(uint32_t dst, uint32_t addr_reg) noexcept {
+    return (0xEED0ULL << 48) | (4ULL << 48) | (1ULL << 45) | kPredTrue |
+           (uint64_t(addr_reg & 0xFFu) << 8) | uint64_t(dst & 0xFFu);
+}
+constexpr uint64_t EncodeStgE32(uint32_t addr_reg, uint32_t data_reg) noexcept {
+    return (0xEED8ULL << 48) | (4ULL << 48) | (1ULL << 45) | kPredTrue |
+           (uint64_t(addr_reg & 0xFFu) << 8) | uint64_t(data_reg & 0xFFu);
+}
+constexpr uint64_t EncodeExitUnconditional() noexcept {
+    return (0xE300ULL << 48) | kPredTrue | 15ULL;
+}
+} // namespace
+
+int main() {
+    EdenVkContext vctx{};
+    std::memset(&vctx, 0, sizeof(vctx));
+    if (edenvk_init_device(&vctx) != 0) {
+        return 10;
+    }
+
+    constexpr size_t kScratchSize = 256u * 1024u;
+    std::vector<uint8_t> scratch(kScratchSize, 0u);
+
+    constexpr uint64_t kCodeBase = 0x8000ULL;
+    constexpr uint32_t kProgStart = 0x100u;
+    constexpr uint64_t kCb0Va = 0x4000ULL;
+    constexpr uint64_t kQmdVa = 0x6000ULL;
+    constexpr uint64_t kSsboVa = 0x10000ULL;
+    constexpr uint32_t kElemCount = 16u;
+
+    const std::array<uint64_t, 16> shader_words = {
+        kCtrlNoDep,
+        EncodeS2R(0u, 37u),
+        EncodeShlImm(4u, 0u, 2u),
+        EncodeLdc64(2u, 255u, 0u, 0x310u),
+        kCtrlNoDep,
+        EncodeIaddReg(2u, 2u, 4u),
+        EncodeLdgE32(5u, 2u),
+        EncodeIaddReg(6u, 5u, 5u),
+        kCtrlNoDep,
+        EncodeIaddReg(5u, 6u, 5u),
+        EncodeIadd32i(5u, 5u, 5u),
+        EncodeStgE32(2u, 5u),
+        kCtrlNoDep,
+        EncodeExitUnconditional(),
+        0ULL,
+        0ULL,
+    };
+    std::memcpy(scratch.data() + kCodeBase + kProgStart, shader_words.data(), sizeof(shader_words));
+
+    const uint64_t ssbo_desc_va = kSsboVa;
+    const uint32_t ssbo_desc_sz = kElemCount * sizeof(uint32_t);
+    std::memcpy(scratch.data() + kCb0Va + 0x310u, &ssbo_desc_va, sizeof(ssbo_desc_va));
+    std::memcpy(scratch.data() + kCb0Va + 0x318u, &ssbo_desc_sz, sizeof(ssbo_desc_sz));
+
+    uint32_t *ssbo_host = reinterpret_cast<uint32_t *>(scratch.data() + kSsboVa);
+    for (uint32_t i = 0u; i < kElemCount; i++) {
+        ssbo_host[i] = i + 1u;
+    }
+
+    std::array<uint32_t, 64> qmd{};
+    qmd[0x8] = kProgStart;
+    qmd[0xC] = kElemCount;
+    qmd[0xD] = 1u | (1u << 16);
+    qmd[0x12] = 1u << 16;
+    qmd[0x13] = 1u | (1u << 16);
+    qmd[0x14] = 1u; /* cb0 valid */
+    qmd[0x1D] = static_cast<uint32_t>(kCb0Va & 0xFFFFFFFFULL);
+    qmd[0x1E] = static_cast<uint32_t>(kCb0Va >> 32) | (0x400u << 15);
+    std::memcpy(scratch.data() + kQmdVa, qmd.data(), sizeof(qmd));
+
+    EdenVkMaxwellGpu *gpu = edenvk_maxwell_gpu_create(&vctx, scratch.data(), kScratchSize, nullptr);
+    if (!gpu) {
+        edenvk_destroy_device(&vctx);
+        return 11;
+    }
+    edenvk_set_gmmu_resolver(gpu, nullptr, nullptr);
+
+    auto pb_inc = [](uint32_t method, uint32_t count, uint32_t subch) -> uint32_t {
+        return (1u << 29) | ((count & 0x1FFFu) << 16) | ((subch & 7u) << 13) | (method & 0x1FFFu);
+    };
+    auto pb_imm = [](uint32_t method, uint32_t val, uint32_t subch) -> uint32_t {
+        return (4u << 29) | ((val & 0x1FFFu) << 16) | ((subch & 7u) << 13) | (method & 0x1FFFu);
+    };
+
+    const uint32_t pb[] = {
+        pb_inc(0x0582u, 2u, 1u),
+        static_cast<uint32_t>(kCodeBase >> 32),
+        static_cast<uint32_t>(kCodeBase & 0xFFFFFFFFULL),
+        pb_inc(0x00ADu, 1u, 1u),
+        static_cast<uint32_t>(kQmdVa >> 8),
+        pb_imm(0x00AFu, 0u, 1u),
+    };
+
+    int rc = 12;
+    if (edenvk_maxwell_gpu_submit(gpu, pb, sizeof(pb)) == 0) {
+        bool ok = true;
+        for (uint32_t i = 0u; i < kElemCount; i++) {
+            const uint32_t expected = (i + 1u) * 3u + 5u;
+            if (ssbo_host[i] != expected) {
+                std::fprintf(stderr, "first dispatch mismatch[%u]: got=%u exp=%u\n",
+                             i, ssbo_host[i], expected);
+                ok = false;
+                break;
+            }
+        }
+        /* Second dispatch exercises cached compute pipeline */
+        const uint32_t pb2[] = {
+            pb_imm(0x00AFu, 0u, 1u),
+        };
+        if (ok && edenvk_maxwell_gpu_submit(gpu, pb2, sizeof(pb2)) == 0) {
+            for (uint32_t i = 0u; i < kElemCount; i++) {
+                const uint32_t first = (i + 1u) * 3u + 5u;
+                const uint32_t expected2 = first * 3u + 5u;
+                if (ssbo_host[i] != expected2) {
+                    std::fprintf(stderr, "second dispatch mismatch[%u]: got=%u exp=%u\n",
+                                 i, ssbo_host[i], expected2);
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                std::printf("B1C0_COMPUTE_DISPATCH_SSBO_OK\n");
+                rc = 0;
+            }
+        }
+    }
+
+    edenvk_maxwell_gpu_destroy(gpu);
+    edenvk_destroy_device(&vctx);
+    return rc;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cpp_path = tdp / "b1c0_compute_dispatch_test.cpp"
+            cpp_path.write_text(harness, encoding="utf-8")
+
+            if sys.platform == "win32":
+                rsp_path = tdp / "objs.rsp"
+                rsp_path.write_text(
+                    "\n".join(Path(p).as_posix() for p in objs) + "\n",
+                    encoding="utf-8",
+                )
+                bin_path = tdp / "b1c0_compute_dispatch_test.exe"
+                cmd = [
+                    str(zig_bin),
+                    "c++",
+                    "-target", "x86_64-windows-gnu",
+                    "-std=c++20",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-DFMT_HEADER_ONLY",
+                    "-DVK_NO_PROTOTYPES",
+                    "-DWIN32_LEAN_AND_MEAN",
+                    "-DNOMINMAX",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{GPU_DIR}",
+                    str(cpp_path),
+                    f"@{rsp_path.as_posix()}",
+                    "-luser32", "-lkernel32", "-lole32", "-lwinmm", "-luuid", "-lgdi32",
+                    "-o", str(bin_path),
+                ]
+            else:
+                bin_path = tdp / "b1c0_compute_dispatch_test"
+                cmd = [
+                    cxx,
+                    "-std=c++20",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-pthread",
+                    "-DFMT_HEADER_ONLY",
+                    "-DVK_NO_PROTOTYPES",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{GPU_DIR}",
+                    str(cpp_path),
+                    *objs,
+                    "-ldl", "-lm",
+                    "-o", str(bin_path),
+                ]
+            subprocess.check_call(cmd)
+            out = subprocess.check_output([str(bin_path)], text=True)
+            self.assertIn("B1C0_COMPUTE_DISPATCH_SSBO_OK", out)
+
 
 if __name__ == "__main__":
     unittest.main()
