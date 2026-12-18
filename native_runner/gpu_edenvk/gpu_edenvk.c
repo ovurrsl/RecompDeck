@@ -1043,6 +1043,20 @@ static int edenvk_poll_events_locked(EdenVkContext *ctx) {
             if (kb_ly != 0) ly = edenvk_clamp_stick_i32(ly + kb_ly);
         }
     }
+    if (mask != ctx->last_buttons || lx != ctx->last_lx || ly != ctx->last_ly ||
+        rx != ctx->last_rx || ry != ctx->last_ry) {
+        static int trace_on = -1;
+        static uint32_t logged = 0;
+        if (trace_on < 0) {
+            const char *ev = getenv("RECOMPDECK_GPU_TRACE");
+            trace_on = (ev && ev[0] && strcmp(ev, "0") != 0) ? 1 : 0;
+        }
+        if (trace_on == 1 && logged < 16u) {
+            fprintf(stderr, "[HID_TRACE] #%u btns=0x%llx l=(%d,%d) r=(%d,%d)\n",
+                    ++logged, (unsigned long long)mask, lx, ly, rx, ry);
+            fflush(stderr);
+        }
+    }
     ctx->last_buttons = mask;
     ctx->last_lx = lx;
     ctx->last_ly = ly;
