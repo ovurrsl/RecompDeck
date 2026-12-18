@@ -70,6 +70,26 @@ def _branch_target_if_any(insn: int, pc: int) -> Optional[int]:
     return None
 
 
+_BACKWARD_MEM_BARRIER = (
+    "\n#ifdef _MSC_VER\n"
+    "  _ReadWriteBarrier();\n"
+    "#else\n"
+    '  __asm__ __volatile__("" ::: "memory");\n'
+    "#endif\n"
+)
+
+
+def _emit_branch_goto(target: int, pc: int, cond_expr: Optional[str] = None) -> str:
+    """Emit a C99 goto for an intra-function branch, adding a compiler barrier on backedges."""
+    goto_stmt = f"goto L_{target:010X};"
+    is_backward = target <= pc
+    if cond_expr is None:
+        return f"{{ {_BACKWARD_MEM_BARRIER} {goto_stmt} }}" if is_backward else goto_stmt
+    if is_backward:
+        return f"if {cond_expr} {{ {_BACKWARD_MEM_BARRIER} {goto_stmt} }}"
+    return f"if {cond_expr} {goto_stmt}"
+
+
 def _emit_add_flags(lhs: str, rhs: str, dst_stmt: str, is64: bool) -> str:
     if is64:
         return (
@@ -234,7 +254,7 @@ def decode_a64_instruction(
     if (insn & 0xFC000000) == 0x14000000:
         target = pc + _sign_extend(insn & 0x03FFFFFF, 26) * 4
         if target in label_set:
-            return f"goto L_{target:010X};"
+            return _emit_branch_goto(target, pc)
         if target in known_fn_pcs:
             return f"return recomp_fn_{target:010X}(api, x, sp);"
         return f"/* b 0x{target:X} (out-of-range) */"
@@ -249,7 +269,7 @@ def decode_a64_instruction(
         target = pc + _sign_extend((insn >> 5) & 0x7FFFF, 19) * 4
         cond = _cond_expr(insn & 0xF)
         if target in label_set:
-            return f"if {cond} goto L_{target:010X};"
+            return _emit_branch_goto(target, pc, cond)
         return f"/* b.cond 0x{target:X} */"
     # CBZ / CBNZ
     if (insn & 0x7E000000) == 0x34000000:
@@ -259,7 +279,7 @@ def decode_a64_instruction(
         target = pc + _sign_extend((insn >> 5) & 0x7FFFF, 19) * 4
         op = "!=" if is_nz else "=="
         if target in label_set:
-            return f"if ({_reg_read(rt, is64)} {op} 0) goto L_{target:010X};"
+            return _emit_branch_goto(target, pc, f"({_reg_read(rt, is64)} {op} 0)")
         return f"/* cb{'n' if is_nz else ''}z 0x{target:X} */"
     # TBZ / TBNZ
     if (insn & 0x7E000000) == 0x36000000:
@@ -269,7 +289,7 @@ def decode_a64_instruction(
         target = pc + _sign_extend((insn >> 5) & 0x3FFF, 14) * 4
         op = "!=" if is_nz else "=="
         if target in label_set:
-            return f"if (((({_reg_read(rt, True)}) >> {bit}) & 1ULL) {op} 0ULL) goto L_{target:010X};"
+            return _emit_branch_goto(target, pc, f"(((({_reg_read(rt, True)}) >> {bit}) & 1ULL) {op} 0ULL)")
         return f"/* tb{'n' if is_nz else ''}z 0x{target:X} */"
 
     # --- PC-relative Literal Loads: LDR Wt / LDR Xt / LDRSW Xt / PRFM #label ---
@@ -556,7 +576,8 @@ def decode_a64_instruction(
         tgt_expr = _reg_read((insn >> 5) & 0x1F)
         if label_set:
             cases = " ".join(f"case 0x{lbl:X}ULL: goto L_{lbl:010X};" for lbl in sorted(label_set))
-            return f"switch ({tgt_expr}) {{ {cases} default: return recomp_call_pc(api, {tgt_expr}, x, sp); }}"
+            barrier = f"{_BACKWARD_MEM_BARRIER} " if any(lbl <= pc for lbl in label_set) else ""
+            return f"{barrier}switch ({tgt_expr}) {{ {cases} default: return recomp_call_pc(api, {tgt_expr}, x, sp); }}"
         return f"return recomp_call_pc(api, {tgt_expr}, x, sp);"
     if (insn & 0xFFFFFC1F) == 0xD63F0000:
         return f"{{ uint64_t _t = {_reg_read((insn >> 5) & 0x1F)}; x[30] = 0x{pc + 4:X}ULL; x[0] = recomp_call_pc(api, _t, x, sp); }}"
