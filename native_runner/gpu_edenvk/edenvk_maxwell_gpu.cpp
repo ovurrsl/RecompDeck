@@ -771,6 +771,7 @@ struct EdenVkMaxwellGpu {
         uint64_t cream_start_use_seq = 0;
         uint64_t first_3d_present = 0ULL;
         uint32_t frame_draws = 0;
+        uint32_t frame_flushes = 0u;
         uint32_t frame_pipes_before = 0;
         uint64_t frame_ns_pipe = 0;
         uint64_t frame_ns_vb = 0;
@@ -2075,6 +2076,7 @@ void DestroyRenderTarget(EdenVkMaxwellGpu *gpu) {
 }
 
 bool FlushPendingDraws(EdenVkMaxwellGpu *gpu);
+bool EnsureBatchCmdOpen(EdenVkMaxwellGpu *gpu);
 
 bool EnsureStagingBuffer(EdenVkMaxwellGpu *gpu, VkDeviceSize need_bytes) {
     if (!gpu || !gpu->allocator || need_bytes == 0) {
@@ -2115,6 +2117,41 @@ bool EnsureStagingBuffer(EdenVkMaxwellGpu *gpu, VkDeviceSize need_bytes) {
         return false;
     }
     gpu->staging_cap = alloc_sz;
+    return true;
+}
+
+void EraseBatchWrittenAddr(EdenVkMaxwellGpu *gpu, uint64_t addr) {
+    if (!gpu || addr == 0ULL) {
+        return;
+    }
+    gpu->batch_written_rt_addrs.erase(
+        std::remove(gpu->batch_written_rt_addrs.begin(),
+                    gpu->batch_written_rt_addrs.end(), addr),
+        gpu->batch_written_rt_addrs.end());
+}
+
+bool EnsureBatchCmdOpen(EdenVkMaxwellGpu *gpu) {
+    if (!gpu || !gpu->vk_ctx || !gpu->vk_ctx->device || !gpu->draw_cmd_pool || !gpu->draw_cmd_buf) {
+        return false;
+    }
+    if (gpu->batch_open) {
+        return true;
+    }
+    VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
+    if (vkResetFences(dev, 1u, &gpu->fence) != VK_SUCCESS ||
+        vkResetCommandPool(dev, gpu->draw_cmd_pool, 0u) != VK_SUCCESS) {
+        return false;
+    }
+    VkCommandBufferBeginInfo cbi{};
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(gpu->draw_cmd_buf, &cbi) != VK_SUCCESS) {
+        return false;
+    }
+    gpu->batch_open = true;
+    gpu->batch_rp_open = false;
+    gpu->batch_draw_count = 0u;
+    gpu->batch_written_rt_addrs.clear();
     return true;
 }
 
@@ -2185,7 +2222,7 @@ bool TransitionRtLayout(
     return true;
 }
 
-bool TransitionRtDepthLayout(
+[[maybe_unused]] bool TransitionRtDepthLayout(
     EdenVkMaxwellGpu *gpu,
     CachedRenderTarget &rt,
     VkImageLayout target_layout,
@@ -2245,6 +2282,115 @@ bool TransitionRtDepthLayout(
         return false;
     }
     rt.depth_layout = target_layout;
+    return true;
+}
+
+bool TransitionRtLayoutInline(
+    EdenVkMaxwellGpu *gpu,
+    CachedRenderTarget &rt,
+    VkImageLayout target_layout,
+    VkPipelineStageFlags dst_stage,
+    VkAccessFlags dst_access,
+    bool force_barrier = false
+) {
+    if (!gpu || !gpu->vk_ctx || !gpu->vk_ctx->device) {
+        return false;
+    }
+    if (rt.color_layout == target_layout && !force_barrier) {
+        return true;
+    }
+    if (!EnsureBatchCmdOpen(gpu)) {
+        return false;
+    }
+    if (gpu->batch_rp_open) {
+        vkCmdEndRenderPass(gpu->draw_cmd_buf);
+        gpu->batch_rp_open = false;
+    }
+    const uint32_t cnt = std::clamp(rt.key.mrt_count, 1u, kMaxMrtCount);
+    std::array<VkImageMemoryBarrier, kMaxMrtCount> barriers{};
+    uint32_t barrier_cnt = 0u;
+    const VkAccessFlags src_access =
+        (rt.color_layout == VK_IMAGE_LAYOUT_UNDEFINED)
+            ? 0u
+            : (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+               VK_ACCESS_SHADER_READ_BIT);
+    const VkPipelineStageFlags src_stage =
+        (rt.color_layout == VK_IMAGE_LAYOUT_UNDEFINED)
+            ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+            : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (!rt.color_images[i]) continue;
+        VkImageMemoryBarrier &b = barriers[barrier_cnt++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = src_access;
+        b.dstAccessMask = dst_access;
+        b.oldLayout = rt.color_layout;
+        b.newLayout = target_layout;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = rt.color_images[i];
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    }
+    if (barrier_cnt > 0u) {
+        vkCmdPipelineBarrier(gpu->draw_cmd_buf, src_stage, dst_stage,
+                             0u, 0u, nullptr, 0u, nullptr,
+                             barrier_cnt, barriers.data());
+    }
+    rt.color_layout = target_layout;
+    EraseBatchWrittenAddr(gpu, rt.key.addr);
+    for (uint32_t i = 0; i < cnt; i++) {
+        EraseBatchWrittenAddr(gpu, rt.color_addrs[i]);
+    }
+    return true;
+}
+
+bool TransitionRtDepthLayoutInline(
+    EdenVkMaxwellGpu *gpu,
+    CachedRenderTarget &rt,
+    VkImageLayout target_layout,
+    VkPipelineStageFlags dst_stage,
+    VkAccessFlags dst_access,
+    bool force_barrier = false
+) {
+    if (!gpu || !gpu->vk_ctx || !gpu->vk_ctx->device || !rt.depth_image) {
+        return false;
+    }
+    if (rt.depth_layout == target_layout && !force_barrier) {
+        return true;
+    }
+    if (!EnsureBatchCmdOpen(gpu)) {
+        return false;
+    }
+    if (gpu->batch_rp_open) {
+        vkCmdEndRenderPass(gpu->draw_cmd_buf);
+        gpu->batch_rp_open = false;
+    }
+    VkImageMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcAccessMask = (rt.depth_layout == VK_IMAGE_LAYOUT_UNDEFINED)
+                          ? 0u
+                          : (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_SHADER_READ_BIT);
+    b.dstAccessMask = dst_access;
+    b.oldLayout = rt.depth_layout;
+    b.newLayout = target_layout;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = rt.depth_image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, 1u};
+    const VkPipelineStageFlags src_stage =
+        (rt.depth_layout == VK_IMAGE_LAYOUT_UNDEFINED)
+            ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+            : (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+               VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    vkCmdPipelineBarrier(gpu->draw_cmd_buf, src_stage, dst_stage,
+                         0u, 0u, nullptr, 0u, nullptr, 1u, &b);
+    rt.depth_layout = target_layout;
+    EraseBatchWrittenAddr(gpu, rt.depth_addr);
     return true;
 }
 
@@ -3294,41 +3440,33 @@ const CachedTexture *GetOrUploadTexture(
         int att_idx = 0;
         CachedRenderTarget *rt = FindCachedRtAttachmentByGpuVa(gpu, tex_va, att_idx);
         if (rt && rt->initialized && !(gpu->has_active_rt && rt->key == gpu->active_rt_key)) {
-            auto rt_written_in_batch = [&]() -> bool {
-                if (!gpu->batch_open || gpu->batch_written_rt_addrs.empty()) {
-                    return false;
-                }
-                auto has_addr = [&](uint64_t a) -> bool {
-                    return a != 0ULL &&
-                           std::find(gpu->batch_written_rt_addrs.begin(),
-                                     gpu->batch_written_rt_addrs.end(), a) !=
-                               gpu->batch_written_rt_addrs.end();
-                };
-                if (has_addr(rt->key.addr) || has_addr(rt->depth_addr)) {
-                    return true;
-                }
-                for (uint64_t ca : rt->color_addrs) {
-                    if (has_addr(ca)) {
-                        return true;
-                    }
-                }
-                return false;
-            };
-            if (rt_written_in_batch()) {
-                if (!FlushPendingDraws(gpu)) {
-                    log_tic_once(false, false, false);
-                    return nullptr;
-                }
-            }
             const bool is_depth = (att_idx == -1);
+            const uint64_t sampled_addr =
+                is_depth
+                    ? rt->depth_addr
+                    : ((att_idx >= 0 && att_idx < static_cast<int>(kMaxMrtCount) &&
+                        rt->color_addrs[att_idx] != 0ULL)
+                           ? rt->color_addrs[att_idx]
+                           : rt->key.addr);
+            auto has_addr = [&](uint64_t a) -> bool {
+                return a != 0ULL &&
+                       std::find(gpu->batch_written_rt_addrs.begin(),
+                                 gpu->batch_written_rt_addrs.end(), a) !=
+                           gpu->batch_written_rt_addrs.end();
+            };
+            const bool sampled_written_in_batch =
+                gpu->batch_open && !gpu->batch_written_rt_addrs.empty() &&
+                (has_addr(sampled_addr) || has_addr(tex_va));
             const bool layout_ok =
                 is_depth
-                    ? TransitionRtDepthLayout(gpu, *rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                              VK_ACCESS_SHADER_READ_BIT)
-                    : TransitionRtLayout(gpu, *rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                         VK_ACCESS_SHADER_READ_BIT);
+                    ? TransitionRtDepthLayoutInline(
+                          gpu, *rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                          VK_ACCESS_SHADER_READ_BIT, sampled_written_in_batch)
+                    : TransitionRtLayoutInline(
+                          gpu, *rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                          VK_ACCESS_SHADER_READ_BIT, sampled_written_in_batch);
             if (layout_ok) {
                 const uint32_t swiz_bits = (tic[0] >> 19) & 0xFFFu;
                 const uint32_t tsc0_val = has_tsc ? tsc[0] : 0u;
@@ -4863,6 +5001,7 @@ bool FlushPendingDraws(EdenVkMaxwellGpu *gpu) {
         sub_ok = (vkQueueSubmit(queue, 1u, &si, gpu->fence) == VK_SUCCESS) &&
                  (vkWaitForFences(dev, 1u, &gpu->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
         if (perf_3d) {
+            gpu->trace.frame_flushes++;
             const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - tp_sub_start).count();
             if (dt > 0) {
@@ -5347,18 +5486,18 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     auto active_rt_it = gpu->rt_cache.find(gpu->active_rt_key);
     if (active_rt_it != gpu->rt_cache.end() && active_rt_it->second.initialized) {
         if (active_rt_it->second.color_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
-            (void)TransitionRtLayout(gpu, active_rt_it->second,
-                                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                     VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+            (void)TransitionRtLayoutInline(gpu, active_rt_it->second,
+                                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                           VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
         }
         if (active_rt_it->second.depth_layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-            (void)TransitionRtDepthLayout(gpu, active_rt_it->second,
-                                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                          VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                                              VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+            (void)TransitionRtDepthLayoutInline(gpu, active_rt_it->second,
+                                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                                    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
         }
     }
 
@@ -5429,7 +5568,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
 
     /* Step 3: Flush-before-alloc check and oversized single-draw growth */
     if (gpu->batch_open &&
-        (gpu->batch_draw_count >= 256u ||
+        (gpu->batch_draw_count >= 1024u ||
          gpu->ib_cursor + need_ib > gpu->ib_cap ||
          gpu->vb_cursor + need_vb > gpu->vb_cap ||
          gpu->ubo_cursor + need_ubo > gpu->ubo_cap ||
@@ -5805,27 +5944,11 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     }
 
     /* Step 6: Begin batch command buffer if !gpu->batch_open */
-    if (!gpu->batch_open) {
-        if (vkResetFences(dev, 1u, &gpu->fence) != VK_SUCCESS ||
-            vkResetCommandPool(dev, gpu->draw_cmd_pool, 0u) != VK_SUCCESS) {
-            if (GpuTraceEnabled()) {
-                gpu->trace.rp_submit_err++;
-            }
-            return -1;
+    if (!EnsureBatchCmdOpen(gpu)) {
+        if (GpuTraceEnabled()) {
+            gpu->trace.rp_submit_err++;
         }
-        VkCommandBufferBeginInfo cbi{};
-        cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (vkBeginCommandBuffer(gpu->draw_cmd_buf, &cbi) != VK_SUCCESS) {
-            if (GpuTraceEnabled()) {
-                gpu->trace.rp_submit_err++;
-            }
-            return -1;
-        }
-        gpu->batch_open = true;
-        gpu->batch_rp_open = false;
-        gpu->batch_draw_count = 0u;
-        gpu->batch_written_rt_addrs.clear();
+        return -1;
     }
 
     /* Step 7: Render pass coalescing on gpu->draw_cmd_buf */
@@ -5935,7 +6058,9 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
             track_written_addr(gpu->rts[i].addr);
         }
     }
-    track_written_addr(gpu->depth_addr);
+    if (gpu->depth_write_enable || gpu->clear_depth_pending) {
+        track_written_addr(gpu->depth_addr);
+    }
 
     /* Step 8: Record draw commands into gpu->draw_cmd_buf */
     if (do_draw && pipe) {
@@ -9099,17 +9224,17 @@ extern "C" EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(
     }
 
     std::array<VkDescriptorPoolSize, 6> batch_pool_sizes{{
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096u},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048u},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192u},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024u},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1024u},
-        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1024u},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8192u},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096u},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384u},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2048u},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 2048u},
+        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 2048u},
     }};
     VkDescriptorPoolCreateInfo bdp_ci{};
     bdp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     bdp_ci.flags = 0u;
-    bdp_ci.maxSets = 512u;
+    bdp_ci.maxSets = 1024u;
     bdp_ci.poolSizeCount = static_cast<uint32_t>(batch_pool_sizes.size());
     bdp_ci.pPoolSizes = batch_pool_sizes.data();
     if (vkCreateDescriptorPool(device, &bdp_ci, nullptr, &gpu->batch_desc_pool) != VK_SUCCESS) {
@@ -9117,9 +9242,9 @@ extern "C" EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(
         return nullptr;
     }
 
-    constexpr VkDeviceSize kInitUboBytes = 16ULL * 1024ULL * 1024ULL;
+    constexpr VkDeviceSize kInitUboBytes = 32ULL * 1024ULL * 1024ULL;
     constexpr VkDeviceSize kInitSsboBytes = 8ULL * 1024ULL * 1024ULL;
-    constexpr VkDeviceSize kInitVbBytes = 8ULL * 1024ULL * 1024ULL;
+    constexpr VkDeviceSize kInitVbBytes = 16ULL * 1024ULL * 1024ULL;
     constexpr VkDeviceSize kInitIbBytes = 4ULL * 1024ULL * 1024ULL;
 
     if (!EnsureHostVisibleBuffer(gpu, gpu->ubo_buf, gpu->ubo_alloc, gpu->ubo_info, gpu->ubo_cap,
@@ -9509,11 +9634,12 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
                         : 0u;
                     std::fprintf(
                         stderr,
-                        "[GPU_TRACE] frame3d_perf#%llu pres=%llu draws=%u pipes_new=%u "
+                        "[GPU_TRACE] frame3d_perf#%llu pres=%llu draws=%u flushes=%u pipes_new=%u "
                         "ms_tot=%.1f ms_pipe=%.1f ms_vb=%.1f ms_ubo=%.1f ms_tex=%.1f ms_sub=%.1f\n",
                         static_cast<unsigned long long>(f3d),
                         static_cast<unsigned long long>(gpu->trace.present_calls),
                         gpu->trace.frame_draws,
+                        gpu->trace.frame_flushes,
                         pipes_new,
                         ms_tot,
                         static_cast<double>(gpu->trace.frame_ns_pipe) / 1e6,
@@ -9526,6 +9652,7 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
                 }
             }
             gpu->trace.frame_draws = 0u;
+            gpu->trace.frame_flushes = 0u;
             gpu->trace.frame_ns_pipe = 0ULL;
             gpu->trace.frame_ns_vb = 0ULL;
             gpu->trace.frame_ns_ubo = 0ULL;
