@@ -1276,6 +1276,18 @@ int main() {
         MapMaxwellRtFormatPure(0xE8u) != VK_FORMAT_R5G6B5_UNORM_PACK16 ||
         MapMaxwellRtFormatPure(0xF3u) != VK_FORMAT_R8_UNORM) return 28;
 
+    /* MaxwellRtFormatBpp (16, 8, 4, 2, 1 byte-per-pixel RT formats) */
+    if (MaxwellRtFormatBpp(0xC0u) != 16u ||
+        MaxwellRtFormatBpp(0xC3u) != 16u ||
+        MaxwellRtFormatBpp(0xCAu) != 8u ||
+        MaxwellRtFormatBpp(0xCBu) != 8u ||
+        MaxwellRtFormatBpp(0xE8u) != 2u ||
+        MaxwellRtFormatBpp(0xEEu) != 2u ||
+        MaxwellRtFormatBpp(0xF2u) != 2u ||
+        MaxwellRtFormatBpp(0xF3u) != 1u ||
+        MaxwellRtFormatBpp(0xC7u) != 4u ||
+        MaxwellRtFormatBpp(0xD6u) != 4u) return 31;
+
     /* MapMaxwellCompareToShader D3D (1..8) + GL (0x0200..0x0207) */
     const Shader::CompareFunction cmp_expected[8] = {
         Shader::CompareFunction::Never,

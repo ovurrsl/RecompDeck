@@ -7,7 +7,7 @@
     "flags": ["debug"],
     "api_version": 1,
     "publish": {
-      "tags": ["emulation", "recompilation", "switch", "vulkan"],
+      "tags": ["emulation", "recompilation", "arm64", "vulkan"],
       "description": "Native static recompilation engine and launcher for Steam Deck (100% Native Linux ELF, RADV Vulkan, zero Proton).",
       "image": ""
     }
@@ -215,6 +215,10 @@
   };
 
   // SPDX-License-Identifier: MIT
+  const FPS_CAP_OPTIONS = [0, 30, 40, 60, 90, 120].map((cap) => ({
+      data: cap,
+      label: cap === 0 ? "Uncapped (0)" : `${cap} FPS`,
+  }));
   const SimpleGameDrawer = () => {
       const [status, setStatus] = React.useState({
           running: false,
@@ -230,12 +234,25 @@
           r5_turbo: 1,
           developer_mode: false,
           telemetry_mode: 0,
+          device_profile: "SteamOS / Linux",
+          max_refresh_hz: 60,
+          target_fps_cap: 60,
+          vrr_supported: false,
+          dynamic_fps_limiter: false,
+          hdr_supported: false,
       });
-      React.useEffect(() => {
+      const refreshStatus = () => {
           call("get_runner_status")
               .then(setStatus)
               .catch(() => { });
+      };
+      React.useEffect(() => {
+          refreshStatus();
       }, []);
+      const profileLabel = status.device_profile ?? "SteamOS / Linux";
+      const maxRefreshHz = status.max_refresh_hz ?? 60;
+      const targetFpsCap = status.target_fps_cap ?? 60;
+      const fpsCapLabel = targetFpsCap === 0 ? "Uncapped" : `${targetFpsCap} FPS`;
       return (React.createElement(React.Fragment, null,
           React.createElement(ui.PanelSection, { title: "RecompDeck" },
               React.createElement(ui.PanelSectionRow, null,
@@ -257,6 +274,36 @@
                           "Warning: ",
                           status.refresh_hz,
                           "Hz Gamescope refresh may slow fixed-60FPS physics titles."))),
+                  React.createElement(ui.PanelSectionRow, null,
+                      React.createElement("div", { style: { fontSize: "12px", opacity: 0.9 } },
+                          React.createElement("strong", null, profileLabel),
+                          " \u00B7 ",
+                          status.refresh_hz,
+                          "Hz / ",
+                          maxRefreshHz,
+                          "Hz \u00B7 FPS Cap:",
+                          " ",
+                          fpsCapLabel,
+                          " \u00B7 VRR: ",
+                          status.vrr_supported ? "On" : "Off",
+                          " \u00B7 HDR:",
+                          " ",
+                          status.hdr_supported ? "On" : "Off",
+                          status.dynamic_fps_limiter ? " · Dyn" : "")),
+                  React.createElement(ui.PanelSectionRow, null,
+                      React.createElement(ui.DropdownItem, { label: "FPS Cap", rgOptions: FPS_CAP_OPTIONS, selectedOption: targetFpsCap, strDefaultLabel: fpsCapLabel, onChange: (opt) => {
+                              const nextCap = Number(opt.data);
+                              setStatus((s) => ({ ...s, target_fps_cap: nextCap }));
+                              call("set_fps_cap", nextCap)
+                                  .then(refreshStatus)
+                                  .catch(() => { });
+                          } })),
+                  React.createElement(ui.PanelSectionRow, null,
+                      React.createElement(ui.ButtonItem, { layout: "below", onClick: () => {
+                              call("sync_gamescope_perf")
+                                  .then(refreshStatus)
+                                  .catch(() => { });
+                          } }, "Sync Gamescope")),
                   React.createElement(ui.PanelSectionRow, null,
                       React.createElement(ui.ToggleField, { label: "Split Joy-Con Mode", checked: status.split_joycon, onChange: (val) => {
                               setStatus((s) => ({ ...s, split_joycon: val }));

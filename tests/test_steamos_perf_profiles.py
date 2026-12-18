@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -509,6 +515,213 @@ int main(int argc, char **argv) {
                 msg=f"{path_label} must guard get_keyboard_state with #ifdef _WIN32",
             )
         self.assertIn("SDL_GetKeyboardState", gpu_edenvk_c)
+
+    def test_decky_plugin_steamos_ipc_and_fallback(self) -> None:
+        import main as main_module
+
+        plugin = main_module.Plugin()
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "deck-recomp.sock"
+            missing_sock = Path(td) / "missing.sock"
+
+            with patch.object(main_module, "IPC_SOCK_PATH", str(missing_sock)):
+                fallback = asyncio.run(plugin.get_runner_status())
+            self.assertEqual(fallback["device_profile"], "SteamOS / Linux")
+            self.assertEqual(fallback["max_refresh_hz"], 60)
+            self.assertEqual(fallback["target_fps_cap"], 60)
+            self.assertIs(fallback["vrr_supported"], False)
+            self.assertIs(fallback["dynamic_fps_limiter"], False)
+            self.assertIs(fallback["hdr_supported"], False)
+
+            received_cmds: list[dict] = []
+            runner_state = {
+                "running": True,
+                "title_id": "0100000000010000",
+                "fps": 60.0,
+                "refresh_hz": 90,
+                "docked": False,
+                "split_joycon": False,
+                "audio_latency_ms": 15,
+                "device_profile": "Steam Deck OLED",
+                "max_refresh_hz": 90,
+                "target_fps_cap": 90,
+                "vrr_supported": False,
+                "dynamic_fps_limiter": True,
+                "hdr_supported": True,
+            }
+
+            def handle_payload(raw_line: str) -> bytes:
+                req = json.loads(raw_line)
+                received_cmds.append(req)
+                cmd = req.get("cmd")
+                if cmd == "set_fps_cap":
+                    cap = int(req.get("fps_cap", 60))
+                    runner_state["target_fps_cap"] = cap
+                    runner_state["refresh_hz"] = 90 if cap == 0 else min(90, cap)
+                elif cmd == "sync_gamescope_perf":
+                    runner_state["dynamic_fps_limiter"] = False
+                return (json.dumps(runner_state) + "\n").encode("utf-8")
+
+            if hasattr(socket, "AF_UNIX"):
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv.bind(str(sock_path))
+                srv.listen(16)
+                stop_evt = threading.Event()
+
+                def _serve() -> None:
+                    srv.settimeout(0.05)
+                    while not stop_evt.is_set():
+                        try:
+                            conn, _ = srv.accept()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                        with conn:
+                            data = conn.recv(4096).decode("utf-8").strip()
+                            if data:
+                                conn.sendall(handle_payload(data))
+
+                t = threading.Thread(target=_serve, daemon=True)
+                t.start()
+                try:
+                    with patch.object(main_module, "IPC_SOCK_PATH", str(sock_path)):
+                        self._exercise_plugin_ipc(plugin, main_module, received_cmds)
+                finally:
+                    stop_evt.set()
+                    srv.close()
+                    t.join(timeout=2.0)
+            else:
+                sock_path.write_text("fake-unix-socket", encoding="utf-8")
+
+                class _FakeUnixSocket:
+                    def __init__(self, family: int, stype: int, proto: int = 0) -> None:
+                        self._family = family
+                        self._stype = stype
+                        self._proto = proto
+                        self._resp = b""
+
+                    def __enter__(self) -> "_FakeUnixSocket":
+                        return self
+
+                    def __exit__(self, *_args: object) -> None:
+                        return None
+
+                    def settimeout(self, _timeout: float) -> None:
+                        return None
+
+                    def connect(self, addr: str) -> None:
+                        if addr != str(sock_path):
+                            raise ConnectionRefusedError(addr)
+
+                    def sendall(self, data: bytes) -> None:
+                        self._resp = handle_payload(data.decode("utf-8").strip())
+
+                    def recv(self, bufsize: int) -> bytes:
+                        out = self._resp[:bufsize]
+                        self._resp = self._resp[bufsize:]
+                        return out
+
+                fake_socket_mod = types.SimpleNamespace(
+                    AF_UNIX=1,
+                    SOCK_STREAM=socket.SOCK_STREAM,
+                    socket=_FakeUnixSocket,
+                )
+
+                with (
+                    patch.object(main_module, "IPC_SOCK_PATH", str(sock_path)),
+                    patch.object(main_module, "socket", fake_socket_mod),
+                ):
+                    self._exercise_plugin_ipc(plugin, main_module, received_cmds)
+
+            # IPC failure path returns False for mutators and fallback dict for status
+            sock_path.write_text("broken-socket", encoding="utf-8")
+            with (
+                patch.object(main_module, "IPC_SOCK_PATH", str(sock_path)),
+                patch.object(plugin, "_ipc_request", side_effect=OSError("ipc down")),
+            ):
+                self.assertIs(asyncio.run(plugin.set_fps_cap(60)), False)
+                self.assertIs(asyncio.run(plugin.sync_gamescope_perf()), False)
+                err_fallback = asyncio.run(plugin.get_runner_status())
+                self.assertEqual(err_fallback["device_profile"], "SteamOS / Linux")
+                self.assertEqual(err_fallback["target_fps_cap"], 60)
+
+    def _exercise_plugin_ipc(
+        self,
+        plugin: object,
+        main_module: object,
+        received_cmds: list[dict],
+    ) -> None:
+        status = asyncio.run(plugin.get_runner_status())
+        self.assertEqual(status["device_profile"], "Steam Deck OLED")
+        self.assertEqual(status["max_refresh_hz"], 90)
+        self.assertEqual(status["target_fps_cap"], 90)
+        self.assertIs(status["hdr_supported"], True)
+        self.assertIs(status["dynamic_fps_limiter"], True)
+        self.assertIs(status["vrr_supported"], False)
+
+        self.assertIs(asyncio.run(plugin.set_fps_cap(0)), True)
+        self.assertIs(asyncio.run(plugin.set_fps_cap(-5)), True)
+        self.assertIs(asyncio.run(plugin.set_fps_cap(15)), True)
+        self.assertIs(asyncio.run(plugin.set_fps_cap(45)), True)
+        self.assertIs(asyncio.run(plugin.set_fps_cap(240)), True)
+        self.assertIs(asyncio.run(plugin.sync_gamescope_perf()), True)
+
+        self.assertEqual(
+            received_cmds,
+            [
+                {"cmd": "status"},
+                {"cmd": "set_fps_cap", "fps_cap": 0},
+                {"cmd": "set_fps_cap", "fps_cap": 0},
+                {"cmd": "set_fps_cap", "fps_cap": 30},
+                {"cmd": "set_fps_cap", "fps_cap": 45},
+                {"cmd": "set_fps_cap", "fps_cap": 120},
+                {"cmd": "sync_gamescope_perf"},
+            ],
+        )
+        updated = asyncio.run(plugin.get_runner_status())
+        self.assertEqual(updated["target_fps_cap"], 120)
+        self.assertIs(updated["dynamic_fps_limiter"], False)
+        self.assertTrue(hasattr(main_module.Plugin, "set_fps_cap"))
+        self.assertTrue(hasattr(main_module.Plugin, "sync_gamescope_perf"))
+
+    def test_simple_game_drawer_steamos_ui_invariants(self) -> None:
+        drawer_tsx = (REPO_ROOT / "src" / "SimpleGameDrawer.tsx").read_text(encoding="utf-8")
+        for field in (
+            "device_profile?: string;",
+            "max_refresh_hz?: number;",
+            "target_fps_cap?: number;",
+            "vrr_supported?: boolean;",
+            "dynamic_fps_limiter?: boolean;",
+            "hdr_supported?: boolean;",
+        ):
+            self.assertIn(field, drawer_tsx)
+
+        for ui_tok in (
+            "[0, 30, 40, 60, 90, 120]",
+            '"set_fps_cap"',
+            '"sync_gamescope_perf"',
+            "Sync Gamescope",
+            "FPS Cap",
+            "VRR:",
+            "HDR:",
+            "status.refresh_hz",
+            "maxRefreshHz",
+            "status.developer_mode && (",
+            "<DevTelemetryDrawer",
+            '"set_split_joycon"',
+            '"set_swap_ab_glyphs"',
+            '"set_audio_latency"',
+            '"set_drs_lock"',
+            '"set_fsr31_fg"',
+        ):
+            self.assertIn(ui_tok, drawer_tsx)
+
+        dist_js = REPO_ROOT / "dist" / "index.js"
+        if dist_js.is_file():
+            dist_text = dist_js.read_text(encoding="utf-8")
+            for bundle_tok in ("set_fps_cap", "sync_gamescope_perf", "Sync Gamescope"):
+                self.assertIn(bundle_tok, dist_text)
 
 
 if __name__ == "__main__":

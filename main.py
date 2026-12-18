@@ -593,6 +593,12 @@ class Plugin:
             "time_travel_sec": 0,
             "developer_mode": self._developer_mode,
             "telemetry_mode": self._telemetry_mode,
+            "device_profile": "SteamOS / Linux",
+            "max_refresh_hz": 60,
+            "target_fps_cap": 60,
+            "vrr_supported": False,
+            "dynamic_fps_limiter": False,
+            "hdr_supported": False,
         }
         if not os.path.exists(IPC_SOCK_PATH):
             return default_state
@@ -622,25 +628,30 @@ class Plugin:
         return await self._simple_ipc_bool("set_fsr31_fg", "enabled", bool(enabled))
 
     async def set_r5_turbo(self, multiplier: int) -> bool:
-        try:
-            await self._ipc_request({"cmd": "set_r5_turbo", "multiplier": max(1, min(3, int(multiplier)))})
-            return True
-        except Exception:
-            return False
+        return await self._simple_ipc({"cmd": "set_r5_turbo", "multiplier": max(1, min(3, int(multiplier)))})
 
     async def set_time_travel_hours(self, hours: int) -> bool:
+        return await self._simple_ipc({"cmd": "set_time_travel", "offset_sec": int(hours) * 3600})
+
+    async def set_fps_cap(self, fps_cap: int) -> bool:
+        """Set target FPS cap (0 = uncapped, otherwise clamped to 30..120)."""
+        raw_cap = int(fps_cap)
+        clamped = 0 if raw_cap <= 0 else max(30, min(120, raw_cap))
+        return await self._simple_ipc({"cmd": "set_fps_cap", "fps_cap": clamped})
+
+    async def sync_gamescope_perf(self) -> bool:
+        """Trigger immediate Gamescope / SteamOS profile synchronization in runner."""
+        return await self._simple_ipc({"cmd": "sync_gamescope_perf"})
+
+    async def _simple_ipc(self, payload: Dict[str, Any]) -> bool:
         try:
-            await self._ipc_request({"cmd": "set_time_travel", "offset_sec": int(hours) * 3600})
+            await self._ipc_request(payload)
             return True
         except Exception:
             return False
 
     async def _simple_ipc_bool(self, cmd: str, key: str, val: bool) -> bool:
-        try:
-            await self._ipc_request({"cmd": cmd, key: val})
-            return True
-        except Exception:
-            return False
+        return await self._simple_ipc({"cmd": cmd, key: val})
 
     async def set_developer_mode(self, enabled: bool) -> bool:
         self._developer_mode = bool(enabled)
