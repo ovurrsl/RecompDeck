@@ -32,10 +32,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -751,6 +754,9 @@ struct EdenVkMaxwellGpu {
     std::unordered_map<uint64_t, CachedPipeline> pipeline_cache;
     std::unordered_map<uint64_t, CachedComputePipeline> compute_pipeline_cache;
     VkPipelineCache vk_pipeline_cache = VK_NULL_HANDLE;
+    std::string vk_pipeline_cache_path;
+    size_t vk_pipeline_cache_flushed_count = 0u;
+    std::chrono::steady_clock::time_point vk_pipeline_cache_last_flush{};
     std::unordered_map<uint64_t, CachedTexture> texture_cache;
     std::unordered_map<RtCacheKey, CachedRenderTarget, RtCacheKeyHash> rt_cache;
     std::unordered_map<uint64_t, RtCacheKey> rt_va_to_cache_key;
@@ -13697,6 +13703,113 @@ bool PixelNear(const uint8_t *px, uint8_t er, uint8_t eg, uint8_t eb, uint8_t ea
     return diff(px[0], er) <= 3 && diff(px[1], eg) <= 3 && diff(px[2], eb) <= 3 && diff(px[3], ea) <= 3;
 }
 
+std::string ResolvePersistentPipelineCachePath() {
+    if (const char *explicit_path = std::getenv("RECOMPDECK_PIPELINE_CACHE_PATH");
+        explicit_path != nullptr && explicit_path[0] != '\0') {
+        return std::string(explicit_path);
+    }
+    if (const char *data_dir = std::getenv("RECOMPDECK_DATA_DIR");
+        data_dir != nullptr && data_dir[0] != '\0') {
+        return (std::filesystem::path(data_dir) / "vk_pipeline_cache.bin").string();
+    }
+    return {};
+}
+
+std::vector<uint8_t> LoadPersistentPipelineCacheBytes(const std::string &path) {
+    if (path.empty()) {
+        return {};
+    }
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) {
+        return {};
+    }
+    const std::streamoff end_pos = in.tellg();
+    constexpr std::streamoff kMaxCacheBytes = 256LL * 1024LL * 1024LL;
+    if (end_pos <= 0 || end_pos > kMaxCacheBytes) {
+        return {};
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(end_pos));
+    in.seekg(0, std::ios::beg);
+    if (!in.read(reinterpret_cast<char *>(bytes.data()), end_pos)) {
+        return {};
+    }
+    return bytes;
+}
+
+void SavePersistentPipelineCache(EdenVkMaxwellGpu *gpu, bool force) {
+    if (!gpu || !gpu->vk_ctx || !gpu->vk_ctx->device ||
+        gpu->vk_pipeline_cache == VK_NULL_HANDLE ||
+        vkGetPipelineCacheData == nullptr ||
+        gpu->vk_pipeline_cache_path.empty()) {
+        return;
+    }
+    const size_t cur_total = gpu->pipeline_cache.size() + gpu->compute_pipeline_cache.size();
+    const auto now = std::chrono::steady_clock::now();
+    if (!force) {
+        if (cur_total <= gpu->vk_pipeline_cache_flushed_count) {
+            return;
+        }
+        const size_t delta = cur_total - gpu->vk_pipeline_cache_flushed_count;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+            now - gpu->vk_pipeline_cache_last_flush);
+        if (delta < 64u && elapsed.count() < 2) {
+            return;
+        }
+    } else if (cur_total == 0u && gpu->vk_pipeline_cache_flushed_count == 0u) {
+        return;
+    }
+
+    VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
+    size_t cache_sz = 0u;
+    if (vkGetPipelineCacheData(dev, gpu->vk_pipeline_cache, &cache_sz, nullptr) != VK_SUCCESS ||
+        cache_sz == 0u) {
+        return;
+    }
+    std::vector<uint8_t> blob(cache_sz);
+    const VkResult gr = vkGetPipelineCacheData(dev, gpu->vk_pipeline_cache, &cache_sz, blob.data());
+    if ((gr != VK_SUCCESS && gr != VK_INCOMPLETE) || cache_sz == 0u) {
+        return;
+    }
+    blob.resize(cache_sz);
+
+    std::error_code ec;
+    const std::filesystem::path final_path(gpu->vk_pipeline_cache_path);
+    const std::filesystem::path parent = final_path.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+    }
+    const std::filesystem::path tmp_path(gpu->vk_pipeline_cache_path + ".tmp");
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            return;
+        }
+        out.write(reinterpret_cast<const char *>(blob.data()), static_cast<std::streamsize>(blob.size()));
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::filesystem::remove(tmp_path, ec);
+            return;
+        }
+    }
+    std::filesystem::rename(tmp_path, final_path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_path, ec);
+        return;
+    }
+    gpu->vk_pipeline_cache_flushed_count = cur_total;
+    gpu->vk_pipeline_cache_last_flush = now;
+    if (GpuTraceEnabled()) {
+        std::fprintf(
+            stderr,
+            "[GPU_TRACE] pipe_cache save=%s bytes=%zu pipes=%zu\n",
+            gpu->vk_pipeline_cache_path.c_str(),
+            blob.size(),
+            cur_total
+        );
+    }
+}
+
 } // namespace
 
 extern "C" void edenvk_set_gmmu_resolver(
@@ -13747,11 +13860,31 @@ extern "C" EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(
         gpu->gmmu_fn = g_default_gmmu_fn;
         gpu->gmmu_user_data = g_default_gmmu_user_data;
     }
+    gpu->vk_pipeline_cache_path = ResolvePersistentPipelineCachePath();
+    gpu->vk_pipeline_cache_last_flush = std::chrono::steady_clock::now();
     if (vkCreatePipelineCache != nullptr) {
+        const std::vector<uint8_t> init_bytes = LoadPersistentPipelineCacheBytes(gpu->vk_pipeline_cache_path);
         VkPipelineCacheCreateInfo pc_ci{};
         pc_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-        if (vkCreatePipelineCache(device, &pc_ci, nullptr, &gpu->vk_pipeline_cache) != VK_SUCCESS) {
+        pc_ci.initialDataSize = init_bytes.size();
+        pc_ci.pInitialData = init_bytes.empty() ? nullptr : init_bytes.data();
+        VkResult pcr = vkCreatePipelineCache(device, &pc_ci, nullptr, &gpu->vk_pipeline_cache);
+        if (pcr != VK_SUCCESS && !init_bytes.empty()) {
+            pc_ci.initialDataSize = 0u;
+            pc_ci.pInitialData = nullptr;
+            pcr = vkCreatePipelineCache(device, &pc_ci, nullptr, &gpu->vk_pipeline_cache);
+        }
+        if (pcr != VK_SUCCESS) {
             gpu->vk_pipeline_cache = VK_NULL_HANDLE;
+        }
+        if (GpuTraceEnabled() && !gpu->vk_pipeline_cache_path.empty()) {
+            std::fprintf(
+                stderr,
+                "[GPU_TRACE] pipe_cache load=%s bytes=%zu ok=%d\n",
+                gpu->vk_pipeline_cache_path.c_str(),
+                init_bytes.size(),
+                gpu->vk_pipeline_cache != VK_NULL_HANDLE ? 1 : 0
+            );
         }
     }
 
@@ -13990,6 +14123,7 @@ extern "C" void edenvk_maxwell_gpu_destroy(EdenVkMaxwellGpu *gpu) {
         MarkAllBatchSlotsIdle(gpu);
         SaveBatchSlot(gpu, gpu->batch_ring_idx);
         ClearActiveBatchSlotAliases(gpu);
+        SavePersistentPipelineCache(gpu, true);
         for (auto &[_, cached] : gpu->pipeline_cache) {
             if (cached.pipeline) vkDestroyPipeline(dev, cached.pipeline, nullptr);
             if (cached.desc_set && cached.desc_pool) vkFreeDescriptorSets(dev, cached.desc_pool, 1u, &cached.desc_set);
@@ -14312,6 +14446,7 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
                 gpu->trace.cream_start_use_seq = gpu->rt_use_seq;
             }
         }
+        SavePersistentPipelineCache(gpu, false);
         return rc;
     };
 

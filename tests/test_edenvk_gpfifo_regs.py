@@ -5551,6 +5551,185 @@ int main() {
         self.assertIn("gpu->mme_exec_args.swap(gpu->mme_pending_args)", mgpu_cpp)
         self.assertIn("TryFastInlineDataBurst", mgpu_cpp)
 
+    def test_persistent_vk_pipeline_cache_source_invariants(self) -> None:
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        for sym in (
+            "vk_pipeline_cache_path",
+            "vk_pipeline_cache_flushed_count",
+            "ResolvePersistentPipelineCachePath",
+            "LoadPersistentPipelineCacheBytes",
+            "SavePersistentPipelineCache",
+            "vk_pipeline_cache.bin",
+            "RECOMPDECK_PIPELINE_CACHE_PATH",
+            "RECOMPDECK_DATA_DIR",
+            "vkGetPipelineCacheData",
+            "std::filesystem::rename(tmp_path, final_path",
+        ):
+            self.assertIn(sym, mgpu_cpp)
+
+        create_s = mgpu_cpp.index('extern "C" EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(')
+        create_e = mgpu_cpp.index("VmaVulkanFunctions vma_funcs", create_s)
+        create_fn = mgpu_cpp[create_s:create_e]
+        self.assertIn("LoadPersistentPipelineCacheBytes", create_fn)
+        self.assertIn("pc_ci.initialDataSize = 0u;", create_fn)
+
+        destroy_s = mgpu_cpp.index('extern "C" void edenvk_maxwell_gpu_destroy(')
+        destroy_e = mgpu_cpp.index('extern "C" int edenvk_maxwell_gpu_submit(', destroy_s)
+        destroy_fn = mgpu_cpp[destroy_s:destroy_e]
+        self.assertLess(destroy_fn.index("SavePersistentPipelineCache(gpu, true)"), destroy_fn.index("gpu->pipeline_cache.clear()"))
+        self.assertLess(destroy_fn.index("SavePersistentPipelineCache(gpu, true)"), destroy_fn.index("vkDestroyPipelineCache"))
+
+    def test_persistent_vk_pipeline_cache_on_gpu(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("Linux RADV GPU test")
+        cxx = shutil.which("g++") or shutil.which("c++")
+        if not cxx:
+            self.skipTest("No C++ compiler available")
+        obj_dir = RUNNER_DIR / "build_obj"
+        if not obj_dir.exists():
+            self.skipTest(f"{obj_dir} not built yet")
+        objs = [str(p) for p in sorted(obj_dir.rglob("*.o")) if p.name != "main.o"]
+        if not objs:
+            self.skipTest(f"No object files in {obj_dir}")
+        cpp_src = r"""
+#include "edenvk_maxwell_gpu.h"
+#include "gpu_edenvk.h"
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <vector>
+#include "shader_recompiler/program_header.h"
+
+namespace {
+using u32 = uint32_t;
+using u64 = uint64_t;
+constexpr u64 kCtrlNoDep = 0x001FC000FC0007E0ULL;
+constexpr u64 kPredTrue = (7ULL << 16);
+constexpr u64 EncAld128(u32 dst, u32 off) {
+    return (0xEFD8ULL << 48) | (3ULL << 47) | (255ULL << 39) |
+           (u64(off & 0x3FFu) << 20) | kPredTrue | (255ULL << 8) | dst;
+}
+constexpr u64 EncAst128(u32 off, u32 src) {
+    return (0xEFF0ULL << 48) | (3ULL << 47) | (255ULL << 39) |
+           (u64(off & 0x3FFu) << 20) | kPredTrue | (255ULL << 8) | src;
+}
+constexpr u64 EncExit() { return (0xE300ULL << 48) | kPredTrue | 15ULL; }
+uint32_t PbInc(uint32_t m, uint32_t c, uint32_t sub = 0) {
+    return (1u << 29) | ((c & 0x1FFFu) << 16) | ((sub & 7u) << 13) | (m & 0x1FFFu);
+}
+uint32_t PbImm(uint32_t m, uint32_t v, uint32_t sub = 0) {
+    return (4u << 29) | ((v & 0x1FFFu) << 16) | ((sub & 7u) << 13) | (m & 0x1FFFu);
+}
+uint32_t FBits(float f) { uint32_t u = 0; std::memcpy(&u, &f, sizeof(u)); return u; }
+uint32_t PackAttr(uint32_t stream, uint32_t off, uint32_t sz, uint32_t type) {
+    return (stream & 0x1Fu) | ((off & 0x3FFFu) << 7) | ((sz & 0x3Fu) << 21) | ((type & 7u) << 27);
+}
+int RunDrawPass(const std::string &data_dir) {
+    setenv("RECOMPDECK_DATA_DIR", data_dir.c_str(), 1);
+    EdenVkContext vctx{};
+    if (edenvk_init_device(&vctx) != 0) return 10;
+    constexpr size_t kArenaSize = 0x100000u;
+    std::vector<uint8_t> arena(kArenaSize, 0u);
+
+    Shader::ProgramHeader vs_sph{};
+    vs_sph.common0.sph_type.Assign(1u);
+    vs_sph.common0.version.Assign(3u);
+    vs_sph.common0.shader_type.Assign(1u);
+    std::memcpy(arena.data() + 0x10000, &vs_sph, sizeof(vs_sph));
+    const std::array<u64, 4> vs_words = {kCtrlNoDep, EncAld128(0u, 0x80u), EncAst128(0x70u, 0u), EncExit()};
+    std::memcpy(arena.data() + 0x10050, vs_words.data(), sizeof(vs_words));
+
+    Shader::ProgramHeader fs_sph{};
+    fs_sph.common0.sph_type.Assign(1u);
+    fs_sph.common0.version.Assign(3u);
+    fs_sph.common0.shader_type.Assign(5u);
+    fs_sph.ps.omap.target = 0xFu;
+    std::memcpy(arena.data() + 0x11000, &fs_sph, sizeof(fs_sph));
+    const std::array<u64, 2> fs_words = {kCtrlNoDep, EncExit()};
+    std::memcpy(arena.data() + 0x11050, fs_words.data(), sizeof(fs_words));
+
+    const std::array<float, 12> verts = {
+        -1.0f, -1.0f, 0.5f, 1.0f,
+         3.0f, -1.0f, 0.5f, 1.0f,
+        -1.0f,  3.0f, 0.5f, 1.0f,
+    };
+    std::memcpy(arena.data() + 0x12000, verts.data(), sizeof(verts));
+
+    EdenVkMaxwellGpu *gpu = edenvk_maxwell_gpu_create(&vctx, arena.data(), kArenaSize, nullptr);
+    if (!gpu) { edenvk_destroy_device(&vctx); return 11; }
+
+    std::vector<uint32_t> pb = {
+        PbInc(0x0200u, 5u), 0u, 0x40000u, 64u, 64u, 0xD5u,
+        PbInc(0x048Au, 2u), 64u, 64u,
+        PbImm(0x054Eu, 0u),
+        PbImm(0x0487u, 1u),
+        PbImm(0x0646u, 0u),
+        PbInc(0x0582u, 2u), 0u, 0x10000u,
+        PbInc(0x03FDu, 2u), (64u << 16), (64u << 16),
+        PbInc(0x0280u, 6u), FBits(32.0f), FBits(32.0f), FBits(0.5f), FBits(32.0f), FBits(32.0f), FBits(0.5f),
+        PbImm(0x064Bu, 1u),
+        PbInc(0x0360u, 4u), FBits(0.0f), FBits(0.0f), FBits(0.0f), FBits(1.0f),
+        PbImm(0x0674u, 0x3Cu),
+        PbInc(0x0458u, 1u), PackAttr(0u, 0u, 0x01u, 7u),
+        PbInc(0x0700u, 4u), (1u << 12) | 16u, 0u, 0x12000u, 0u,
+        PbInc(0x07C0u, 2u), 0u, 0x12100u,
+        PbInc(0x0810u, 2u), 0x11u, 0x0000u,
+        PbInc(0x0850u, 2u), 0x51u, 0x1000u,
+        PbInc(0x035Du, 2u), 0u, 3u,
+        PbImm(0x0586u, 4u),
+        PbImm(0x0585u, 0u),
+    };
+    const int rc = edenvk_maxwell_gpu_submit(gpu, pb.data(), pb.size() * sizeof(uint32_t));
+    edenvk_maxwell_gpu_destroy(gpu);
+    edenvk_destroy_device(&vctx);
+    return rc == 0 ? 0 : 12;
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    const std::string dir = argv[1];
+    const std::filesystem::path cache_file = std::filesystem::path(dir) / "vk_pipeline_cache.bin";
+    if (RunDrawPass(dir) != 0) return 2;
+    if (!std::filesystem::exists(cache_file) || std::filesystem::file_size(cache_file) == 0u) return 3;
+    if (RunDrawPass(dir) != 0) return 4;
+    {
+        std::ofstream bad(cache_file, std::ios::binary | std::ios::trunc);
+        bad << "CORRUPT_HEADER";
+    }
+    if (RunDrawPass(dir) != 0) return 5;
+    if (std::filesystem::file_size(cache_file) <= 14u) return 6;
+    std::printf("PERSISTENT_VK_PIPELINE_CACHE_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cpp_path = td_path / "pipe_cache_test.cpp"
+            bin_path = td_path / "pipe_cache_test"
+            cache_dir = td_path / "data_dir"
+            cpp_path.write_text(cpp_src, encoding="utf-8")
+            cxx = shutil.which("g++") or shutil.which("clang++") or "g++"
+            cmd = [
+                cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                "-DFMT_HEADER_ONLY", "-DVK_NO_PROTOTYPES",
+                f"-I{RUNNER_DIR / 'include'}", f"-I{GPU_DIR}",
+                f"-isystem{RUNNER_DIR / 'third_party'}",
+                f"-isystem{RUNNER_DIR / 'third_party' / 'vma'}",
+                f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'include'}",
+                f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'externals' / 'SPIRV-Headers' / 'include'}",
+                f"-isystem{RUNNER_DIR / 'third_party' / 'eden_common'}",
+                f"-isystem{RUNNER_DIR / 'third_party' / 'fmt'}",
+                f"-isystem{RUNNER_DIR / 'third_party' / 'boost'}",
+                str(cpp_path), *objs, "-ldl", "-lm", "-o", str(bin_path),
+            ]
+            subprocess.check_call(cmd)
+            out = subprocess.check_output([str(bin_path), str(cache_dir)], text=True)
+            self.assertIn("PERSISTENT_VK_PIPELINE_CACHE_OK", out)
+
 
 if __name__ == "__main__":
     unittest.main()
