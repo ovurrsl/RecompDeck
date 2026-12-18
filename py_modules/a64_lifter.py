@@ -3,7 +3,7 @@ import bisect
 import re
 import struct
 from dataclasses import dataclass
-from typing import Callable, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 GUEST_TEXT_BASE = 0x7100000000
 # Guest TLS window base (must match GUEST_TLS_BASE in native_runner/src/main.c).
@@ -3233,13 +3233,17 @@ def _ldrsw_reg(w: int) -> Optional[Tuple[int, int, int, int]]:
 
 
 def _cmp_imm(w: int) -> Optional[Tuple[int, int]]:
-    """CMP Wn/Xn, #imm (SUBS WZR/XZR) -> (rn, imm)."""
-    if (w & 0xFF80001F) not in (0x7100001F, 0xF100001F):
+    """CMP Wn/Xn, #imm or non-destructive SUBS Wd/Xd, Wn/Xn, #imm -> (rn, imm)."""
+    if (w & 0x7F800000) != 0x71000000:
+        return None
+    rd = w & 0x1F
+    rn = (w >> 5) & 0x1F
+    if rd != 31 and rd == rn:
         return None
     imm = (w >> 10) & 0xFFF
     if (w >> 22) & 1:
         imm <<= 12
-    return ((w >> 5) & 0x1F), imm
+    return rn, imm
 
 
 def _ccmp_imm(w: int) -> Optional[Tuple[int, int]]:
@@ -3378,6 +3382,28 @@ def _bcond_target(w: int, pc: int) -> Optional[Tuple[int, int]]:
     return (w & 0xF), pc + imm * 4
 
 
+def _is_branch_or_call(w: int) -> bool:
+    """Return True if instruction is B, BL, B.cond, CBZ, CBNZ, TBZ, TBNZ, BR, BLR, or RET."""
+    return (
+        (w & 0xFC000000) in (0x14000000, 0x94000000)
+        or (w & 0xFF000010) == 0x54000000
+        or (w & 0x7E000000) in (0x34000000, 0x36000000)
+        or (w & 0xFFFFFC1F) in (0xD61F0000, 0xD63F0000, 0xD65F0000)
+    )
+
+
+def _is_bb_terminator(w: int) -> bool:
+    """Return True if instruction terminates or branches a basic block."""
+    return (
+        (w & 0xFC000000) == 0x14000000
+        or (w & 0xFF000010) == 0x54000000
+        or (w & 0x7E000000) in (0x34000000, 0x36000000)
+        or (w & 0xFFFFFC1F) in (0xD61F0000, 0xD65F0000)
+        or (w & 0xFFFF0000) == 0x00000000
+        or (w & 0xFFE0001F) == 0xD4200000
+    )
+
+
 def find_jumptable_targets(
     text: bytes,
     text_base: int,
@@ -3398,6 +3424,26 @@ def find_jumptable_targets(
     def pc_of(idx: int) -> int:
         return text_base + idx * 4
 
+    def is_epilogue_restore(w2: int, reg: int, at_idx: int, limit: int) -> bool:
+        if reg < 19 or ((w2 >> 26) & 1) or ((w2 >> 5) & 0x1F) not in (29, 31):
+            return False
+        if not (
+            (w2 & 0x3A400000) == 0x28400000
+            or (w2 & 0x3B400000) == 0x39400000
+            or (w2 & 0x3B600000) == 0x38400000
+        ):
+            return False
+        for fwd in range(1, 13):
+            at = at_idx + fwd
+            if at >= limit:
+                break
+            fw = words[at]
+            if (fw & 0xFFFFFC1F) == 0xD65F0000:
+                return True
+            if _is_branch_or_call(fw):
+                break
+        return False
+
     def resolve_table_va(tbl_reg: int, load_at: int) -> Optional[int]:
         cur_reg = tbl_reg
         if cur_reg == 31:
@@ -3406,7 +3452,8 @@ def find_jumptable_targets(
         adrp_reg = None
         add_at = None
         for step in range(1, min(load_at, 2048) + 1):
-            w2 = words[load_at - step]
+            at_idx = load_at - step
+            w2 = words[at_idx]
             mov = _mov_reg(w2)
             if mov and mov[0] == cur_reg:
                 if mov[1] == 31:
@@ -3417,25 +3464,30 @@ def find_jumptable_targets(
             if cand and cand[0] == cur_reg:
                 addi_imm = cand[2]
                 adrp_reg = cand[1]
-                add_at = load_at - step
+                add_at = at_idx
                 break
             if _clobbers(w2, cur_reg):
+                if is_epilogue_restore(w2, cur_reg, at_idx, load_at):
+                    continue
                 break
         if add_at is None or addi_imm is None or adrp_reg is None or adrp_reg == 31:
             return None
         cur_reg = adrp_reg
         for step in range(1, min(add_at, 256) + 1):
-            w2 = words[add_at - step]
+            at_idx = add_at - step
+            w2 = words[at_idx]
             mov = _mov_reg(w2)
             if mov and mov[0] == cur_reg:
                 if mov[1] == 31:
                     return None
                 cur_reg = mov[1]
                 continue
-            got = _adrp_page(w2, pc_of(add_at - step))
+            got = _adrp_page(w2, pc_of(at_idx))
             if got and got[0] == cur_reg:
                 return got[1] + addi_imm
             if _clobbers(w2, cur_reg):
+                if is_epilogue_restore(w2, cur_reg, at_idx, add_at):
+                    continue
                 break
         return None
 
@@ -3523,10 +3575,10 @@ def find_jumptable_targets(
         allow_fwd: bool,
         load_at: int,
         br_idx: int,
-    ) -> Optional[int]:
+    ) -> Optional[Tuple[int, int, int]]:
         lo_pc = pc_of(max(0, load_at - 16))
         hi_pc = pc_of(load_at)
-        for fwd in range(1, 24):
+        for fwd in range(1, 64):
             at = cmp_at + fwd
             if at >= br_idx:
                 break
@@ -3534,89 +3586,220 @@ def find_jumptable_targets(
             if bc:
                 cond, tgt = bc
                 if allow_fwd and cond in (2, 8):
-                    return imm_val + (1 if cond == 8 else 0)
+                    return (imm_val + (1 if cond == 8 else 0), at, tgt)
                 if cond in (3, 9) and lo_pc <= tgt <= hi_pc:
-                    return imm_val + (1 if cond == 9 else 0)
+                    return (imm_val + (1 if cond == 9 else 0), at, tgt)
             if _sets_flags_or_branch(words[at]):
                 break
         return None
 
+    matched_sites: List[Tuple[int, Tuple[int, int, int, int, int, bool]]] = []
     for i, w in enumerate(words):
         if (w & 0xFFFFFC1F) != 0xD61F0000 or i < 5:
             continue
         br_reg = (w >> 5) & 0x1F
         matched = match_dispatch(i, br_reg)
-        if matched is None:
-            continue
+        if matched is not None:
+            matched_sites.append((i, matched))
+    all_table_vas = sorted({m[0] for _, m in matched_sites})
+
+    eh_ranges: Optional[List[Tuple[int, int]]] = None
+    eh_starts: List[int] = []
+    fn_branch_cache: Dict[Tuple[int, int], Set[int]] = {}
+    text_end = text_base + len(text)
+
+    for i, matched in matched_sites:
         table_va, esize, idx_reg, base_tgt, load_at, is_signed32 = matched
         count = None
         alias = {idx_reg}
+        alias_def_at: Dict[int, int] = {idx_reg: load_at}
         and_mask_count = None
-        pending_cmps: List[Tuple[int, int, int]] = []
+        pending_cmps: List[Tuple[int, int, int, int, int]] = []
         for back in range(1, min(load_at, 96) + 1):
             at_idx = load_at - back
             w2 = words[at_idx]
+            op_kind = None
+            op_rd = op_src = -1
+            op_mask: Optional[int] = None
+            op_immr = op_imms = 0
             mov = _mov_reg(w2)
-            if mov and mov[0] in alias:
-                src = mov[1]
-                alias.add(src)
-                for p_reg, p_cnt, p_at in pending_cmps:
-                    if (
-                        p_reg == src
-                        and p_at - at_idx <= 4
-                        and not any(_clobbers(words[k], src) for k in range(at_idx + 1, p_at))
-                        and (and_mask_count is None or p_cnt <= and_mask_count)
-                    ):
-                        count = p_cnt
-                        break
-                if count is not None:
-                    break
-            if (w2 & 0x7F800000) == 0x53000000 and (w2 & 0x1F) in alias:
-                immr = (w2 >> 16) & 0x3F
-                imms = (w2 >> 10) & 0x3F
-                if imms >= immr:
-                    width = imms - immr + 1
-                    if 1 <= width <= 8 and and_mask_count is None:
-                        and_mask_count = 1 << width
-                alias.add((w2 >> 5) & 0x1F)
-            if (w2 & 0x7F800000) == 0x12000000 and (w2 & 0x1F) in alias:
-                mask = decode_bit_masks(
+            if mov:
+                op_kind = "mov"
+                op_rd, op_src = mov
+            elif (w2 & 0x7F800000) == 0x53000000:
+                op_kind = "ubfm"
+                op_rd = w2 & 0x1F
+                op_src = (w2 >> 5) & 0x1F
+                op_immr = (w2 >> 16) & 0x3F
+                op_imms = (w2 >> 10) & 0x3F
+            elif (w2 & 0x7F800000) == 0x12000000:
+                op_kind = "and"
+                op_rd = w2 & 0x1F
+                op_src = (w2 >> 5) & 0x1F
+                op_mask = decode_bit_masks(
                     (w2 >> 22) & 1, (w2 >> 10) & 0x3F, (w2 >> 16) & 0x3F, bool((w2 >> 31) & 1)
                 )
-                if mask and (mask & (mask + 1)) == 0 and mask + 1 <= 256 and and_mask_count is None:
-                    and_mask_count = mask + 1
-                alias.add((w2 >> 5) & 0x1F)
+
+            if op_kind is not None:
+                if op_rd in alias and (op_kind != "ubfm" or op_imms >= op_immr):
+                    if op_kind == "ubfm":
+                        width = op_imms - op_immr + 1
+                        if 1 <= width <= 8 and and_mask_count is None:
+                            and_mask_count = 1 << width
+                    elif op_kind == "and":
+                        if (
+                            op_mask
+                            and (op_mask & (op_mask + 1)) == 0
+                            and op_mask + 1 <= 256
+                            and and_mask_count is None
+                        ):
+                            and_mask_count = op_mask + 1
+                    alias.add(op_src)
+                    if op_rd == op_src:
+                        alias_def_at[op_src] = at_idx
+                    else:
+                        alias_def_at.setdefault(op_src, at_idx)
+                    if op_kind == "mov":
+                        for p_reg, p_cnt, p_at, _, _ in pending_cmps:
+                            if (
+                                p_reg == op_src
+                                and p_at - at_idx <= 4
+                                and not any(_clobbers(words[k], op_src) for k in range(at_idx + 1, p_at))
+                                and (and_mask_count is None or p_cnt <= and_mask_count)
+                            ):
+                                count = p_cnt
+                                break
+                        if count is not None:
+                            break
+                if op_src in alias:
+                    for p_reg, p_cnt, p_at, _, _ in pending_cmps:
+                        if not (
+                            op_rd == p_reg
+                            and p_at - at_idx <= 12
+                            and not any(_clobbers(words[k], p_reg) for k in range(at_idx + 1, p_at))
+                            and not any(
+                                _clobbers(words[k], op_src)
+                                for k in range(at_idx + 1, alias_def_at[op_src])
+                            )
+                            and (and_mask_count is None or p_cnt <= and_mask_count)
+                        ):
+                            continue
+                        if op_kind == "and" and not (op_mask is not None and p_cnt <= op_mask + 1):
+                            continue
+                        if op_kind == "ubfm" and not (
+                            op_imms >= op_immr
+                            and (op_imms - op_immr + 1 > 16 or p_cnt <= (1 << (op_imms - op_immr + 1)))
+                        ):
+                            continue
+                        count = p_cnt
+                        break
+                    if count is not None:
+                        break
             cmpw = _cmp_imm(w2) or _ccmp_imm(w2)
             if cmpw is None:
                 continue
-            cand_count = infer_bcond_count(at_idx, cmpw[1], True, load_at, i)
-            if cand_count is None:
+            cand = infer_bcond_count(at_idx, cmpw[1], True, load_at, i)
+            if cand is None:
                 continue
+            cand_count, bcond_at, bcond_tgt = cand
             if cmpw[0] in alias:
                 if and_mask_count is None or cand_count <= and_mask_count:
                     count = cand_count
                     break
             else:
-                pending_cmps.append((cmpw[0], cand_count, at_idx))
+                pending_cmps.append((cmpw[0], cand_count, at_idx, bcond_at, bcond_tgt))
         if count is None:
             for back in range(1, min(load_at, 256) + 1):
                 at_idx = load_at - back
                 cmpw = _cmp_imm(words[at_idx]) or _ccmp_imm(words[at_idx])
                 if cmpw is None or cmpw[0] not in alias:
                     continue
-                cand_count = infer_bcond_count(at_idx, cmpw[1], False, load_at, i)
-                if cand_count is not None and (and_mask_count is None or cand_count <= and_mask_count):
-                    count = cand_count
+                cand = infer_bcond_count(at_idx, cmpw[1], False, load_at, i)
+                if cand is not None and (and_mask_count is None or cand[0] <= and_mask_count):
+                    count = cand[0]
+                    break
+        if count is None and (and_mask_count is None or and_mask_count == 256):
+            for p_reg, p_cnt, p_at, p_bcond_at, p_bcond_tgt in pending_cmps:
+                if (
+                    load_at - p_at <= 16
+                    and p_bcond_at is not None
+                    and not (pc_of(p_at) < p_bcond_tgt <= pc_of(i))
+                    and not any(_is_branch_or_call(words[k]) for k in range(p_bcond_at + 1, load_at))
+                    and (and_mask_count is None or p_cnt <= and_mask_count)
+                ):
+                    count = p_cnt
                     break
         if count is None and and_mask_count is not None:
             count = and_mask_count
+
+        off = table_va - rodata_base
+        if count is None and and_mask_count is None and not is_signed32:
+            if eh_ranges is None:
+                eh_ranges = sorted(find_eh_frame_functions(rodata, rodata_base, text_base, len(text)))
+                eh_starts = [s for s, _ in eh_ranges]
+            br_pc = pc_of(i)
+            r_idx = bisect.bisect_right(eh_starts, br_pc) - 1
+            if r_idx < 0:
+                continue
+            fn_s, fn_e = eh_ranges[r_idx]
+            if not (fn_s <= br_pc < fn_e):
+                continue
+            fn_key = (fn_s, fn_e)
+            fn_branch_tgts = fn_branch_cache.get(fn_key)
+            if fn_branch_tgts is None:
+                fn_branch_tgts = set()
+                s_idx = (fn_s - text_base) // 4
+                e_idx = (fn_e - text_base) // 4
+                for idx in range(s_idx, e_idx):
+                    bt = _branch_target_if_any(words[idx], pc_of(idx))
+                    if bt is not None and fn_s <= bt < fn_e:
+                        fn_branch_tgts.add(bt)
+                fn_branch_cache[fn_key] = fn_branch_tgts
+            nt_idx = bisect.bisect_right(all_table_vas, table_va)
+            next_tva = all_table_vas[nt_idx] if nt_idx < len(all_table_vas) else None
+            if next_tva is not None and (next_tva - table_va) <= 64 * esize:
+                max_entries = min(64, (next_tva - table_va) // esize)
+            else:
+                max_entries = 32
+            arms = []
+            seen_nonzero = False
+            zero_run = 0
+            for k in range(max_entries):
+                entry_off = off + k * esize
+                if entry_off < 0 or entry_off + esize > len(rodata):
+                    break
+                if esize == 1:
+                    entry = rodata[entry_off]
+                else:
+                    entry = struct.unpack_from("<H", rodata, entry_off)[0]
+                if entry == 0:
+                    if seen_nonzero:
+                        zero_run += 1
+                        if zero_run >= 3:
+                            break
+                else:
+                    seen_nonzero = True
+                    zero_run = 0
+                tgt = base_tgt + entry * 4
+                if not (base_tgt <= tgt < fn_e and text_base <= tgt < text_end) or (tgt - text_base) % 4 != 0:
+                    break
+                prev_idx = (tgt - text_base) // 4 - 1
+                if not (
+                    tgt == base_tgt
+                    or tgt in fn_branch_tgts
+                    or (prev_idx >= 0 and _is_bb_terminator(words[prev_idx]))
+                ):
+                    break
+                arms.append(tgt)
+            if len(arms) >= 2 and len(set(arms)) >= 2:
+                out[br_pc] = arms
+            continue
+
         if not count or count > 4096:
             continue
-        off = table_va - rodata_base
         if off < 0 or off + count * esize > len(rodata):
             continue
-        arms: List[int] = []
-        text_end = text_base + len(text)
+        arms = []
         if is_signed32:
             for k in range(count):
                 entry = struct.unpack_from("<i", rodata, off + k * 4)[0]
