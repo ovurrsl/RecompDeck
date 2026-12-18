@@ -146,6 +146,35 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
         create_fn = mgpu_cpp[create_s:create_e]
         self.assertIn("gpu->ubo_prev_sz.fill(0u)", create_fn)
 
+        decode_cpp = (
+            RUNNER_DIR / "third_party" / "shader_recompiler" / "frontend" / "maxwell" / "decode.cpp"
+        ).read_text(encoding="utf-8")
+        self.assertIn('throw Shader::InvalidArgument("Invalid insn {:#016x}", insn);', decode_cpp)
+        self.assertNotIn("ASSERT_MSG(false,", decode_cpp)
+
+        env_s = mgpu_cpp.index("class MaxwellGraphicsEnv final : public Shader::Environment {")
+        env_e = mgpu_cpp.index("VkFormat MapMaxwellRtFormatPure(", env_s)
+        env_cls = mgpu_cpp[env_s:env_e]
+        self.assertIn("program_base_in", env_cls)
+        self.assertIn("start_address_in", env_cls)
+        self.assertIn("cached_base_in", env_cls)
+        self.assertIn("is_proprietary_driver = (TextureBoundBuffer() == 2u);", env_cls)
+        self.assertIn("sph.common3.shader_local_memory_crs_size", env_cls)
+        self.assertIn("CopyFromGpuVa(gpu_, program_base_ + address, &insn, sizeof(insn))", env_cls)
+
+        pipe_s = mgpu_cpp.index("const CachedPipeline *GetOrCompileGraphicsPipeline(")
+        pipe_e = mgpu_cpp.index("uint32_t ReadCbufU32(", pipe_s)
+        pipe_fn = mgpu_cpp[pipe_s:pipe_e]
+        self.assertLess(pipe_fn.index("gpu->pipeline_cache.find(key)"), pipe_fn.index("std::vector<uint8_t> vs_raw"))
+        self.assertLess(pipe_fn.index("gpu->pipeline_cache.find(key)"), pipe_fn.index("std::vector<uint8_t> fs_raw"))
+        self.assertIn("ResolveGpuVa(gpu, va, hash_sz, guest_va)", pipe_fn)
+        self.assertIn("gpu->shader_region", pipe_fn)
+        self.assertIn("sizeof(Shader::ProgramHeader)", pipe_fn)
+        self.assertIn("[GPU_TRACE] pipe_exc", pipe_fn)
+
+        self.assertIn("rt_tonemap_", mgpu_cpp)
+        self.assertIn("TracePostTonemapRtSample(gpu, active_rt_it->second, target_w, target_h)", rp_fn)
+
     @staticmethod
     def _find_msvc_vcvars() -> Path | None:
         for base in (
