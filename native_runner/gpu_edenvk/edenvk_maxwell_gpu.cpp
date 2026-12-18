@@ -1983,7 +1983,7 @@ VkFormat MapMaxwellRtFormatPure(uint32_t rt_fmt, bool framebuffer_srgb = true) n
     }
 }
 
-uint32_t MaxwellRtFormatBpp(uint32_t rt_fmt) noexcept {
+[[maybe_unused]] uint32_t MaxwellRtFormatBpp(uint32_t rt_fmt) noexcept {
     switch (rt_fmt) {
     case 0xC0u:
     case 0xC3u:
@@ -4719,7 +4719,7 @@ const CachedTexture *GetOrUploadTextureWithPool(
                 const VkImageSubresourceRange dst_rng{aspect, 0u, 1u, 0u, layer_cnt};
                 VkImageMemoryBarrier b_dst{};
                 b_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                b_dst.srcAccessMask = initial_undef ? 0u : VK_ACCESS_SHADER_READ_BIT;
+                b_dst.srcAccessMask = initial_undef ? VkAccessFlags{0} : VkAccessFlags{VK_ACCESS_SHADER_READ_BIT};
                 b_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                 b_dst.oldLayout = initial_undef ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 b_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -4800,7 +4800,7 @@ const CachedTexture *GetOrUploadTextureWithPool(
             if (need_multilayer_proxy) {
                 VkImageCreateInfo pici{};
                 pici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-                pici.flags = is_cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
+                pici.flags = is_cube ? VkImageCreateFlags{VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT} : VkImageCreateFlags{0};
                 pici.imageType = VK_IMAGE_TYPE_2D;
                 pici.format = fmt;
                 pici.extent = {w, h, 1u};

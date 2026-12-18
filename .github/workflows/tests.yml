@@ -1,0 +1,30 @@
+name: Testler
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo test
+        working-directory: recompforge
+        run: cargo test
+
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Araç zinciri
+        run: sudo apt-get update && sudo apt-get install -y build-essential clang lld
+      - name: Yerel runner'ı derle
+        run: make -C native_runner -j"$(nproc)"
+      - name: Python testleri
+        run: python3 -m unittest discover -s tests -v

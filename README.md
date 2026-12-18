@@ -19,7 +19,9 @@
 - `tests/` — Birim ve entegrasyon doğrulama testleri.
 
 ## Doğrulama Testleri
+Python testlerinin çoğu `native_runner/deck-recomp-runner` ikili dosyasını kullanır; önce onu derleyin (GCC 13+ veya Clang):
 ```bash
+make -C native_runner -j"$(nproc)"
 python3 -m unittest discover -s tests -v
 cd recompforge && cargo test
 ```
