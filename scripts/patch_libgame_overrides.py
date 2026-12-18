@@ -450,28 +450,48 @@ def patch_ubsan_handlers(so_path: Path, nm_bin: str = "nm") -> List[str]:
     return patched
 
 
-def lift_module_overrides(
+def lift_selected_pcs_for_module(
     mod: ModuleInput,
     all_pcs: Sequence[int],
-    modes: Set[str],
+    selected_pcs: Optional[Sequence[int]] = None,
+    modes: Optional[Set[str]] = None,
+    include_jumptables: bool = True,
+    exclude_pcs: Optional[Set[int]] = None,
 ) -> List[Tuple[str, str]]:
-    """Lift only targeted functions from one NSO module into `(symbol, c_source)` pairs."""
+    """Lift either explicit `selected_pcs` or `modes`-discovered targets from one NSO module."""
     sl = VfsFileSlice(mod.nso_path, mod.name, 0, mod.nso_path.stat().st_size)
     info, text = extract_nso_text(sl)
     text_base = mod.base_va + info.text_mem_offset
+    mod_end = text_base + len(text)
+    module_pcs = [pc for pc in all_pcs if text_base <= pc < mod_end]
+    if not module_pcs:
+        return []
+
     rodata = b""
     rodata_base = 0
-    if "jumptable" in modes:
+    need_rodata = include_jumptables or (modes is not None and "jumptable" in modes)
+    if need_rodata:
         r_info, rodata = extract_nso_rodata(sl)
         rodata_base = mod.base_va + r_info.rodata_mem_offset
 
-    mod_end = text_base + len(text)
-    module_pcs = [pc for pc in all_pcs if text_base <= pc < mod_end]
-    target_pcs, jt_map = find_target_pcs_for_module(
-        text, text_base, rodata, rodata_base, module_pcs, modes
-    )
+    if selected_pcs is not None:
+        module_pc_set = set(module_pcs)
+        target_pcs = sorted({pc for pc in selected_pcs if pc in module_pc_set})
+        jt_map = find_jumptable_targets(text, text_base, rodata, rodata_base) if (rodata and target_pcs) else {}
+    else:
+        target_pcs, jt_map = find_target_pcs_for_module(
+            text, text_base, rodata, rodata_base, module_pcs, set(modes or ())
+        )
+    if exclude_pcs:
+        target_pcs = [pc for pc in target_pcs if pc not in exclude_pcs]
     if not target_pcs:
         return []
+
+    jt_by_fn: Dict[int, Dict[int, List[int]]] = {}
+    for k, arms in jt_map.items():
+        j_idx = bisect.bisect_right(module_pcs, k) - 1
+        if j_idx >= 0:
+            jt_by_fn.setdefault(module_pcs[j_idx], {})[k] = arms
 
     pc_to_idx = {pc: i for i, pc in enumerate(module_pcs)}
     results: List[Tuple[str, str]] = []
@@ -479,7 +499,7 @@ def lift_module_overrides(
         i = pc_to_idx[fn_pc]
         fn_end = module_pcs[i + 1] if i + 1 < len(module_pcs) else mod_end
         slice_bytes = text[fn_pc - text_base : fn_end - text_base]
-        slice_jt = {k: v for k, v in jt_map.items() if fn_pc <= k < fn_end}
+        slice_jt = jt_by_fn.get(fn_pc, {})
         slice_labels = sorted(
             {t for arms in slice_jt.values() for t in arms if fn_pc <= t < fn_end}
         )
@@ -496,6 +516,46 @@ def lift_module_overrides(
         sym, c_def = extract_lifted_fn_definition(prog.c_functions[0])
         results.append((sym, c_def))
     return results
+
+
+def lift_module_overrides(
+    mod: ModuleInput,
+    all_pcs: Sequence[int],
+    modes: Set[str],
+) -> List[Tuple[str, str]]:
+    """Lift only targeted functions from one NSO module into `(symbol, c_source)` pairs."""
+    return lift_selected_pcs_for_module(
+        mod,
+        all_pcs,
+        selected_pcs=None,
+        modes=modes,
+        include_jumptables=("jumptable" in modes),
+    )
+
+
+def partition_fn_defs_by_bytes(
+    fn_defs: Sequence[Tuple[str, str]],
+    max_shard_bytes: int = 1_500_000,
+) -> List[List[Tuple[str, str]]]:
+    """Pack `(sym, c_source)` pairs into byte-bounded shards to prevent compile stalls."""
+    shards: List[List[Tuple[str, str]]] = []
+    cur_batch: List[Tuple[str, str]] = []
+    cur_bytes = 0
+    for item in fn_defs:
+        item_bytes = len(item[1])
+        if cur_batch and (cur_bytes + item_bytes > max_shard_bytes):
+            shards.append(cur_batch)
+            cur_batch = []
+            cur_bytes = 0
+        cur_batch.append(item)
+        cur_bytes += item_bytes
+        if cur_bytes > max_shard_bytes:
+            shards.append(cur_batch)
+            cur_batch = []
+            cur_bytes = 0
+    if cur_batch:
+        shards.append(cur_batch)
+    return shards
 
 
 def _write_text_if_changed(path: Path, text: str) -> bool:
@@ -530,6 +590,7 @@ def _compile_shard(args: Tuple[str, Path, Path, Path]) -> Path:
             "-fno-semantic-interposition",
             "-fPIC",
             "-fno-plt",
+            "-ftls-model=initial-exec",
             "-Wno-parentheses-equality",
             f"-I{include_dir}",
             "-c",
