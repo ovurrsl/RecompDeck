@@ -3,6 +3,7 @@ import ctypes
 import hashlib
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
