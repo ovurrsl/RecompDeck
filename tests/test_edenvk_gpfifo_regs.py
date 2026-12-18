@@ -121,6 +121,14 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "gpfifo_fail#",
             "had_copy_fail",
             "pipe_exc stage=%s",
+            "MapMaxwellDepthFormat",
+            "VK_FORMAT_D16_UNORM",
+            "VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT",
+            "VK_IMAGE_VIEW_TYPE_CUBE",
+            "VK_IMAGE_VIEW_TYPE_2D_ARRAY",
+            "proxy.alloc != VK_NULL_HANDLE",
+            "bound_slot_mask",
+            "tic_is_depth",
         ):
             self.assertIn(req_sym, mgpu_cpp)
 
@@ -3230,6 +3238,588 @@ int main() {
             env["RECOMPDECK_ENABLE_COMPUTE"] = "1"
             out = subprocess.check_output([str(bin_path)], text=True, env=env)
             self.assertIn("B1C0_COMPUTE_DISPATCH_SSBO_OK", out)
+
+    def test_z16_sparse_mrt_cube_and_depth_disambig(self) -> None:
+        if sys.platform == "win32":
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "build_win_runner", REPO_ROOT / "scripts" / "build_win_runner.py"
+            )
+            mod = importlib.util.module_from_spec(spec)
+            assert spec.loader is not None
+            spec.loader.exec_module(mod)
+            try:
+                zig_bin = mod.discover_zig()
+            except FileNotFoundError:
+                self.skipTest("Zig not found on Windows")
+            obj_dir = RUNNER_DIR / "build_obj_win"
+        else:
+            cxx = shutil.which("g++") or shutil.which("c++")
+            if not cxx:
+                self.skipTest("No C++ compiler available")
+            obj_dir = RUNNER_DIR / "build_obj"
+
+        if not obj_dir.exists():
+            self.skipTest(f"{obj_dir} not built yet")
+
+        objs = [
+            str(p)
+            for p in sorted(obj_dir.rglob("*.o"))
+            if p.name != "main.o"
+        ]
+        if not objs:
+            self.skipTest(f"No object files in {obj_dir}")
+
+        harness = r"""
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "gpu_edenvk.h"
+#include "edenvk_maxwell_gpu.h"
+#include "shader_recompiler/program_header.h"
+
+namespace {
+constexpr u64 kCtrlNoDep = 0x001FC000FC0007E0ULL;
+constexpr u64 kPredTrue = 7ULL << 16;
+
+constexpr u64 EncAld128(u32 dst, u32 off) {
+    return (0xEFD8ULL << 48) | (3ULL << 47) | (255ULL << 39) |
+           (u64(off & 0x3FFu) << 20) | kPredTrue | (255ULL << 8) | dst;
+}
+constexpr u64 EncAst128(u32 off, u32 src) {
+    return (0xEFF0ULL << 48) | (3ULL << 47) | (255ULL << 39) |
+           (u64(off & 0x3FFu) << 20) | kPredTrue | (255ULL << 8) | src;
+}
+constexpr u64 EncIpa(u32 dst, u32 attr) {
+    return (0xE0ULL << 56) | (u64(attr & 0xFFu) << 30) | kPredTrue | (255ULL << 8) | dst;
+}
+constexpr u64 EncLdc32(u32 dst, u32 cbuf_idx, u32 off) {
+    return (0xEF90ULL << 48) | (4ULL << 48) | (u64(cbuf_idx & 0x1Fu) << 36) | kPredTrue |
+           (u64(off & 0xFFFFu) << 20) | (255ULL << 8) | dst;
+}
+constexpr u64 EncTexs2dRgba(u32 da, u32 db, u32 ua, u32 vb, u32 cb_word) {
+    return (0xD850ULL << 48) | (u64(cb_word & 0x1FFFu) << 36) |
+           (u64(db & 0xFFu) << 28) | (u64(vb & 0xFFu) << 20) |
+           kPredTrue | (u64(ua & 0xFFu) << 8) | da;
+}
+constexpr u64 EncTexsArr2dLzRgba(u32 da, u32 db, u32 idx_u_base, u32 v_reg, u32 cb_word) {
+    return (0xD910ULL << 48) | (u64(cb_word & 0x1FFFu) << 36) |
+           (u64(db & 0xFFu) << 28) | (u64(v_reg & 0xFFu) << 20) |
+           kPredTrue | (u64(idx_u_base & 0xFFu) << 8) | da;
+}
+constexpr u64 EncTexsCubeRgba(u32 da, u32 db, u32 xy_base, u32 z_reg, u32 cb_word) {
+    return (0xD990ULL << 48) | (u64(cb_word & 0x1FFFu) << 36) |
+           (u64(db & 0xFFu) << 28) | (u64(z_reg & 0xFFu) << 20) |
+           kPredTrue | (u64(xy_base & 0xFFu) << 8) | da;
+}
+constexpr u64 EncExit() {
+    return (0xE300ULL << 48) | kPredTrue | 15ULL;
+}
+uint32_t PbInc(uint32_t m, uint32_t c, uint32_t sub = 0) {
+    return (1u << 29) | ((c & 0x1FFFu) << 16) | ((sub & 7u) << 13) | (m & 0x1FFFu);
+}
+uint32_t PbImm(uint32_t m, uint32_t v, uint32_t sub = 0) {
+    return (4u << 29) | ((v & 0x1FFFu) << 16) | ((sub & 7u) << 13) | (m & 0x1FFFu);
+}
+uint32_t FBits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+}
+uint32_t PackAttr(uint32_t stream, uint32_t off, uint32_t sz, uint32_t type) {
+    return (stream & 0x1Fu) | ((off & 0x3FFFu) << 7) | ((sz & 0x3Fu) << 21) | ((type & 7u) << 27);
+}
+uint64_t MakeGpfifoEntry(uint64_t gpu_va, uint32_t words) {
+    return (gpu_va & 0xFFFFFFFFFCULL) | (static_cast<uint64_t>(words & 0x1FFFFFu) << 42);
+}
+
+struct GmmuMap {
+    uint64_t gpu_base;
+    uint64_t guest_base_off;
+    uint64_t size;
+};
+
+bool TestGmmuResolve(void *ud, uint64_t gpu_va, uint64_t len, uint64_t *out_guest_va) {
+    auto *maps = static_cast<std::vector<GmmuMap> *>(ud);
+    for (const auto &m : *maps) {
+        if (gpu_va >= m.gpu_base && len <= m.size && (gpu_va - m.gpu_base) <= m.size - len) {
+            *out_guest_va = m.guest_base_off + (gpu_va - m.gpu_base);
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t MakeSwizBits(uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+    return (r << 19) | (g << 22) | (b << 25) | (a << 28);
+}
+} // namespace
+
+int main() {
+    EdenVkContext vctx{};
+    if (edenvk_init_device(&vctx) != 0) return 10;
+
+    constexpr size_t kArenaSize = 1024u * 1024u;
+    std::vector<uint8_t> arena(kArenaSize, 0u);
+    std::vector<GmmuMap> gmmu_maps = {{0x400000000ULL, 0x0ULL, kArenaSize}};
+    const uint64_t G = 0x400000000ULL;
+
+    // VS @ 0x0000: reads pos (attr 0x80) and color/uv (attr 0x90) -> outputs 0x70 and 0x80
+    Shader::ProgramHeader vs_sph{};
+    vs_sph.common0.sph_type.Assign(1u);
+    vs_sph.common0.version.Assign(3u);
+    vs_sph.common0.shader_type.Assign(1u);
+    std::memcpy(arena.data() + 0x0000, &vs_sph, sizeof(vs_sph));
+    const std::array<u64, 8> vs_words = {
+        kCtrlNoDep, EncAld128(0, 0x80), EncAld128(4, 0x90), EncAst128(0x70, 0),
+        kCtrlNoDep, EncAst128(0x80, 4), EncExit(), 0ULL,
+    };
+    std::memcpy(arena.data() + 0x0050, vs_words.data(), sizeof(vs_words));
+
+    // FS0 @ 0x1000: flat passthrough color from attr 0x80..0x8C
+    Shader::ProgramHeader fs_sph{};
+    fs_sph.common0.sph_type.Assign(1u);
+    fs_sph.common0.version.Assign(3u);
+    fs_sph.common0.shader_type.Assign(5u);
+    fs_sph.ps.omap.target = 0xFu;
+    fs_sph.ps.imap_generic_vector[0].raw = 0xFFu;
+    std::memcpy(arena.data() + 0x1000, &fs_sph, sizeof(fs_sph));
+    const std::array<u64, 8> fs_pass_words = {
+        kCtrlNoDep, EncIpa(0, 32), EncIpa(1, 33), EncIpa(2, 34),
+        kCtrlNoDep, EncIpa(3, 35), EncExit(), 0ULL,
+    };
+    std::memcpy(arena.data() + 0x1050, fs_pass_words.data(), sizeof(fs_pass_words));
+
+    // FS1 @ 0x1200: TEXS 2D.LZ from c[0][0] using uv=(0.5, 0.5)
+    std::memcpy(arena.data() + 0x1200, &fs_sph, sizeof(fs_sph));
+    const std::array<u64, 8> fs_tex2d_words = {
+        kCtrlNoDep, EncIpa(4, 32), EncIpa(5, 33), EncTexs2dRgba(0u, 2u, 4u, 5u, 0u),
+        kCtrlNoDep, EncExit(), 0ULL, 0ULL,
+    };
+    std::memcpy(arena.data() + 0x1250, fs_tex2d_words.data(), sizeof(fs_tex2d_words));
+
+    // FS2 @ 0x1400: TEXS ARRAY_2D.LZ from c[0][0], array_idx=c[0][4] (1u), uv=(0.5, 0.5)
+    // Note: reg_a=R4 (aligned 2): R4=array_idx, R5=u, reg_b=R6=v
+    std::memcpy(arena.data() + 0x1400, &fs_sph, sizeof(fs_sph));
+    const std::array<u64, 8> fs_arr2d_words = {
+        kCtrlNoDep, EncLdc32(4u, 0u, 4u), EncIpa(5u, 32u), EncIpa(6u, 33u),
+        kCtrlNoDep, EncTexsArr2dLzRgba(0u, 2u, 4u, 6u, 0u), EncExit(), 0ULL,
+    };
+    std::memcpy(arena.data() + 0x1450, fs_arr2d_words.data(), sizeof(fs_arr2d_words));
+
+    // FS3 @ 0x1600: TEXS CUBE from c[0][0], dir = (+1, 0, 0) from attr0..2 (R4=x, R5=y, R6=z)
+    std::memcpy(arena.data() + 0x1600, &fs_sph, sizeof(fs_sph));
+    const std::array<u64, 8> fs_cube_words = {
+        kCtrlNoDep, EncIpa(4u, 32u), EncIpa(5u, 33u), EncIpa(6u, 34u),
+        kCtrlNoDep, EncTexsCubeRgba(0u, 2u, 4u, 6u, 0u), EncExit(), 0ULL,
+    };
+    std::memcpy(arena.data() + 0x1650, fs_cube_words.data(), sizeof(fs_cube_words));
+
+    struct Vert { float pos[4]; float col[4]; };
+    const float z_base = 4.0f / 255.0f;
+    const float z_ulp_off = z_base + 1.0e-7f; // 1-2 ULP off in float32, identical in D16_UNORM
+    const std::array<Vert, 4> q_z_red = {{
+        {{-1.0f, -1.0f, z_base, 1.0f}, {1.0f, 0.0f, 0.0f, 1.0f}},
+        {{ 1.0f, -1.0f, z_base, 1.0f}, {1.0f, 0.0f, 0.0f, 1.0f}},
+        {{ 1.0f,  1.0f, z_base, 1.0f}, {1.0f, 0.0f, 0.0f, 1.0f}},
+        {{-1.0f,  1.0f, z_base, 1.0f}, {1.0f, 0.0f, 0.0f, 1.0f}},
+    }};
+    const std::array<Vert, 4> q_z_green = {{
+        {{-1.0f, -1.0f, z_ulp_off, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}},
+        {{ 1.0f, -1.0f, z_ulp_off, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}},
+        {{ 1.0f,  1.0f, z_ulp_off, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}},
+        {{-1.0f,  1.0f, z_ulp_off, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}},
+    }};
+    const std::array<Vert, 4> q_uv_half = {{
+        {{-1.0f, -1.0f, 0.5f, 1.0f}, {0.5f, 0.5f, 0.0f, 0.0f}},
+        {{ 1.0f, -1.0f, 0.5f, 1.0f}, {0.5f, 0.5f, 0.0f, 0.0f}},
+        {{ 1.0f,  1.0f, 0.5f, 1.0f}, {0.5f, 0.5f, 0.0f, 0.0f}},
+        {{-1.0f,  1.0f, 0.5f, 1.0f}, {0.5f, 0.5f, 0.0f, 0.0f}},
+    }};
+    const std::array<Vert, 4> q_cube_px = {{
+        {{-1.0f, -1.0f, 0.5f, 1.0f}, {1.0f, 0.0f, 0.0f, 0.0f}},
+        {{ 1.0f, -1.0f, 0.5f, 1.0f}, {1.0f, 0.0f, 0.0f, 0.0f}},
+        {{ 1.0f,  1.0f, 0.5f, 1.0f}, {1.0f, 0.0f, 0.0f, 0.0f}},
+        {{-1.0f,  1.0f, 0.5f, 1.0f}, {1.0f, 0.0f, 0.0f, 0.0f}},
+    }};
+    std::memcpy(arena.data() + 0x2000, q_z_red.data(), sizeof(q_z_red));
+    std::memcpy(arena.data() + 0x2100, q_z_green.data(), sizeof(q_z_green));
+    std::memcpy(arena.data() + 0x2200, q_uv_half.data(), sizeof(q_uv_half));
+    std::memcpy(arena.data() + 0x2300, q_cube_px.data(), sizeof(q_cube_px));
+    const uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+    std::memcpy(arena.data() + 0x2400, idx, sizeof(idx));
+
+    // Cbuf0 entries @ 0x3000..0x3300: [0]=tex_handle, [1]=layer_idx=1
+    const uint32_t cb_depth[4] = {0u, 0u, 0u, 0u};
+    const uint32_t cb_arr[4] = {1u, 1u, 0u, 0u};
+    const uint32_t cb_cube[4] = {2u, 0u, 0u, 0u};
+    const uint32_t cb_rt5[4] = {3u, 0u, 0u, 0u};
+    std::memcpy(arena.data() + 0x3000, cb_depth, sizeof(cb_depth));
+    std::memcpy(arena.data() + 0x3100, cb_arr, sizeof(cb_arr));
+    std::memcpy(arena.data() + 0x3200, cb_cube, sizeof(cb_cube));
+    std::memcpy(arena.data() + 0x3300, cb_rt5, sizeof(cb_rt5));
+
+    // TSC @ 0x4100 (Clamp, Nearest)
+    const uint32_t tsc0[8] = {(2u << 6) | (2u << 3) | 2u, (1u << 4) | 1u, 0u, 0u, 0u, 0u, 0u, 0u};
+    std::memcpy(arena.data() + 0x4100, tsc0, sizeof(tsc0));
+
+    // Target GPU VAs (all within 1MB arena):
+    const uint64_t kRtZ16Out = G + 0x10000ULL;
+    const uint64_t kZ16Va     = G + 0x20000ULL;
+    const uint64_t kRt5Va     = G + 0x30000ULL;
+    const uint64_t kArr0Va    = G + 0x40000ULL;
+    const uint64_t kArr1Va    = G + 0x44000ULL; // 64x64 block-linear bl_h=3 max_mip=0 -> stride 0x4000
+    const uint64_t kOutArrVa  = G + 0x50000ULL;
+    const uint64_t kCube0Va   = G + 0x60000ULL; // 64x64 mipped Cube (bl_h=3, max_mip=6) -> stride 0x6000
+    const uint64_t kOutCubeVa = G + 0x90000ULL;
+    const uint64_t kOutDepthS = G + 0xA0000ULL;
+
+    // TIC[0] @ 0x4000: depth Z16 (fmt=0x3A, 64x64, swiz=(R,R,R,1))
+    const uint32_t tic_z16[8] = {
+        0x3Au | MakeSwizBits(2u, 2u, 2u, 6u),
+        static_cast<uint32_t>(kZ16Va & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(kZ16Va >> 32) | (3u << 21),
+        (3u << 3),
+        (1u << 23) | 63u,
+        63u,
+        0u, 0u,
+    };
+    // TIC[1] @ 0x4020: 2DArray (fmt=0x08 RGBA8, ttype=5, 64x64x2, bl_h=3, max_mip=0)
+    const uint32_t tic_arr[8] = {
+        0x08u | MakeSwizBits(2u, 3u, 4u, 5u),
+        static_cast<uint32_t>(kArr0Va & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(kArr0Va >> 32) | (3u << 21),
+        (3u << 3),
+        (5u << 23) | 63u,
+        (1u << 16) | 63u,
+        0u, 0u,
+    };
+    // TIC[2] @ 0x4040: Cube (fmt=0x08 RGBA8, ttype=3, 64x64, bl_h=3, max_mip=6 -> stride 0x6000)
+    const uint32_t tic_cube[8] = {
+        0x08u | MakeSwizBits(2u, 3u, 4u, 5u),
+        static_cast<uint32_t>(kCube0Va & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(kCube0Va >> 32) | (3u << 21),
+        (3u << 3) | (6u << 28),
+        (3u << 23) | 63u,
+        63u,
+        0u, 0u,
+    };
+    // TIC[3] @ 0x4060: 2D RGBA8 for kRt5Va
+    const uint32_t tic_rt5[8] = {
+        0x08u | MakeSwizBits(2u, 3u, 4u, 5u),
+        static_cast<uint32_t>(kRt5Va & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(kRt5Va >> 32) | (3u << 21),
+        (3u << 3),
+        (1u << 23) | 63u,
+        63u,
+        0u, 0u,
+    };
+    std::memcpy(arena.data() + 0x4000, tic_z16, sizeof(tic_z16));
+    std::memcpy(arena.data() + 0x4020, tic_arr, sizeof(tic_arr));
+    std::memcpy(arena.data() + 0x4040, tic_cube, sizeof(tic_cube));
+    std::memcpy(arena.data() + 0x4060, tic_rt5, sizeof(tic_rt5));
+
+    std::vector<uint32_t> pb;
+    auto push = [&](uint32_t w) { pb.push_back(w); };
+    auto set_rt0 = [&](uint64_t va, uint32_t fmt) {
+        push(PbImm(0x0487u, 1u));
+        push(PbInc(0x0200u, 5u));
+        push(static_cast<uint32_t>(va >> 32));
+        push(static_cast<uint32_t>(va & 0xFFFFFFFFULL));
+        push(64u); push(64u); push(fmt);
+    };
+    auto clear_rt = [&](float r, float g, float b, float a, uint32_t mask, uint32_t rt_idx = 0u) {
+        push(PbInc(0x0360u, 4u));
+        push(FBits(r)); push(FBits(g)); push(FBits(b)); push(FBits(a));
+        push(PbImm(0x0674u, (rt_idx << 6) | mask));
+    };
+    auto bind_fs_cb0 = [&](uint64_t cb_va) {
+        push(PbInc(0x08E0u, 3u));
+        push(256u);
+        push(static_cast<uint32_t>(cb_va >> 32));
+        push(static_cast<uint32_t>(cb_va & 0xFFFFFFFFULL));
+        push(PbImm(0x0924u, (0u << 4) | 1u));
+    };
+    auto emit_draw = [&](uint64_t vb_va, uint32_t vb_sz) {
+        push(PbInc(0x0700u, 4u));
+        push((1u << 12) | 32u);
+        push(static_cast<uint32_t>(vb_va >> 32));
+        push(static_cast<uint32_t>(vb_va & 0xFFFFFFFFULL));
+        push(0u);
+        push(PbInc(0x07C0u, 2u));
+        push(static_cast<uint32_t>((vb_va + vb_sz - 1u) >> 32));
+        push(static_cast<uint32_t>((vb_va + vb_sz - 1u) & 0xFFFFFFFFULL));
+        push(PbImm(0x0586u, 4u));
+        push(PbInc(0x05F2u, 7u));
+        push(static_cast<uint32_t>((G + 0x2400ULL) >> 32));
+        push(static_cast<uint32_t>((G + 0x2400ULL) & 0xFFFFFFFFULL));
+        push(0u); push(sizeof(idx)); push(1u); push(0u); push(6u);
+        push(PbImm(0x0585u, 0u));
+    };
+
+    // Common pipeline setup
+    push(PbInc(0x0582u, 2u));
+    push(static_cast<uint32_t>((G + 0x0000ULL) >> 32));
+    push(static_cast<uint32_t>((G + 0x0000ULL) & 0xFFFFFFFFULL));
+    push(PbInc(0x0810u, 2u)); push(0x11u); push(0x0000u);
+    push(PbInc(0x0458u, 2u));
+    push(PackAttr(0u, 0u, 0x01u, 7u));
+    push(PackAttr(0u, 16u, 0x01u, 7u));
+    push(PbInc(0x0280u, 6u));
+    push(FBits(32.0f)); push(FBits(32.0f)); push(FBits(0.5f));
+    push(FBits(32.0f)); push(FBits(32.0f)); push(FBits(0.5f));
+    push(PbImm(0x035Fu, 1u)); /* depth_mode_zero_to_one = true */
+    push(PbInc(0x0557u, 3u));
+    push(static_cast<uint32_t>((G + 0x4100ULL) >> 32));
+    push(static_cast<uint32_t>((G + 0x4100ULL) & 0xFFFFFFFFULL));
+    push(15u);
+    push(PbInc(0x055Du, 3u));
+    push(static_cast<uint32_t>((G + 0x4000ULL) >> 32));
+    push(static_cast<uint32_t>((G + 0x4000ULL) & 0xFFFFFFFFULL));
+    push(15u);
+    push(PbImm(0x0924u, (0u << 4) | 1u));
+
+    // === 1. Bug A: Z16_UNORM (0x13) ULP-identical quantization for EQUAL ===
+    push(PbInc(0x03F8u, 3u));
+    push(static_cast<uint32_t>(kZ16Va >> 32));
+    push(static_cast<uint32_t>(kZ16Va & 0xFFFFFFFFULL));
+    push(0x13u); /* Z16_UNORM */
+    push(PbInc(0x048Au, 2u)); push(64u); push(64u);
+    push(PbImm(0x054Eu, 1u)); /* depth_target_enable = 1 */
+    set_rt0(kRtZ16Out, 0xD5u);
+    push(PbInc(0x0364u, 1u)); push(FBits(1.0f));
+    clear_rt(0.0f, 0.0f, 0.0f, 1.0f, 0x3Du);
+    push(PbInc(0x0850u, 2u)); push(0x51u); push(0x1000u);
+    push(PbImm(0x04B3u, 1u)); /* depth_test_enable = 1 */
+    push(PbImm(0x04BAu, 1u)); /* depth_write_enable = 1 */
+    push(PbImm(0x04C3u, 0x0207u)); /* ALWAYS */
+    emit_draw(G + 0x2000ULL, sizeof(q_z_red));
+    push(PbImm(0x04BAu, 0u));
+    push(PbImm(0x04C3u, 0x0202u)); /* EQUAL */
+    emit_draw(G + 0x2100ULL, sizeof(q_z_green));
+
+    // === 2. Bug D: depth_target_enable=1, depth_test_enable=0 does NOT block sampling kZ16Va ===
+    // kZ16Va currently holds z_base = 4.0f/255.0f (~4/255); clear it to 0.25f first so it's unmistakable (~64)
+    push(PbInc(0x0364u, 1u)); push(FBits(0.25f));
+    push(PbImm(0x0674u, 0x01u)); /* clear depth only */
+    set_rt0(kOutDepthS, 0xD5u);
+    clear_rt(0.0f, 0.0f, 0.0f, 1.0f, 0x3Cu); /* clear color only */
+    push(PbImm(0x04B3u, 0u)); /* depth_test_enable = 0 -> must not alias kZ16Va! */
+    push(PbInc(0x0850u, 2u)); push(0x51u); push(0x1200u);
+    bind_fs_cb0(G + 0x3000ULL);
+    emit_draw(G + 0x2200ULL, sizeof(q_uv_half));
+
+    // === 3. Bug B: Sparse MRT (rts[0].format=0, rts[5].format=0xD5) + inactive slot (cm[5]=0) ===
+    const uint64_t kOutRt5SampleVa = G + 0xB0000ULL;
+    push(PbImm(0x054Eu, 0u));
+    push(PbImm(0x03E4u, 0u)); /* color_mask_common = 0 */
+    push(PbInc(0x0680u, 6u)); push(0u); push(0u); push(0u); push(0u); push(0u); push(0x1111u);
+    push(PbImm(0x0487u, 6u)); /* rt_control = 6 */
+    push(PbInc(0x0200u, 5u)); push(0u); push(0u); push(0u); push(0u); push(0u); /* rts[0] fmt=0 */
+    push(PbInc(0x0200u + 5u * 16u, 5u));
+    push(static_cast<uint32_t>(kRt5Va >> 32));
+    push(static_cast<uint32_t>(kRt5Va & 0xFFFFFFFFULL));
+    push(64u); push(64u); push(0xD5u);
+    clear_rt(0.0f, 1.0f, 0.0f, 1.0f, 0x3Cu, 5u);
+    // Now set rts[0]=kOutRt5SampleVa (cm[0]=0x1111) while rts[5]=kRt5Va stays set with cm[5]=0 -> must NOT block sampling kRt5Va!
+    push(PbInc(0x0680u, 6u)); push(0x1111u); push(0u); push(0u); push(0u); push(0u); push(0u);
+    push(PbInc(0x0200u, 5u));
+    push(static_cast<uint32_t>(kOutRt5SampleVa >> 32));
+    push(static_cast<uint32_t>(kOutRt5SampleVa & 0xFFFFFFFFULL));
+    push(64u); push(64u); push(0xD5u);
+    clear_rt(0.0f, 0.0f, 0.0f, 1.0f, 0x3Cu, 0u);
+    push(PbInc(0x0850u, 2u)); push(0x51u); push(0x1200u);
+    bind_fs_cb0(G + 0x3300ULL);
+    emit_draw(G + 0x2200ULL, sizeof(q_uv_half));
+    // Restore common color_mask
+    push(PbImm(0x03E4u, 1u));
+    push(PbImm(0x0680u, 0x1111u));
+    push(PbImm(0x0487u, 1u));
+    push(PbInc(0x0200u + 5u * 16u, 5u)); push(0u); push(0u); push(0u); push(0u); push(0u);
+
+    // === 4. Bug C: 2DArray (ttype=5, 2 layers) + re-copy on last_use_seq advance ===
+    set_rt0(kArr0Va, 0xD5u);
+    clear_rt(1.0f, 0.0f, 0.0f, 1.0f, 0x3Cu); // layer 0 = red
+    set_rt0(kArr1Va, 0xD5u);
+    clear_rt(0.0f, 0.0f, 1.0f, 1.0f, 0x3Cu); // layer 1 = blue
+    set_rt0(kOutArrVa, 0xD5u);
+    clear_rt(0.0f, 0.0f, 0.0f, 1.0f, 0x3Cu);
+    push(PbInc(0x0850u, 2u)); push(0x51u); push(0x1400u);
+    bind_fs_cb0(G + 0x3100ULL);
+    emit_draw(G + 0x2200ULL, sizeof(q_uv_half));
+
+    // === 5. Bug C: Cube (ttype=3, 6 faces) ===
+    set_rt0(kCube0Va, 0xD5u);
+    clear_rt(0.0f, 1.0f, 1.0f, 1.0f, 0x3Cu); // face 0 (+X) = cyan
+    set_rt0(kOutCubeVa, 0xD5u);
+    clear_rt(0.0f, 0.0f, 0.0f, 1.0f, 0x3Cu);
+    push(PbInc(0x0850u, 2u)); push(0x51u); push(0x1600u);
+    bind_fs_cb0(G + 0x3200ULL);
+    emit_draw(G + 0x2300ULL, sizeof(q_cube_px));
+
+    std::memcpy(arena.data() + 0x6000, pb.data(), pb.size() * sizeof(uint32_t));
+    const uint64_t gpfifo1[1] = {MakeGpfifoEntry(G + 0x6000ULL, static_cast<uint32_t>(pb.size()))};
+
+    // Second submission updates kArr1Va to green and re-samples TIC[1] into kOutArrVa
+    std::vector<uint32_t> pb2;
+    auto push2 = [&](uint32_t w) { pb2.push_back(w); };
+    push2(PbImm(0x0487u, 1u));
+    push2(PbInc(0x0200u, 5u));
+    push2(static_cast<uint32_t>(kArr1Va >> 32)); push2(static_cast<uint32_t>(kArr1Va & 0xFFFFFFFFULL));
+    push2(64u); push2(64u); push2(0xD5u);
+    push2(PbInc(0x0360u, 4u));
+    push2(FBits(0.0f)); push2(FBits(1.0f)); push2(FBits(0.0f)); push2(FBits(1.0f));
+    push2(PbImm(0x0674u, 0x3Cu));
+    push2(PbInc(0x0200u, 5u));
+    push2(static_cast<uint32_t>(kOutArrVa >> 32)); push2(static_cast<uint32_t>(kOutArrVa & 0xFFFFFFFFULL));
+    push2(64u); push2(64u); push2(0xD5u);
+    push2(PbInc(0x0850u, 2u)); push2(0x51u); push2(0x1400u);
+    push2(PbInc(0x08E0u, 3u)); push2(256u); push2(static_cast<uint32_t>((G + 0x3100ULL) >> 32)); push2(static_cast<uint32_t>((G + 0x3100ULL) & 0xFFFFFFFFULL));
+    push2(PbImm(0x0924u, (0u << 4) | 1u));
+    push2(PbInc(0x0700u, 4u));
+    push2((1u << 12) | 32u);
+    push2(static_cast<uint32_t>((G + 0x2200ULL) >> 32));
+    push2(static_cast<uint32_t>((G + 0x2200ULL) & 0xFFFFFFFFULL));
+    push2(0u);
+    push2(PbInc(0x07C0u, 2u));
+    push2(static_cast<uint32_t>((G + 0x2200ULL + sizeof(q_uv_half) - 1u) >> 32));
+    push2(static_cast<uint32_t>((G + 0x2200ULL + sizeof(q_uv_half) - 1u) & 0xFFFFFFFFULL));
+    push2(PbImm(0x0586u, 4u));
+    push2(PbInc(0x05F2u, 7u));
+    push2(static_cast<uint32_t>((G + 0x2400ULL) >> 32));
+    push2(static_cast<uint32_t>((G + 0x2400ULL) & 0xFFFFFFFFULL));
+    push2(0u); push2(sizeof(idx)); push2(1u); push2(0u); push2(6u);
+    push2(PbImm(0x0585u, 0u));
+    std::memcpy(arena.data() + 0x7000, pb2.data(), pb2.size() * sizeof(uint32_t));
+    const uint64_t gpfifo2[1] = {MakeGpfifoEntry(G + 0x7000ULL, static_cast<uint32_t>(pb2.size()))};
+
+    EdenVkMaxwellGpu *gpu = edenvk_maxwell_gpu_create(&vctx, arena.data(), kArenaSize, nullptr);
+    if (!gpu) return 11;
+    edenvk_set_gmmu_resolver(gpu, TestGmmuResolve, &gmmu_maps);
+
+    int rc = 12;
+    const size_t px_off = (32u * 64u + 32u) * 4u;
+    if (edenvk_maxwell_gpu_submit_gpfifo(gpu, gpfifo1, 1u) == 0 &&
+        edenvk_maxwell_gpu_present_buffer(gpu, kRtZ16Out, 64u, 64u, 64u, 1u) == 0 &&
+        edenvk_maxwell_gpu_present_buffer(gpu, kOutDepthS, 64u, 64u, 64u, 1u) == 0 &&
+        edenvk_maxwell_gpu_present_buffer(gpu, kOutRt5SampleVa, 64u, 64u, 64u, 1u) == 0 &&
+        edenvk_maxwell_gpu_present_buffer(gpu, kOutArrVa, 64u, 64u, 64u, 1u) == 0 &&
+        edenvk_maxwell_gpu_present_buffer(gpu, kOutCubeVa, 64u, 64u, 64u, 1u) == 0) {
+        const uint8_t *p_z16  = arena.data() + 0x10000 + px_off;
+        const uint8_t *p_rt5  = arena.data() + 0xB0000 + px_off;
+        const uint8_t *p_arr1 = arena.data() + 0x50000 + px_off;
+        const uint8_t *p_cube = arena.data() + 0x90000 + px_off;
+        const uint8_t *p_ds   = arena.data() + 0xA0000 + px_off;
+
+        auto near_u8 = [](uint8_t a, uint8_t b, uint32_t tol = 4u) -> bool {
+            return static_cast<uint32_t>(a > b ? (a - b) : (b - a)) <= tol;
+        };
+        const bool ok_z16  = (p_z16[0] <= 4u && near_u8(p_z16[1], 255u) && p_z16[2] <= 4u);
+        const bool ok_ds   = (near_u8(p_ds[0], 64u, 6u) && near_u8(p_ds[1], 64u, 6u) && near_u8(p_ds[2], 64u, 6u));
+        const bool ok_rt5  = (p_rt5[0] <= 4u && near_u8(p_rt5[1], 255u) && p_rt5[2] <= 4u);
+        const bool ok_arr1 = (p_arr1[0] <= 4u && p_arr1[1] <= 4u && near_u8(p_arr1[2], 255u));
+        const bool ok_cube = (p_cube[0] <= 4u && near_u8(p_cube[1], 255u) && near_u8(p_cube[2], 255u));
+
+        bool ok_arr2 = false;
+        if (edenvk_maxwell_gpu_submit_gpfifo(gpu, gpfifo2, 1u) == 0 &&
+            edenvk_maxwell_gpu_present_buffer(gpu, kOutArrVa, 64u, 64u, 64u, 1u) == 0) {
+            ok_arr2 = (p_arr1[0] <= 4u && near_u8(p_arr1[1], 255u) && p_arr1[2] <= 4u);
+        }
+
+        if (ok_z16 && ok_ds && ok_rt5 && ok_arr1 && ok_arr2 && ok_cube) {
+            std::printf("Z16_SPARSE_MRT_CUBE_DEPTH_DISAMBIG_OK\n");
+            rc = 0;
+        } else {
+            std::fprintf(stderr,
+                         "FAIL z16=%d(%u,%u,%u) ds=%d(%u,%u,%u) rt5=%d(%u,%u,%u) "
+                         "arr1=%d arr2=%d(%u,%u,%u) cube=%d(%u,%u,%u)\n",
+                         ok_z16, p_z16[0], p_z16[1], p_z16[2],
+                         ok_ds, p_ds[0], p_ds[1], p_ds[2],
+                         ok_rt5, p_rt5[0], p_rt5[1], p_rt5[2],
+                         ok_arr1, ok_arr2, p_arr1[0], p_arr1[1], p_arr1[2],
+                         ok_cube, p_cube[0], p_cube[1], p_cube[2]);
+            rc = 13;
+        }
+    }
+
+    edenvk_maxwell_gpu_destroy(gpu);
+    edenvk_destroy_device(&vctx);
+    return rc;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cpp_path = tdp / "z16_sparse_mrt_cube_test.cpp"
+            cpp_path.write_text(harness, encoding="utf-8")
+
+            if sys.platform == "win32":
+                rsp_path = tdp / "objs.rsp"
+                rsp_path.write_text(
+                    "\n".join(Path(p).as_posix() for p in objs) + "\n",
+                    encoding="utf-8",
+                )
+                bin_path = tdp / "z16_sparse_mrt_cube_test.exe"
+                cmd = [
+                    str(zig_bin),
+                    "c++",
+                    "-target", "x86_64-windows-gnu",
+                    "-std=c++20",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-DFMT_HEADER_ONLY",
+                    "-DVK_NO_PROTOTYPES",
+                    "-DWIN32_LEAN_AND_MEAN",
+                    "-DNOMINMAX",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{GPU_DIR}",
+                    f"-isystem{RUNNER_DIR / 'third_party'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'vma'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'externals' / 'SPIRV-Headers' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'eden_common'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'fmt'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'boost'}",
+                    str(cpp_path),
+                    f"@{rsp_path.as_posix()}",
+                    "-luser32", "-lkernel32", "-lole32", "-lwinmm", "-luuid", "-lgdi32",
+                    "-o", str(bin_path),
+                ]
+            else:
+                bin_path = tdp / "z16_sparse_mrt_cube_test"
+                cmd = [
+                    cxx,
+                    "-std=c++20",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-pthread",
+                    "-DFMT_HEADER_ONLY",
+                    "-DVK_NO_PROTOTYPES",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{GPU_DIR}",
+                    f"-isystem{RUNNER_DIR / 'third_party'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'vma'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'externals' / 'SPIRV-Headers' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'eden_common'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'fmt'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'boost'}",
+                    str(cpp_path),
+                    *objs,
+                    "-ldl", "-lm",
+                    "-o", str(bin_path),
+                ]
+            subprocess.check_call(cmd)
+            out = subprocess.check_output([str(bin_path)], text=True)
+            self.assertIn("Z16_SPARSE_MRT_CUBE_DEPTH_DISAMBIG_OK", out)
 
 
 if __name__ == "__main__":
