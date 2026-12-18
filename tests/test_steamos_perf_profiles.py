@@ -1012,6 +1012,242 @@ int main(int argc, char **argv) {
                 self.assertIn("--save-dir", args_single)
                 self.assertNotIn("RECOMPDECK_ENTRY_OFF", env_single)
 
+    def test_c_live_docked_mode_and_appletoe_transitions(self) -> None:
+        c_src = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "dock_monitor.h"
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+#define CHECK(cond, code) do { if (!(cond)) { fprintf(stderr, "CHECK failed line %d (code %d)\n", __LINE__, (code)); exit(code); } } while (0)
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_ASLR_BASE, 0x100000ULL },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+int hle_svc_fs_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_sys_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_vi_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_media_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+void hle_fs_reset_state(void) {}
+void hle_vi_reset(void) {}
+void hle_nvdrv_reset(void) {}
+
+static uint32_t query_am_u32(uint32_t cmd_id) {
+    uint8_t tls[64] = {0};
+    uint8_t pay[32] = {0};
+    size_t pay_sz = 0;
+    uint32_t out_h = 0, out_ch = 0, out_res = 0;
+    HleCmifCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.handle = HLE_HANDLE_OE_COMMON_STATE;
+    ctx.cmd_id = cmd_id;
+    ctx.tls_buf = tls;
+    ctx.tls_len = sizeof(tls);
+    ctx.payload = pay;
+    ctx.payload_sz = &pay_sz;
+    ctx.out_handle = &out_h;
+    ctx.out_copy_handle = &out_ch;
+    ctx.out_result = &out_res;
+    CHECK(hle_svc_am_dispatch(&ctx) == 1 && out_res == 0u, 1);
+    uint32_t val = 0;
+    memcpy(&val, pay, 4);
+    return val;
+}
+
+static void query_am_res(int32_t *out_w, int32_t *out_h) {
+    uint8_t tls[64] = {0};
+    uint8_t pay[32] = {0};
+    size_t pay_sz = 0;
+    uint32_t oh = 0, och = 0, ores = 0;
+    HleCmifCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.handle = HLE_HANDLE_OE_COMMON_STATE;
+    ctx.cmd_id = 60u;
+    ctx.tls_buf = tls;
+    ctx.tls_len = sizeof(tls);
+    ctx.payload = pay;
+    ctx.payload_sz = &pay_sz;
+    ctx.out_handle = &oh;
+    ctx.out_copy_handle = &och;
+    ctx.out_result = &ores;
+    CHECK(hle_svc_am_dispatch(&ctx) == 1 && ores == 0u && pay_sz == 8u, 2);
+    memcpy(out_w, pay, 4);
+    memcpy(out_h, pay + 4, 4);
+}
+
+static uint32_t pop_oe_msg(void) {
+    uint32_t msg = 0;
+    CHECK(hle_internal_oe_pop_msg(&msg) == 1, 3);
+    return msg;
+}
+
+int main(int argc, char **argv) {
+    CHECK(argc >= 3, 4);
+    const char *drm_disconnected = argv[1];
+    const char *drm_hdmi_connected = argv[2];
+
+    const uint64_t arena_sz = 0x10000000ULL;
+    uint8_t *arena = (uint8_t *)mmap(
+        NULL, (size_t)arena_sz, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0
+    );
+    CHECK(arena != MAP_FAILED, 5);
+    hle_kernel_init(arena, arena_sz);
+
+    /* Drain initial launch OE messages (15, 31) */
+    CHECK(pop_oe_msg() == 15u, 6);
+    CHECK(pop_oe_msg() == 31u, 7);
+    uint32_t dummy = 0;
+    CHECK(hle_internal_oe_pop_msg(&dummy) == 0, 8);
+
+    /* Initial state is Handheld / Normal / 1280x720 */
+    CHECK(query_am_u32(5u) == 0u, 9);
+    CHECK(query_am_u32(6u) == 0u, 10);
+    int32_t rw = 0, rh = 0;
+    query_am_res(&rw, &rh);
+    CHECK(rw == 1280 && rh == 720, 11);
+
+    DockState st;
+    dock_state_init(&st);
+    dock_set_target_fps_cap(&st, 45u);
+    bool changed = false;
+
+#ifdef __linux__
+    /* Internal eDP-1 connected alone must NOT trigger docked mode */
+    CHECK(dock_poll_external_display_from_root(
+        &st, 1000000000ULL, drm_disconnected, true, 0u, false, &changed), 12);
+    CHECK(!changed && !st.external_display_connected, 13);
+    CHECK(st.render_width == 1280u && st.render_height == 800u, 14);
+    CHECK(!st.builtin_demoted_to_p2 && st.target_fps_cap == 45u, 15);
+
+    /* +0.5s must be rate-limited */
+    CHECK(!dock_poll_external_display_from_root(
+        &st, 1500000000ULL, drm_hdmi_connected, true, 0u, false, &changed), 16);
+    CHECK(!changed, 17);
+
+    /* +1.0s with HDMI-A-1 connected switches to 1080p + FSR + P2 demotion */
+    CHECK(dock_poll_external_display_from_root(
+        &st, 2000000000ULL, drm_hdmi_connected, true, 0u, false, &changed), 18);
+    CHECK(changed && st.external_display_connected, 19);
+    CHECK(st.render_width == 1920u && st.render_height == 1080u, 20);
+    CHECK(st.fsr_enabled && st.builtin_demoted_to_p2, 21);
+    CHECK(st.target_fps_cap == 45u, 22);
+
+    /* Push docked transition to appletOE */
+    hle_oe_set_docked_mode(st.external_display_connected);
+    CHECK(query_am_u32(5u) == 1u, 23);
+    CHECK(query_am_u32(6u) == 1u, 24);
+    query_am_res(&rw, &rh);
+    CHECK(rw == 1920 && rh == 1080, 25);
+    CHECK(pop_oe_msg() == 30u, 26); /* OperationModeChanged */
+    CHECK(pop_oe_msg() == 31u, 27); /* PerformanceModeChanged */
+    CHECK(hle_internal_oe_pop_msg(&dummy) == 0, 28);
+
+    /* Redundant docked call must NOT spam OE messages */
+    hle_oe_set_docked_mode(true);
+    CHECK(hle_internal_oe_pop_msg(&dummy) == 0, 29);
+
+    /* Undock transition 1 -> 0 */
+    CHECK(dock_poll_external_display_from_root(
+        &st, 3000000000ULL, drm_disconnected, true, 0u, false, &changed), 30);
+    CHECK(changed && !st.external_display_connected, 31);
+    CHECK(st.render_width == 1280u && st.render_height == 800u, 32);
+    CHECK(!st.fsr_enabled && !st.builtin_demoted_to_p2, 33);
+    hle_oe_set_docked_mode(false);
+    CHECK(query_am_u32(5u) == 0u, 34);
+    CHECK(query_am_u32(6u) == 0u, 35);
+    query_am_res(&rw, &rh);
+    CHECK(rw == 1280 && rh == 720, 36);
+    CHECK(pop_oe_msg() == 30u, 37);
+    CHECK(pop_oe_msg() == 31u, 38);
+#else
+    (void)drm_disconnected;
+    (void)drm_hdmi_connected;
+    CHECK(dock_poll_external_display_from_root(
+        &st, 1000000000ULL, "", true, 0u, false, &changed), 40);
+    CHECK(!changed && !st.external_display_connected, 41);
+    hle_oe_set_docked_mode(true);
+    CHECK(query_am_u32(5u) == 1u && query_am_u32(6u) == 1u, 42);
+    CHECK(pop_oe_msg() == 30u && pop_oe_msg() == 31u, 43);
+    hle_oe_set_docked_mode(false);
+    CHECK(query_am_u32(5u) == 0u && query_am_u32(6u) == 0u, 44);
+    CHECK(pop_oe_msg() == 30u && pop_oe_msg() == 31u, 45);
+#endif
+
+    munmap(arena, (size_t)arena_sz);
+    printf("LIVE_DOCK_MODE_OK\n");
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            drm_off = tmp_path / "drm_off"
+            (drm_off / "card0-eDP-1").mkdir(parents=True)
+            (drm_off / "card0-eDP-1" / "status").write_text("connected\n", encoding="utf-8")
+            (drm_off / "card0-HDMI-A-1").mkdir(parents=True)
+            (drm_off / "card0-HDMI-A-1" / "status").write_text("disconnected\n", encoding="utf-8")
+
+            drm_on = tmp_path / "drm_on"
+            (drm_on / "card0-eDP-1").mkdir(parents=True)
+            (drm_on / "card0-eDP-1" / "status").write_text("connected\n", encoding="utf-8")
+            (drm_on / "card0-HDMI-A-1").mkdir(parents=True)
+            (drm_on / "card0-HDMI-A-1" / "status").write_text("connected\n", encoding="utf-8")
+
+            c_path = tmp_path / "test_live_dock.c"
+            exe = tmp_path / ("test_live_dock.exe" if sys.platform == "win32" else "test_live_dock")
+            c_path.write_text(c_src, encoding="utf-8")
+            srcs = [
+                str(REPO_ROOT / "native_runner" / "deck_hw" / "dock_monitor.c"),
+                str(REPO_ROOT / "native_runner" / "src" / "hle_kernel.c"),
+                str(REPO_ROOT / "native_runner" / "src" / "hle" / "hle_mem.c"),
+                str(REPO_ROOT / "native_runner" / "src" / "hle" / "hle_svc_am.c"),
+            ]
+            cmd = [*self._cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror"]
+            if sys.platform == "win32":
+                cmd += [
+                    "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
+                    f"-I{REPO_ROOT / 'native_runner' / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                ]
+            else:
+                cmd += ["-pthread"]
+            cmd += [
+                f"-I{REPO_ROOT / 'native_runner' / 'include'}",
+                f"-I{REPO_ROOT / 'native_runner' / 'deck_hw'}",
+                f"-I{REPO_ROOT / 'native_runner' / 'src'}",
+                str(c_path),
+                *srcs,
+                "-o", str(exe),
+            ]
+            if sys.platform == "win32":
+                cmd += ["-lws2_32"]
+            subprocess.check_call(cmd)
+            env = dict(os.environ)
+            env.pop("RECOMPDECK_FORCE_DOCKED", None)
+            res = subprocess.run(
+                [str(exe), str(drm_off), str(drm_on)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+            self.assertIn("LIVE_DOCK_MODE_OK", res.stdout)
+
+        main_c = (REPO_ROOT / "native_runner" / "src" / "main.c").read_text(encoding="utf-8")
+        for sym in ("host_poll_dock_mode", "dock_poll_external_display", "hle_oe_set_docked_mode"):
+            self.assertIn(sym, main_c)
+        dock_c = (REPO_ROOT / "native_runner" / "deck_hw" / "dock_monitor.c").read_text(encoding="utf-8")
+        self.assertIn("RECOMPDECK_FORCE_DOCKED", dock_c)
+        self.assertIn("dock_update_display_and_controller", dock_c)
+
 
 if __name__ == "__main__":
     unittest.main()

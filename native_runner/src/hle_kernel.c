@@ -94,6 +94,7 @@ static int32_t g_main_thread_prio = 44;
 static int32_t g_main_ideal_core = -1;
 static uint64_t g_main_affinity_mask = 0x7ULL;
 static int32_t g_main_current_core = 0;
+static int g_oe_docked_mode = 0;
 static uint64_t g_alias_gen = 1ULL;
 
 #define HLE_MAX_TMEMS 64
@@ -335,6 +336,7 @@ void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     g_main_ideal_core = -1;
     g_main_affinity_mask = 0x7ULL;
     __atomic_store_n(&g_main_current_core, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_oe_docked_mode, 0, __ATOMIC_RELEASE);
     g_alias_gen = 1ULL;
     memset(g_mapped_aliases, 0, sizeof(g_mapped_aliases));
     memset(g_tmems, 0, sizeof(g_tmems));
@@ -859,6 +861,20 @@ int hle_internal_guest_range_ok(uint64_t addr, uint64_t len) { return hle_guest_
 int hle_internal_ipc_trace(void) { return g_ipc_trace; }
 int hle_internal_oe_pop_msg(uint32_t *out_msg) { return hle_oe_pop_msg(out_msg); }
 void hle_internal_oe_push_msg(uint32_t msg) { hle_oe_push_msg(msg); }
+int hle_internal_oe_get_operation_mode(void) {
+    return __atomic_load_n(&g_oe_docked_mode, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+int hle_internal_oe_get_performance_mode(void) {
+    return __atomic_load_n(&g_oe_docked_mode, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+void hle_oe_set_docked_mode(bool docked) {
+    int next = docked ? 1 : 0;
+    int prev = __atomic_exchange_n(&g_oe_docked_mode, next, __ATOMIC_ACQ_REL);
+    if (prev != next) {
+        hle_oe_push_msg(30u); /* OperationModeChanged */
+        hle_oe_push_msg(31u); /* PerformanceModeChanged */
+    }
+}
 const uint8_t *hle_internal_time_source_uuid(void) { return g_time_source_uuid; }
 
 int hle_internal_gpu_submit(const void *buf, size_t sz) {

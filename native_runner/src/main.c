@@ -145,6 +145,43 @@ static int host_flush_saves(void) {
     return 0;
 }
 
+static void host_poll_dock_mode(RunnerIpcContext *ipc_ctx) {
+    if (!ipc_ctx) return;
+    bool docked_changed = false;
+    bool is_docked = false;
+    uint32_t rw = 0u, rh = 0u;
+    bool fsr = false, p2 = false;
+
+    pthread_mutex_lock(&ipc_ctx->lock);
+    bool polled = dock_poll_external_display(
+        &ipc_ctx->dock_state,
+        host_monotonic_ns(),
+        ipc_ctx->dock_state.external_controller_present,
+        &docked_changed
+    );
+    if (polled && docked_changed) {
+        is_docked = ipc_ctx->dock_state.external_display_connected;
+        rw = ipc_ctx->dock_state.render_width;
+        rh = ipc_ctx->dock_state.render_height;
+        fsr = ipc_ctx->dock_state.fsr_enabled;
+        p2 = ipc_ctx->dock_state.builtin_demoted_to_p2;
+    }
+    pthread_mutex_unlock(&ipc_ctx->lock);
+
+    if (polled && docked_changed) {
+        hle_oe_set_docked_mode(is_docked);
+        fprintf(
+            stderr,
+            "[deck-dock] mode changed -> %s (%ux%u, fsr=%d, builtin_p2=%d)\n",
+            is_docked ? "docked" : "handheld",
+            rw,
+            rh,
+            fsr ? 1 : 0,
+            p2 ? 1 : 0
+        );
+    }
+}
+
 static void host_mem_barrier_dmb(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 static void host_mem_barrier_dsb(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 static void host_mem_barrier_isb(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
@@ -489,6 +526,7 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
         }
     }
     if (rc == 0 && g_live_ipc_ctx != NULL && !g_should_exit) {
+        host_poll_dock_mode(g_live_ipc_ctx);
         uint64_t now_ns = host_monotonic_ns();
         pthread_mutex_lock(&g_live_ipc_ctx->lock);
         uint64_t sleep_ns = dock_compute_pace_sleep_ns(&g_live_ipc_ctx->dock_state, now_ns);
@@ -669,6 +707,16 @@ static void handle_ipc_client(RunnerIpcContext *ctx, int client_fd) {
     }
 
     (void)dock_poll_steamos_telemetry(&ctx->dock_state, host_monotonic_ns());
+    bool ipc_dock_changed = false;
+    bool ipc_dock_now = false;
+    if (dock_poll_external_display(
+            &ctx->dock_state,
+            host_monotonic_ns(),
+            ctx->dock_state.external_controller_present,
+            &ipc_dock_changed) &&
+        ipc_dock_changed) {
+        ipc_dock_now = ctx->dock_state.external_display_connected;
+    }
 
     char resp[1536];
     snprintf(
@@ -710,6 +758,9 @@ static void handle_ipc_client(RunnerIpcContext *ctx, int client_fd) {
         ctx->dock_state.telemetry.cpu_mhz
     );
     pthread_mutex_unlock(&ctx->lock);
+    if (ipc_dock_changed) {
+        hle_oe_set_docked_mode(ipc_dock_now);
+    }
 
     ssize_t w = write(client_fd, resp, strlen(resp));
     (void)w;
@@ -1413,6 +1464,7 @@ int main(int argc, char **argv) {
     (void)deck_audio_out_init(48000u, 2u);
 
     g_live_ipc_ctx = &ipc_ctx;
+    host_poll_dock_mode(&ipc_ctx);
 
 #ifdef _WIN32
     int rc = 0;

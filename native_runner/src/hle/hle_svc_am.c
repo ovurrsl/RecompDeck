@@ -61,11 +61,11 @@ int hle_svc_am_dispatch(HleCmifCtx *ctx) {
                 *ctx->out_result = 0x680u; /* ResultNoMessages */
             }
         } else if (cmd_id == 5u) {
-            uint32_t mode = 0u; /* Handheld */
+            uint32_t mode = (uint32_t)hle_internal_oe_get_operation_mode(); /* 0 Handheld, 1 Docked */
             memcpy(payload, &mode, 4);
             *ctx->payload_sz = 4u;
         } else if (cmd_id == 6u) {
-            uint32_t perf = 0u; /* Normal */
+            uint32_t perf = (uint32_t)hle_internal_oe_get_performance_mode(); /* 0 Normal, 1 Boost */
             memcpy(payload, &perf, 4);
             *ctx->payload_sz = 4u;
         } else if (cmd_id == 9u) {
@@ -77,7 +77,8 @@ int hle_svc_am_dispatch(HleCmifCtx *ctx) {
         } else if (cmd_id == 30u || cmd_id == 31u || cmd_id == 32u) {
             *ctx->out_handle = HLE_HANDLE_OE_LOCK_ACCESSOR;
         } else if (cmd_id == 60u) {
-            int32_t dims[2] = { 1280, 720 };
+            int docked = hle_internal_oe_get_operation_mode();
+            int32_t dims[2] = { docked ? 1920 : 1280, docked ? 1080 : 720 };
             memcpy(payload, dims, 8);
             *ctx->payload_sz = 8u;
         } else if (cmd_id == 91u) {

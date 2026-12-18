@@ -56,6 +56,8 @@ int hle_internal_guest_range_ok(uint64_t addr, uint64_t len);
 int hle_internal_ipc_trace(void);
 int hle_internal_oe_pop_msg(uint32_t *out_msg);
 void hle_internal_oe_push_msg(uint32_t msg);
+int hle_internal_oe_get_operation_mode(void);
+int hle_internal_oe_get_performance_mode(void);
 int hle_internal_gpu_submit(const void *buf, size_t sz);
 int hle_internal_gpu_present(uint32_t idx);
 const uint8_t *hle_internal_time_source_uuid(void);
