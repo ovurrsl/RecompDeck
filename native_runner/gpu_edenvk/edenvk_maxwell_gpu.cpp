@@ -852,6 +852,7 @@ struct EdenVkMaxwellGpu {
     uint32_t mme_start_ptr = 0;
     int32_t mme_active_macro = -1;
     std::vector<uint32_t> mme_pending_args;
+    std::vector<uint32_t> mme_exec_args;
     std::array<uint32_t, 0x1000> mme_shadow_regs{};
     uint32_t shadow_ram_control = 0u; /* 0=Track, 1=TrackWithFilter, 2=Passthrough, 3=Replay */
     std::array<uint32_t, 0x1000> shadow_ram{};
@@ -1122,12 +1123,13 @@ struct EdenVkMaxwellGpu {
 
 namespace {
 
-bool GpuTraceEnabled() noexcept {
-    static const bool enabled = []() noexcept {
-        const char *v = std::getenv("RECOMPDECK_GPU_TRACE");
-        return (v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0);
-    }();
-    return enabled;
+inline const bool g_gpu_trace_enabled = []() noexcept {
+    const char *v = std::getenv("RECOMPDECK_GPU_TRACE");
+    return (v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0);
+}();
+
+inline bool GpuTraceEnabled() noexcept {
+    return g_gpu_trace_enabled;
 }
 
 uint32_t ComputeStagesMask(const EdenVkMaxwellGpu *gpu) noexcept {
@@ -10315,13 +10317,14 @@ void InitMaxwellDefaultRegs(EdenVkMaxwellGpu *gpu) noexcept {
 }
 
 int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
-    if (GpuTraceEnabled()) {
+    const bool trace_on = GpuTraceEnabled();
+    if (trace_on) {
         gpu->trace.maxwell3d_methods++;
     }
     if (method == 0x0049u) {
         gpu->shadow_ram_control = value & 3u;
         gpu->mme_shadow_regs[0x0049u] = value;
-        if (GpuTraceEnabled()) {
+        if (trace_on) {
             switch (gpu->shadow_ram_control) {
             case 0u:
             case 1u:
@@ -10344,7 +10347,7 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
             gpu->shadow_ram[method] = value;
         } else if (gpu->shadow_ram_control == 3u) {
             value = gpu->shadow_ram[method];
-            if (GpuTraceEnabled()) {
+            if (trace_on) {
                 gpu->trace.shadow_replayed_writes++;
             }
         }
@@ -10367,12 +10370,23 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
                 (void)ExecuteRenderPass(gpu, false, false);
             }
             auto &rt = gpu->rts[rt_idx];
+            bool rt_changed = false;
             switch (field) {
-            case 0u: rt.addr = (rt.addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32); break;
-            case 1u: rt.addr = (rt.addr & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value); break;
-            case 2u: rt.width = value; break;
-            case 3u: rt.height = value; break;
-            case 4u: rt.format = value; break;
+            case 0u: {
+                const uint64_t next = (rt.addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32);
+                rt_changed = (next != rt.addr);
+                rt.addr = next;
+                break;
+            }
+            case 1u: {
+                const uint64_t next = (rt.addr & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value);
+                rt_changed = (next != rt.addr);
+                rt.addr = next;
+                break;
+            }
+            case 2u: rt_changed = (value != rt.width); rt.width = value; break;
+            case 3u: rt_changed = (value != rt.height); rt.height = value; break;
+            case 4u: rt_changed = (value != rt.format); rt.format = value; break;
             case 5u: rt.tile_mode = value; break;
             case 6u: rt.array_mode = value; break;
             case 7u: rt.layer_stride = value; break;
@@ -10384,7 +10398,7 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
                 gpu->rt_width = rt.width;
                 gpu->rt_height = rt.height;
                 gpu->rt_format = rt.format;
-                if (GpuTraceEnabled()) {
+                if (trace_on) {
                     gpu->trace.rt0_sets++;
                     gpu->trace.last_rt0_addr = rt.addr;
                     gpu->trace.last_rt0_w = rt.width;
@@ -10392,7 +10406,7 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
                     gpu->trace.last_rt0_fmt = rt.format;
                 }
             }
-            if (field <= 4u) {
+            if (rt_changed && field <= 4u) {
                 gpu->rt_state_clean = false;
             }
         }
@@ -10466,8 +10480,11 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
 
     /* Per-RT color write masks: 0x0680..0x0687 (8 render targets) */
     if (method >= 0x0680u && method <= 0x0687u) {
-        gpu->color_mask[method - 0x0680u] = value;
-        gpu->rt_state_clean = false;
+        const uint32_t rt_i = method - 0x0680u;
+        if (gpu->color_mask[rt_i] != value) {
+            gpu->color_mask[rt_i] = value;
+            gpu->rt_state_clean = false;
+        }
         return 0;
     }
 
@@ -10543,7 +10560,7 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
                     gpu->stages[1].type = 1u;
                 }
             }
-            if (GpuTraceEnabled()) {
+            if (trace_on) {
                 gpu->trace.shader_stage_sets++;
                 if (gpu->trace.logged_stage_writes < 16u) {
                     gpu->trace.logged_stage_writes++;
@@ -10594,30 +10611,44 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         gpu->clear_depth = d;
         return 0;
     }
-    case 0x03E4u:
-        gpu->color_mask_common = (value & 1u) != 0u;
-        gpu->rt_state_clean = false;
+    case 0x03E4u: {
+        const bool next_common = (value & 1u) != 0u;
+        if (gpu->color_mask_common != next_common) {
+            gpu->color_mask_common = next_common;
+            gpu->rt_state_clean = false;
+        }
         return 0;
-    case 0x03F8u:
+    }
+    case 0x03F8u: {
         if (gpu->clear_color_pending || gpu->clear_depth_pending) {
             (void)ExecuteRenderPass(gpu, false, false);
         }
-        gpu->depth_addr = (gpu->depth_addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32);
-        gpu->rt_state_clean = false;
+        const uint64_t next_da = (gpu->depth_addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32);
+        if (gpu->depth_addr != next_da) {
+            gpu->depth_addr = next_da;
+            gpu->rt_state_clean = false;
+        }
         return 0;
-    case 0x03F9u:
+    }
+    case 0x03F9u: {
         if (gpu->clear_color_pending || gpu->clear_depth_pending) {
             (void)ExecuteRenderPass(gpu, false, false);
         }
-        gpu->depth_addr = (gpu->depth_addr & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value);
-        gpu->rt_state_clean = false;
+        const uint64_t next_da = (gpu->depth_addr & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value);
+        if (gpu->depth_addr != next_da) {
+            gpu->depth_addr = next_da;
+            gpu->rt_state_clean = false;
+        }
         return 0;
+    }
     case 0x03FAu:
         if (gpu->clear_color_pending || gpu->clear_depth_pending) {
             (void)ExecuteRenderPass(gpu, false, false);
         }
-        gpu->depth_format = value;
-        gpu->rt_state_clean = false;
+        if (gpu->depth_format != value) {
+            gpu->depth_format = value;
+            gpu->rt_state_clean = false;
+        }
         return 0;
     case 0x03FBu:
         gpu->depth_tile_mode = value;
@@ -10637,34 +10668,43 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         gpu->clear_control = value;
         return 0;
     case 0x0487u:
-        if (value != gpu->rt_control &&
-            (gpu->clear_color_pending || gpu->clear_depth_pending)) {
-            (void)ExecuteRenderPass(gpu, false, false);
+        if (value != gpu->rt_control) {
+            if (gpu->clear_color_pending || gpu->clear_depth_pending) {
+                (void)ExecuteRenderPass(gpu, false, false);
+            }
+            gpu->rt_control = value;
+            gpu->rt_state_clean = false;
         }
-        gpu->rt_control = value;
-        gpu->rt_state_clean = false;
         return 0;
     case 0x048Au:
         if (gpu->clear_color_pending || gpu->clear_depth_pending) {
             (void)ExecuteRenderPass(gpu, false, false);
         }
-        gpu->depth_width = value;
-        gpu->rt_state_clean = false;
+        if (gpu->depth_width != value) {
+            gpu->depth_width = value;
+            gpu->rt_state_clean = false;
+        }
         return 0;
     case 0x048Bu:
         if (gpu->clear_color_pending || gpu->clear_depth_pending) {
             (void)ExecuteRenderPass(gpu, false, false);
         }
-        gpu->depth_height = value;
-        gpu->rt_state_clean = false;
+        if (gpu->depth_height != value) {
+            gpu->depth_height = value;
+            gpu->rt_state_clean = false;
+        }
         return 0;
     case 0x048Du:
         gpu->sampler_binding_via_header = (value & 1u) != 0u;
         return 0;
-    case 0x04B3u:
-        gpu->depth_test_enable = (value & 1u) != 0u;
-        gpu->rt_state_clean = false;
+    case 0x04B3u: {
+        const bool next_dte = (value & 1u) != 0u;
+        if (gpu->depth_test_enable != next_dte) {
+            gpu->depth_test_enable = next_dte;
+            gpu->rt_state_clean = false;
+        }
         return 0;
+    }
     case 0x04B9u:
         gpu->blend_per_target = (value & 1u) != 0u;
         return 0;
@@ -10728,10 +10768,14 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
     case 0x050Eu:
         gpu->base_instance = value;
         return 0;
-    case 0x054Eu: /* zeta_enable */
-        gpu->depth_target_enable = (value & 1u) != 0u;
-        gpu->rt_state_clean = false;
+    case 0x054Eu: { /* zeta_enable */
+        const bool next_ze = (value & 1u) != 0u;
+        if (gpu->depth_target_enable != next_ze) {
+            gpu->depth_target_enable = next_ze;
+            gpu->rt_state_clean = false;
+        }
         return 0;
+    }
     case 0x0554u:
         gpu->render_enable_addr = (gpu->render_enable_addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32);
         return 0;
@@ -10759,10 +10803,14 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
     case 0x055Fu:
         gpu->tic_limit = value;
         return 0;
-    case 0x056Eu:
-        gpu->framebuffer_srgb = (value != 0u);
-        gpu->rt_state_clean = false;
+    case 0x056Eu: {
+        const bool next_srgb = (value != 0u);
+        if (gpu->framebuffer_srgb != next_srgb) {
+            gpu->framebuffer_srgb = next_srgb;
+            gpu->rt_state_clean = false;
+        }
         return 0;
+    }
     case 0x0582u:
         gpu->shader_region = (gpu->shader_region & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32);
         return 0;
@@ -10983,10 +11031,14 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         const uint32_t st = (method - 0x0904u) >> 3;
         const uint32_t slot = (value >> 4) & 0x1Fu;
         if (st < gpu->cbufs.size() && slot < gpu->cbufs[st].size()) {
-            gpu->cbufs[st][slot].enabled = (value & 1u) != 0u;
-            gpu->cbufs[st][slot].addr = gpu->cb_selector_addr;
-            gpu->cbufs[st][slot].size = gpu->cb_selector_size;
-            gpu->tex_cbuf_cache[st][slot].valid = false;
+            auto &cb = gpu->cbufs[st][slot];
+            const bool en = (value & 1u) != 0u;
+            if (cb.enabled != en || cb.addr != gpu->cb_selector_addr || cb.size != gpu->cb_selector_size) {
+                cb.enabled = en;
+                cb.addr = gpu->cb_selector_addr;
+                cb.size = gpu->cb_selector_size;
+                gpu->tex_cbuf_cache[st][slot].valid = false;
+            }
         }
         return 0;
     }
@@ -11059,13 +11111,16 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
         return 0;
     }
     uint32_t pc = gpu->mme_start_addrs[macro_id];
-    if (pc >= gpu->mme_instr_ram.size()) {
+    const uint32_t * __restrict instr_ram = gpu->mme_instr_ram.data();
+    const size_t instr_sz = gpu->mme_instr_ram.size();
+    if (pc >= instr_sz) {
         return 0;
     }
 
+    const bool trace_on = GpuTraceEnabled();
     const uint32_t start_pc = pc;
     uint32_t emitted_here = 0u;
-    if (GpuTraceEnabled()) {
+    if (trace_on) {
         gpu->trace.mme_calls++;
         bool seen = false;
         for (uint32_t ui = 0u; ui < gpu->trace.mme_unique_cnt && ui < 16u; ui++) {
@@ -11080,14 +11135,16 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
     }
 
     std::array<uint32_t, 8> regs{};
-    regs[1] = args[0];
+    const uint32_t * __restrict arg_ptr = args.data();
+    const size_t arg_cnt = args.size();
+    regs[1] = arg_ptr[0];
     size_t arg_idx = 1u;
     uint32_t mme_method = 0u;
     uint32_t mme_inc = 0u;
 
-    auto fetch_arg = [&]() -> uint32_t {
-        if (arg_idx < args.size()) {
-            return args[arg_idx++];
+    auto fetch_arg = [&]() noexcept -> uint32_t {
+        if (arg_idx < arg_cnt) {
+            return arg_ptr[arg_idx++];
         }
         return 0u;
     };
@@ -11140,7 +11197,7 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
     auto send_method = [&](uint32_t val) -> int {
         const uint32_t m = mme_method;
         mme_method = (mme_method + mme_inc) & 0xFFFu;
-        if (GpuTraceEnabled()) {
+        if (trace_on) {
             gpu->trace.mme_emitted_methods++;
             emitted_here++;
         }
@@ -11206,7 +11263,7 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
                     coal.index_count = val;
                     coal.got_count = true;
                     gpu->index_count = val;
-                    if (GpuTraceEnabled()) {
+                    if (trace_on) {
                         gpu->trace.draw_idx_calls++;
                     }
                     return 0;
@@ -11214,7 +11271,7 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
                 if (coal.indexed && !coal.got_count &&
                     val == coal.index_count && gpu->index_first == coal.index_first) {
                     coal.got_count = true;
-                    if (GpuTraceEnabled()) {
+                    if (trace_on) {
                         gpu->trace.draw_idx_calls++;
                     }
                     return 0;
@@ -11258,7 +11315,7 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
                 return ApplyMaxwellMethod(gpu, m, val);
             }
             if (m == 0x0585u) {
-                if (GpuTraceEnabled()) {
+                if (trace_on) {
                     gpu->trace.draw_end_calls++;
                 }
                 coal.in_begin = false;
@@ -11301,7 +11358,7 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
         if (rc == 0 && coal.active) {
             rc = flush_coalesced();
         }
-        if (GpuTraceEnabled() && gpu->trace.logged_mme_calls < 5u) {
+        if (trace_on && gpu->trace.logged_mme_calls < 5u) {
             gpu->trace.logged_mme_calls++;
             std::fprintf(
                 stderr,
@@ -11309,7 +11366,7 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
                 gpu->trace.logged_mme_calls,
                 macro_id,
                 start_pc,
-                args.size(),
+                arg_cnt,
                 emitted_here,
                 rc
             );
@@ -11321,8 +11378,8 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
     bool exit_pending = false;
     bool skip_delay = false;
 
-    for (uint32_t step = 0; step < 65536u && pc < gpu->mme_instr_ram.size(); step++) {
-        const uint32_t insn = gpu->mme_instr_ram[pc];
+    for (uint32_t step = 0; step < 65536u && pc < instr_sz; step++) {
+        const uint32_t insn = instr_ram[pc];
         const uint32_t op = insn & 7u;
         const uint32_t res_op = (insn >> 4) & 7u;
         const bool is_exit = ((insn >> 7) & 1u) != 0u;
@@ -11343,11 +11400,7 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
         uint32_t branch_target = 0;
         uint32_t result = 0;
 
-        auto sext18 = [](uint32_t v) -> int32_t {
-            v &= 0x3FFFFu;
-            if (v & 0x20000u) v |= 0xFFFC0000u;
-            return static_cast<int32_t>(v);
-        };
+        const int32_t imm18 = static_cast<int32_t>(insn) >> 14;
 
         if (op == 7u) { /* Branch */
             const bool not_zero = ((insn >> 4) & 1u) != 0u;
@@ -11355,8 +11408,7 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
             const uint32_t cond = regs[src0];
             const bool taken = not_zero ? (cond != 0u) : (cond == 0u);
             if (taken) {
-                const int32_t rel = sext18(insn >> 14);
-                branch_target = static_cast<uint32_t>(static_cast<int32_t>(pc) + rel);
+                branch_target = static_cast<uint32_t>(static_cast<int32_t>(pc) + imm18);
                 take_branch = true;
                 if (no_delay) {
                     skip_delay = true;
@@ -11368,7 +11420,7 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
                 result = MmeAlu((insn >> 17) & 0x1Fu, regs[src0], regs[src1]);
                 break;
             case 1u: /* AddImmediate */
-                result = static_cast<uint32_t>(static_cast<int32_t>(regs[src0]) + sext18(insn >> 14));
+                result = static_cast<uint32_t>(static_cast<int32_t>(regs[src0]) + imm18);
                 break;
             case 2u: { /* Merge (BitfieldInsert) */
                 const uint32_t src_bit = (insn >> 17) & 0x1Fu;
@@ -11399,7 +11451,7 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
                 break;
             }
             case 5u: { /* Read Maxwell 3D register */
-                const uint32_t reg_addr = static_cast<uint32_t>(static_cast<int32_t>(regs[src0]) + sext18(insn >> 14)) & 0xFFFu;
+                const uint32_t reg_addr = static_cast<uint32_t>(static_cast<int32_t>(regs[src0]) + imm18) & 0xFFFu;
                 result = gpu->mme_shadow_regs[reg_addr];
                 break;
             }
@@ -11465,15 +11517,21 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
     return finish_mme(0);
 }
 
-int FlushPendingMme(EdenVkMaxwellGpu *gpu) {
+int FlushPendingMmeSlow(EdenVkMaxwellGpu *gpu);
+
+inline int FlushPendingMme(EdenVkMaxwellGpu *gpu) {
     if (!gpu || gpu->mme_active_macro < 0) {
         return 0;
     }
+    return FlushPendingMmeSlow(gpu);
+}
+
+int FlushPendingMmeSlow(EdenVkMaxwellGpu *gpu) {
     const uint32_t macro_id = static_cast<uint32_t>(gpu->mme_active_macro);
-    std::vector<uint32_t> args = std::move(gpu->mme_pending_args);
     gpu->mme_active_macro = -1;
+    gpu->mme_exec_args.swap(gpu->mme_pending_args);
     gpu->mme_pending_args.clear();
-    return ExecuteMmeMacro(gpu, macro_id, args);
+    return ExecuteMmeMacro(gpu, macro_id, gpu->mme_exec_args);
 }
 
 uint32_t Fermi2dFormatBytesPerPixel(uint32_t fmt) noexcept {
@@ -13362,6 +13420,54 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
     return ApplyMaxwellMethod(gpu, method, value);
 }
 
+bool TryFastInlineDataBurst(
+    EdenVkMaxwellGpu *gpu,
+    uint32_t subch,
+    uint32_t method,
+    const uint32_t *data,
+    uint32_t count
+) {
+    if (!gpu || !data || count < 2u || gpu->mme_active_macro >= 0 ||
+        gpu->shadow_ram_control == 3u || gpu->cb_selector_addr == 0ULL ||
+        method < 0x08E4u || method > 0x08F3u ||
+        gpu->cb_selector_addr > UINT64_MAX - gpu->cb_pos) {
+        return false;
+    }
+    const uint32_t subch_cls = (subch < kMaxSubchannels) ? gpu->subchannels[subch] : 0u;
+    if (subch_cls == 0xB1C0u || subch_cls == 0xA140u ||
+        subch_cls == 0x902Du || subch_cls == 0xB0B5u) {
+        return false;
+    }
+    const uint64_t byte_len = static_cast<uint64_t>(count) * 4ULL;
+    const uint64_t dst_va = gpu->cb_selector_addr + gpu->cb_pos;
+    if (dst_va > UINT64_MAX - byte_len) {
+        return false;
+    }
+    if (gpu->cb_inline_dirty || dst_va + byte_len > gpu->cb_inline_dirty_end) {
+        const uint64_t base_span = gpu->cb_selector_size
+            ? std::min<uint64_t>(gpu->cb_selector_size, kUboSlotSize)
+            : 4096ULL;
+        const uint64_t span = std::max<uint64_t>(base_span, byte_len);
+        InvalidateBatchCachesForRange(gpu, dst_va, span);
+        gpu->cb_inline_dirty = false;
+        gpu->cb_inline_dirty_end =
+            (dst_va > UINT64_MAX - span) ? UINT64_MAX : (dst_va + span);
+    }
+    (void)WriteToGpuVa(gpu, dst_va, data, byte_len);
+    gpu->cb_pos += static_cast<uint32_t>(byte_len);
+    const uint32_t last_val = data[count - 1u];
+    if (gpu->shadow_ram_control <= 1u && method < gpu->shadow_ram.size()) {
+        gpu->shadow_ram[method] = last_val;
+    }
+    if (method < gpu->mme_shadow_regs.size()) {
+        gpu->mme_shadow_regs[method] = last_val;
+    }
+    if (GpuTraceEnabled()) {
+        gpu->trace.maxwell3d_methods += count;
+    }
+    return true;
+}
+
 int ExecutePushbufferWords(EdenVkMaxwellGpu *gpu, const uint32_t *words, size_t word_count) {
     if (!gpu || !words) return -1;
     size_t i = 0;
@@ -13380,6 +13486,11 @@ int ExecutePushbufferWords(EdenVkMaxwellGpu *gpu, const uint32_t *words, size_t 
             const uint32_t arg = (hdr >> 16) & 0x1FFFu;
             const uint32_t method = hdr & 0x1FFFu;
             const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(arg, word_count - i));
+            if (((mode == 3u) || (mode == 1u && avail <= 0x08F4u - method)) &&
+                TryFastInlineDataBurst(gpu, subch, method, words + i, avail)) {
+                i += avail;
+                continue;
+            }
             for (uint32_t k = 0; k < avail; k++) {
                 uint32_t m = method;
                 if (mode == 1u) {
@@ -13395,6 +13506,10 @@ int ExecutePushbufferWords(EdenVkMaxwellGpu *gpu, const uint32_t *words, size_t 
             const uint32_t count = (hdr >> 18) & 0x7FFu;
             const uint32_t method = (hdr >> 2) & 0x7FFu;
             const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(count, word_count - i));
+            if (mode == 2u && TryFastInlineDataBurst(gpu, subch, method, words + i, avail)) {
+                i += avail;
+                continue;
+            }
             for (uint32_t k = 0; k < avail; k++) {
                 const uint32_t m = (mode == 0u) ? (method + k) : method;
                 (void)ApplyPullerOrSubchannelMethod(gpu, subch, m, words[i + k]);

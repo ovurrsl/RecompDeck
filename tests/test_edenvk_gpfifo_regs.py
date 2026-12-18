@@ -5538,6 +5538,19 @@ int main() {
             fn_body = mgpu_cpp[fn_s:fn_e]
             self.assertIn("ShouldSkipHeadlessReadback()", fn_body)
 
+    def test_snapshot_gate_and_mme_fastpath_source_invariants(self) -> None:
+        main_c = (RUNNER_DIR / "src" / "main.c").read_text(encoding="utf-8")
+        self.assertIn("g_crash_trace_enabled", main_c)
+        self.assertIn("RECOMPDECK_CRASH_TRACE", main_c)
+        self.assertIn("api.snapshot_regs = NULL;", main_c)
+
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        self.assertIn("g_gpu_trace_enabled", mgpu_cpp)
+        self.assertIn("mme_exec_args", mgpu_cpp)
+        self.assertIn("FlushPendingMmeSlow", mgpu_cpp)
+        self.assertIn("gpu->mme_exec_args.swap(gpu->mme_pending_args)", mgpu_cpp)
+        self.assertIn("TryFastInlineDataBurst", mgpu_cpp)
+
 
 if __name__ == "__main__":
     unittest.main()
