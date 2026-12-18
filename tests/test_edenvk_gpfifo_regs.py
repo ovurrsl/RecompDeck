@@ -217,7 +217,7 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
         self.assertIn("[GPU_TRACE] pipe_exc", pipe_fn)
 
         self.assertIn("rt_tonemap_", mgpu_cpp)
-        self.assertIn("TracePostTonemapRtSample(gpu, active_rt_it->second, target_w, target_h)", rp_fn)
+        self.assertIn("TracePostTonemapRtSample(gpu, *active_rt_ptr, target_w, target_h)", rp_fn)
 
     @staticmethod
     def _find_msvc_vcvars() -> Path | None:
@@ -5441,6 +5441,115 @@ int main() {
         self.assertIn("cur_slot.in_flight = true", flush_fn)
         self.assertIn("WaitForBatchSlot(gpu, next_idx)", flush_fn)
         self.assertNotIn("vkWaitForFences", flush_fn)
+
+    def test_tex_fastpath_source_invariants(self) -> None:
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        for sym in (
+            "struct TexL1Entry",
+            "struct TexCbufResolved",
+            "kTexL1Size = 4096u",
+            "tex_l1_cache",
+            "tex_static_gen",
+            "tex_rt_gen",
+            "tex_cbuf_cache",
+            "scratch_resolved_texs",
+            "StoreTexL1Cache",
+            "InvalidateBatchRingCaches",
+        ):
+            self.assertIn(sym, mgpu_cpp)
+
+        flush_s = mgpu_cpp.index("bool FlushPendingDraws(EdenVkMaxwellGpu *gpu) {")
+        flush_e = mgpu_cpp.index("uint32_t ResolveLogicalRtWidth(", flush_s)
+        flush_fn = mgpu_cpp[flush_s:flush_e]
+        self.assertIn("InvalidateBatchRingCaches(gpu)", flush_fn)
+        self.assertNotIn("InvalidateAllBatchCaches(gpu)", flush_fn)
+        self.assertNotIn("ClearBatchStaticTexCache(gpu)", flush_fn)
+
+        get_tex_s = mgpu_cpp.index("const CachedTexture *GetOrUploadTextureWithPool(")
+        get_tex_e = mgpu_cpp.index("const CachedTexture *GetOrUploadTexture(", get_tex_s)
+        get_tex_fn = mgpu_cpp[get_tex_s:get_tex_e]
+        self.assertIn("gpu->tex_l1_cache[ComputeTexL1Index(tic_idx, tsc_idx)]", get_tex_fn)
+        self.assertIn("StoreTexL1Cache(gpu, tic_idx, tsc_idx, proxy, tex_va, true)", get_tex_fn)
+
+        ensure_rt_s = mgpu_cpp.index("bool EnsureRenderTarget(")
+        ensure_rt_e = mgpu_cpp.index("bool EnsureHostVisibleBuffer(", ensure_rt_s)
+        ensure_rt_fn = mgpu_cpp[ensure_rt_s:ensure_rt_e]
+        self.assertIn("if (!switched && !bump_rt_gen)", ensure_rt_fn)
+        self.assertIn("sync_active(it->second, addrs_changed)", ensure_rt_fn)
+
+        for entry_sym in (
+            'extern "C" int edenvk_maxwell_gpu_submit(',
+            'extern "C" int edenvk_maxwell_gpu_submit_gpfifo(',
+        ):
+            sub_s = mgpu_cpp.index(entry_sym)
+            sub_fn = mgpu_cpp[sub_s:sub_s + 500]
+            self.assertIn("ClearBatchStaticTexCache(gpu)", sub_fn)
+            self.assertIn("gpu->tex_rt_gen++", sub_fn)
+
+    def test_host_overhead_fastpath_source_invariants(self) -> None:
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        for sym in (
+            "struct BatchDescL1Entry",
+            "batch_desc_l1",
+            "batch_desc_arena",
+            "batch_desc_gen",
+            "rt_state_clean",
+            "active_rt_ptr",
+            "batch_bound_pipe",
+            "batch_bound_vp",
+            "batch_bound_sc",
+            "batch_bound_ib",
+            "last_pipe_key",
+            "scratch_ib_u8",
+            "scratch_ssbo_plan",
+        ):
+            self.assertIn(sym, mgpu_cpp)
+
+        ring_s = mgpu_cpp.index("void InvalidateBatchRingCaches(EdenVkMaxwellGpu *gpu) noexcept {")
+        ring_e = mgpu_cpp.index("void InvalidateAllBatchCaches(EdenVkMaxwellGpu *gpu) noexcept {", ring_s)
+        ring_fn = mgpu_cpp[ring_s:ring_e]
+        self.assertNotIn("ClearBatchShaderHashCache(gpu)", ring_fn)
+
+        ensure_rt_s = mgpu_cpp.index("bool EnsureRenderTarget(")
+        ensure_rt_e = mgpu_cpp.index("bool EnsureHostVisibleBuffer(", ensure_rt_s)
+        ensure_rt_fn = mgpu_cpp[ensure_rt_s:ensure_rt_e]
+        self.assertIn("if (gpu->rt_state_clean && gpu->has_active_rt && gpu->active_rt_ptr", ensure_rt_fn)
+        self.assertIn("if (!switched && !bump_rt_gen)", ensure_rt_fn)
+
+    def test_memcpy_elim_source_invariants(self) -> None:
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        self.assertIn("bool ShouldSkipHeadlessReadback() noexcept", mgpu_cpp)
+        self.assertIn("RECOMPDECK_HEADLESS", mgpu_cpp)
+        self.assertIn("RECOMPDECK_HEADLESS_READBACK", mgpu_cpp)
+
+        rb_s = mgpu_cpp.index("int ReadbackRenderTargetToGuest(EdenVkMaxwellGpu *gpu) {")
+        rb_e = mgpu_cpp.index("bool IsSupportedRtReadbackFormat(", rb_s)
+        rb_fn = mgpu_cpp[rb_s:rb_e]
+        self.assertIn("WriteToGpuVa(gpu, gpu->rt_addr, gpu->staging_info.pMappedData, rt_bytes)", rb_fn)
+        self.assertNotIn("gpu->last_frame_rgba.resize(rt_bytes)", rb_fn)
+
+        for entry_sym in (
+            'extern "C" int edenvk_maxwell_gpu_submit(',
+            'extern "C" int edenvk_maxwell_gpu_submit_gpfifo(',
+            'extern "C" int edenvk_maxwell_gpu_present_buffer(',
+        ):
+            fn_s = mgpu_cpp.index(entry_sym)
+            fn_e = mgpu_cpp.index("\nextern \"C\"", fn_s + 20) if "\nextern \"C\"" in mgpu_cpp[fn_s + 20:] else len(mgpu_cpp)
+            fn_body = mgpu_cpp[fn_s:fn_e]
+            self.assertIn("ShouldSkipHeadlessReadback()", fn_body)
+
+    def test_snapshot_gate_and_mme_fastpath_source_invariants(self) -> None:
+        main_c = (RUNNER_DIR / "src" / "main.c").read_text(encoding="utf-8")
+        self.assertIn("g_crash_trace_enabled", main_c)
+        self.assertIn("RECOMPDECK_CRASH_TRACE", main_c)
+        self.assertIn("api.snapshot_regs = NULL;", main_c)
+
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        self.assertIn("g_gpu_trace_enabled", mgpu_cpp)
+        self.assertIn("mme_exec_args", mgpu_cpp)
+        self.assertIn("FlushPendingMmeSlow", mgpu_cpp)
+        self.assertIn("gpu->mme_exec_args.swap(gpu->mme_pending_args)", mgpu_cpp)
+        self.assertIn("TryFastInlineDataBurst", mgpu_cpp)
 
 
 if __name__ == "__main__":
