@@ -3215,4 +3215,159 @@ int main(void) {
                 out = subprocess.check_output([str(bin_file)], text=True).strip()
             self.assertIn("USER_EXC_CONTEXT_UNIT_OK", out)
 
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck runtime test only")
+    def test_aoc_dlc_enumeration_and_bounds_unit(self):
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+static uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; memcpy(&v, p, 8); return v; }
+
+static void encode_b(uint8_t *d, uint64_t addr, uint64_t size) {
+    uint32_t d0 = (uint32_t)(size & 0xFFFFFFFFu);
+    uint32_t d1 = (uint32_t)(addr & 0xFFFFFFFFu);
+    uint32_t d2 = (uint32_t)((((addr >> 32) & 0xFu) << 28) |
+                             (((size >> 32) & 0xFu) << 24) |
+                             (((addr >> 36) & 0x3FFFFFu) << 2));
+    put_u32(d + 0, d0);
+    put_u32(d + 4, d1);
+    put_u32(d + 8, d2);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 1;
+    uint32_t expected_count = (uint32_t)strtoul(argv[1], NULL, 10);
+    uint64_t expected_base_id = strtoull(argv[2], NULL, 0);
+
+    const uint64_t scratch_va = HLE_GUEST_STACK_BASE;
+    const uint64_t arena_sz = HLE_GUEST_STACK_BASE + 0x100000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) return 2;
+
+    hle_kernel_init(arena, arena_sz);
+
+    uint64_t r[8] = {0};
+    r[0] = scratch_va;
+    r[1] = 0x10000ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_PHYSICAL_MEMORY, r) != 0ULL) return 3;
+
+    uint8_t tls[256];
+    /* CountAddOnContent (cmd=2) */
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 10u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 2u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_AOC, tls, sizeof(tls)) != 0) return 4;
+    if (get_u64(tls + 24) != 0ULL || get_u32(tls + 32) != expected_count) return 5;
+
+    /* GetAddOnContentBaseId (cmd=4) */
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 10u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 4u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_AOC, tls, sizeof(tls)) != 0) return 6;
+    if (get_u64(tls + 24) != 0ULL || get_u64(tls + 32) != expected_base_id) return 7;
+
+    if (expected_count > 0u) {
+        uint64_t list_va = scratch_va + 0x1000ULL;
+        /* Full slice: offset=0, count=16, buf=64 bytes */
+        memset(arena + list_va, 0xEE, 64);
+        memset(tls, 0, sizeof(tls));
+        put_u32(tls + 0, 4u | (1u << 24));
+        put_u32(tls + 4, 12u);
+        encode_b(tls + 8, list_va, 64ULL);
+        put_u32(tls + 32, 0x49434653u);
+        put_u32(tls + 40, 3u); /* ListAddOnContent */
+        put_u32(tls + 48, 0u); /* offset=0 */
+        put_u32(tls + 52, 16u); /* count=16 */
+        if (hle_ipc_handle_cmif(HLE_HANDLE_AOC, tls, sizeof(tls)) != 0) return 8;
+        if (get_u64(tls + 24) != 0ULL || get_u32(tls + 32) != 3u) return 9;
+        if (get_u32(arena + list_va + 0) != 1u ||
+            get_u32(arena + list_va + 4) != 2u ||
+            get_u32(arena + list_va + 8) != 10u) return 10;
+
+        /* Offset slice + buffer-size clamp: offset=1, count=5, buf=4 bytes (1 entry max) */
+        memset(arena + list_va, 0xEE, 64);
+        memset(tls, 0, sizeof(tls));
+        put_u32(tls + 0, 4u | (1u << 24));
+        put_u32(tls + 4, 12u);
+        encode_b(tls + 8, list_va, 4ULL);
+        put_u32(tls + 32, 0x49434653u);
+        put_u32(tls + 40, 1u); /* ListAddOnContentByCurrentProcess */
+        put_u32(tls + 48, 1u); /* offset=1 */
+        put_u32(tls + 52, 5u); /* count=5 */
+        if (hle_ipc_handle_cmif(HLE_HANDLE_AOC, tls, sizeof(tls)) != 0) return 11;
+        if (get_u64(tls + 24) != 0ULL || get_u32(tls + 32) != 1u) return 12;
+        if (get_u32(arena + list_va) != 2u) return 13;
+
+        /* Out-of-bounds offset: offset=99, count=4 -> written=0 */
+        memset(tls, 0, sizeof(tls));
+        put_u32(tls + 0, 4u | (1u << 24));
+        put_u32(tls + 4, 12u);
+        encode_b(tls + 8, list_va, 64ULL);
+        put_u32(tls + 32, 0x49434653u);
+        put_u32(tls + 40, 3u);
+        put_u32(tls + 48, 99u);
+        put_u32(tls + 52, 4u);
+        if (hle_ipc_handle_cmif(HLE_HANDLE_AOC, tls, sizeof(tls)) != 0) return 14;
+        if (get_u64(tls + 24) != 0ULL || get_u32(tls + 32) != 0u) return 15;
+    }
+
+    munmap(arena, (size_t)arena_sz);
+    printf("AOC_DLC_OK:%u\n", expected_count);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_aoc.c"
+            bin_file = tdp / "test_aoc"
+            c_file.write_text(harness, encoding="utf-8")
+            cmd = [
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                f"-I{RUNNER_DIR / 'include'}",
+                f"-I{RUNNER_DIR / 'deck_hw'}",
+                f"-I{RUNNER_DIR / 'src'}",
+                str(c_file),
+                str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+                *HLE_SRCS,
+                "-o", str(bin_file),
+            ]
+            subprocess.check_call(cmd)
+
+            # 1. Unset RECOMPDECK_DLC_DIR & RECOMPDECK_DATA_DIR -> count=0, default base_id
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("RECOMPDECK_DLC_DIR", "RECOMPDECK_DATA_DIR", "RECOMPDECK_DLC_BASE_ID", "RECOMPDECK_TITLE_ID")
+            }
+            out1 = subprocess.check_output([str(bin_file), "0", "0x0100000000002000"], env=clean_env, text=True).strip()
+            self.assertEqual(out1, "AOC_DLC_OK:0")
+
+            # 2. Populated DLC dir via <RECOMPDECK_DATA_DIR>/dlc fallback + derived base ID
+            data_dir = tdp / "data"
+            dlc_dir = data_dir / "dlc"
+            (dlc_dir / "1").mkdir(parents=True)
+            (dlc_dir / "0x2").mkdir()
+            (dlc_dir / "01007EF00011E000_dlc_10").write_bytes(b"dlc10")
+            (dlc_dir / "ignored_readme.txt").write_text("ignore", encoding="utf-8")
+            (dlc_dir / "01007EF00011E000_dlc_1").mkdir()  # duplicate index 1 must deduplicate
+            env2 = dict(clean_env, RECOMPDECK_DATA_DIR=str(data_dir), RECOMPDECK_TITLE_ID="01007EF00011E000")
+            out2 = subprocess.check_output([str(bin_file), "3", "0x01007EF00011F000"], env=env2, text=True).strip()
+            self.assertEqual(out2, "AOC_DLC_OK:3")
+
+            # 3. RECOMPDECK_DLC_DIR + RECOMPDECK_DLC_BASE_ID override
+            env3 = dict(clean_env, RECOMPDECK_DLC_DIR=str(dlc_dir), RECOMPDECK_DLC_BASE_ID="0x0100ABCDEF002000")
+            out3 = subprocess.check_output([str(bin_file), "3", "0x0100ABCDEF002000"], env=env3, text=True).strip()
+            self.assertEqual(out3, "AOC_DLC_OK:3")
+
 
