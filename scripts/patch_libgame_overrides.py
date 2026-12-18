@@ -537,26 +537,37 @@ def lift_module_overrides(
 def partition_fn_defs_by_bytes(
     fn_defs: Sequence[Tuple[str, str]],
     max_shard_bytes: int = 1_500_000,
+    isolate_fn_bytes: int = 250_000,
 ) -> List[List[Tuple[str, str]]]:
-    """Pack `(sym, c_source)` pairs into byte-bounded shards to prevent compile stalls."""
+    """Pack `(sym, c_source)` pairs into byte-bounded shards, isolating large functions."""
     shards: List[List[Tuple[str, str]]] = []
     cur_batch: List[Tuple[str, str]] = []
     cur_bytes = 0
     for item in fn_defs:
         item_bytes = len(item[1])
-        if cur_batch and (cur_bytes + item_bytes > max_shard_bytes):
+        is_isolated = item_bytes > isolate_fn_bytes
+        if cur_batch and (is_isolated or cur_bytes + item_bytes > max_shard_bytes):
             shards.append(cur_batch)
             cur_batch = []
             cur_bytes = 0
         cur_batch.append(item)
         cur_bytes += item_bytes
-        if cur_bytes > max_shard_bytes:
+        if is_isolated or cur_bytes > max_shard_bytes:
             shards.append(cur_batch)
             cur_batch = []
             cur_bytes = 0
     if cur_batch:
         shards.append(cur_batch)
     return shards
+
+
+def _max_fn_body_bytes(c_path: Path) -> int:
+    text = c_path.read_text(encoding="utf-8", errors="ignore")
+    starts = [m.start() for m in _FN_DEF_RE.finditer(text)]
+    if not starts:
+        return 0
+    n = len(text)
+    return max((starts[i + 1] if i + 1 < len(starts) else n) - starts[i] for i in range(len(starts)))
 
 
 def _write_text_if_changed(path: Path, text: str) -> bool:
@@ -576,31 +587,42 @@ def _compile_shard(args: Tuple[str, Path, Path, Path]) -> Path:
         # tiny functions (recomp_lookup_fn / recomp_call_pc) want full -O3.
         opt_flag = "-O3"
     else:
-        # zig cc maps -O1 to Clang -O2, which goes superlinear (>4 min, >1.7 GB RSS)
-        # on giant lifted functions; drop only >2.5 MB shards to -O0 (still no UBSan).
-        opt_flag = "-O0" if c_bytes > 2_500_000 else "-O2"
-    subprocess.run(
-        [
-            zig_bin,
-            "cc",
-            "-target",
-            "x86_64-linux-gnu.2.35",
-            "-mcpu=znver2",
-            opt_flag,
-            "-fno-sanitize=undefined",
-            "-fno-semantic-interposition",
-            "-fPIC",
-            "-fno-plt",
-            "-ftls-model=initial-exec",
-            "-Wno-parentheses-equality",
-            f"-I{include_dir}",
-            "-c",
-            str(c_path),
-            "-o",
-            str(o_path),
-        ],
-        check=True,
-    )
+        # zig cc maps -O1 to Clang -O2, which goes superlinear on giant lifted
+        # functions (>300 KB C body or >2.5 MB shard); drop those to -O0 (still no UBSan).
+        opt_flag = "-O0" if (c_bytes > 2_500_000 or _max_fn_body_bytes(c_path) > 300_000) else "-O2"
+
+    def _run_cc(flag: str, timeout_s: Optional[int]) -> None:
+        subprocess.run(
+            [
+                zig_bin,
+                "cc",
+                "-target",
+                "x86_64-linux-gnu.2.35",
+                "-mcpu=znver2",
+                flag,
+                "-fno-sanitize=undefined",
+                "-fno-semantic-interposition",
+                "-fPIC",
+                "-fno-plt",
+                "-ftls-model=initial-exec",
+                "-Wno-parentheses-equality",
+                f"-I{include_dir}",
+                "-c",
+                str(c_path),
+                "-o",
+                str(o_path),
+            ],
+            check=True,
+            timeout=timeout_s,
+        )
+
+    if opt_flag == "-O2":
+        try:
+            _run_cc("-O2", 60)
+        except subprocess.TimeoutExpired:
+            _run_cc("-O0", None)
+    else:
+        _run_cc(opt_flag, None)
     return o_path
 
 

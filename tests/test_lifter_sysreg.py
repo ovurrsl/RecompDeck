@@ -947,7 +947,7 @@ class OverrideTrampolinePatchTests(unittest.TestCase):
             huge_c.write_bytes(b"int f(void) { return 0; }\n" + b" " * 2_600_000)
             cmds = []
 
-            def fake_run(cmd, check=False):
+            def fake_run(cmd, check=False, timeout=None):
                 cmds.append(list(cmd))
                 return subprocess.CompletedProcess(cmd, 0)
 
@@ -977,7 +977,7 @@ class OverrideTrampolinePatchTests(unittest.TestCase):
             d_c.write_bytes(src.encode("utf-8") + b" " * 2_600_000)
             cmds = []
 
-            def fake_run(cmd, check=False):
+            def fake_run(cmd, check=False, timeout=None):
                 cmds.append(list(cmd))
                 return subprocess.CompletedProcess(cmd, 0)
 
