@@ -299,6 +299,7 @@ static void hle_event_register_locked(uint32_t handle, int initial_signaled) {
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     pthread_once(&g_sync_once, hle_sync_init_once);
     hle_threads_shutdown();
+    hle_svc_am_reset();
     hle_fs_reset_state();
     hle_vi_reset();
     hle_nvdrv_reset();

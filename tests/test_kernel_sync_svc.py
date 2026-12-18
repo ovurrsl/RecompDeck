@@ -126,6 +126,24 @@ static inline uint64_t win_atom_add_u64(volatile uint64_t *p, uint64_t v) {
 #define __atomic_add_fetch(ptr, val, memorder) \
     ((void)(memorder), win_atom_add_u64((volatile uint64_t *)(ptr), (uint64_t)(val)))
 
+static inline int32_t win_atom_xchg_i32(volatile int32_t *p, int32_t v) {
+    return (int32_t)_InterlockedExchange((volatile long *)p, (long)v);
+}
+static inline uint32_t win_atom_xchg_u32(volatile uint32_t *p, uint32_t v) {
+    return (uint32_t)_InterlockedExchange((volatile long *)p, (long)v);
+}
+static inline uint64_t win_atom_xchg_u64(volatile uint64_t *p, uint64_t v) {
+    return (uint64_t)_InterlockedExchange64((volatile __int64 *)p, (__int64)v);
+}
+#define __atomic_exchange_n(ptr, val, memorder) \
+    ((void)(memorder), _Generic((ptr), \
+        int32_t *: win_atom_xchg_i32, \
+        volatile int32_t *: win_atom_xchg_i32, \
+        uint32_t *: win_atom_xchg_u32, \
+        volatile uint32_t *: win_atom_xchg_u32, \
+        uint64_t *: win_atom_xchg_u64, \
+        volatile uint64_t *: win_atom_xchg_u64)((ptr), (val)))
+
 #define __atomic_thread_fence(memorder) do { (void)(memorder); MemoryBarrier(); } while (0)
 
 #ifndef __ATOMIC_RELAXED

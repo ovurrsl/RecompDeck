@@ -240,6 +240,7 @@ int hle_svc_fs_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
 int hle_svc_sys_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
 int hle_svc_vi_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
 int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+void hle_svc_am_reset(void) {}
 void hle_fs_reset_state(void) {}
 void hle_vi_reset(void) {}
 void hle_nvdrv_reset(void) {}
