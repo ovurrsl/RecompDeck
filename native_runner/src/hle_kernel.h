@@ -164,6 +164,7 @@ typedef enum {
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size);
 void hle_kernel_signal_event(uint32_t handle);
 void hle_kernel_set_program_id(uint64_t tid);
+void hle_oe_set_docked_mode(bool docked);
 uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *regs_x0_x7);
 uint32_t hle_service_lookup(const char *name);
 uint64_t hle_get_current_tls_va(void);

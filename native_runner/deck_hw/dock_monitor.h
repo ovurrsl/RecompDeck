@@ -57,6 +57,7 @@ typedef struct DockState {
     uint32_t limiter_poll_counter;
     SteamOSTelemetry telemetry;
     uint64_t telemetry_last_poll_ns;
+    uint64_t dock_last_poll_ns;
 } DockState;
 
 typedef DockState DeckDisplayState;
@@ -78,6 +79,21 @@ void dock_update_display_and_controller(
     bool wireless_controller_connected,
     uint32_t refresh_hz,
     bool requires_60hz_physics
+);
+bool dock_poll_external_display_from_root(
+    DockState *state,
+    uint64_t now_ns,
+    const char *drm_root,
+    bool wireless_controller_connected,
+    uint32_t refresh_hz,
+    bool requires_60hz_physics,
+    bool *out_docked_changed
+);
+bool dock_poll_external_display(
+    DockState *state,
+    uint64_t now_ns,
+    bool wireless_controller_connected,
+    bool *out_docked_changed
 );
 void dock_set_split_joycon(DockState *state, bool enabled);
 

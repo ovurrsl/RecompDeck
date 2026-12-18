@@ -147,6 +147,7 @@ void dock_state_init(DockState *state) {
     state->limiter_poll_counter = 0u;
     dock_telemetry_init(&state->telemetry);
     state->telemetry_last_poll_ns = 0ULL;
+    state->dock_last_poll_ns = 0ULL;
 }
 
 void dock_update_display_and_controller(
@@ -657,5 +658,113 @@ bool dock_poll_steamos_telemetry(DockState *state, uint64_t now_ns) {
         "/sys/class/power_supply",
         "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
         "/sys/class/drm"
+    );
+}
+
+#ifdef __linux__
+static bool dock_is_external_drm_connector(const char *name) {
+    if (!name) return false;
+    if (strncmp(name, "card", 4) != 0) return false;
+    const char *dash = strchr(name, '-');
+    if (!dash) return false;
+    const char *conn = dash + 1;
+    return (strncmp(conn, "HDMI-A-", 7) == 0) || (strncmp(conn, "DP-", 3) == 0);
+}
+
+static bool dock_detect_drm_external_display(const char *drm_root) {
+    if (!drm_root || !drm_root[0]) return false;
+    DIR *dir = opendir(drm_root);
+    if (!dir) return false;
+    bool connected = false;
+    struct dirent *ent = NULL;
+    while ((ent = readdir(dir)) != NULL) {
+        if (!dock_is_external_drm_connector(ent->d_name)) continue;
+        char status_path[576];
+        char status_buf[64];
+        if (!dock_join_path(status_path, sizeof(status_path), drm_root, ent->d_name)) continue;
+        size_t len = strlen(status_path);
+        if (len + sizeof("/status") > sizeof(status_path)) continue;
+        memcpy(status_path + len, "/status", sizeof("/status"));
+        if (dock_read_trimmed_file(status_path, status_buf, sizeof(status_buf)) &&
+            dock_ascii_iequals(status_buf, "connected")) {
+            connected = true;
+            break;
+        }
+    }
+    closedir(dir);
+    return connected;
+}
+#endif
+
+bool dock_poll_external_display_from_root(
+    DockState *state,
+    uint64_t now_ns,
+    const char *drm_root,
+    bool wireless_controller_connected,
+    uint32_t refresh_hz,
+    bool requires_60hz_physics,
+    bool *out_docked_changed
+) {
+    if (out_docked_changed) *out_docked_changed = false;
+    if (!state) return false;
+
+    if (state->dock_last_poll_ns != 0ULL &&
+        now_ns >= state->dock_last_poll_ns &&
+        (now_ns - state->dock_last_poll_ns) < 1000000000ULL) {
+        return false;
+    }
+    state->dock_last_poll_ns = (now_ns == 0ULL) ? 1ULL : now_ns;
+
+    bool prev_docked = state->external_display_connected;
+    bool hdmi_connected = false;
+    const char *force_env = getenv("RECOMPDECK_FORCE_DOCKED");
+    if (force_env && force_env[0] != '\0') {
+        if (strcmp(force_env, "1") == 0) {
+            hdmi_connected = true;
+        } else if (strcmp(force_env, "0") == 0) {
+            hdmi_connected = false;
+        }
+    } else {
+#ifdef __linux__
+        hdmi_connected = dock_detect_drm_external_display(drm_root);
+#else
+        (void)drm_root;
+        hdmi_connected = false;
+#endif
+    }
+
+    uint32_t saved_cap = state->target_fps_cap;
+    uint32_t eff_refresh = (refresh_hz > 0u) ? refresh_hz : state->gamescope_refresh_hz;
+    dock_update_display_and_controller(
+        state,
+        hdmi_connected,
+        wireless_controller_connected,
+        eff_refresh,
+        requires_60hz_physics
+    );
+    if (refresh_hz == 0u) {
+        state->target_fps_cap = saved_cap;
+    }
+
+    if (out_docked_changed) {
+        *out_docked_changed = (hdmi_connected != prev_docked);
+    }
+    return true;
+}
+
+bool dock_poll_external_display(
+    DockState *state,
+    uint64_t now_ns,
+    bool wireless_controller_connected,
+    bool *out_docked_changed
+) {
+    return dock_poll_external_display_from_root(
+        state,
+        now_ns,
+        "/sys/class/drm",
+        wireless_controller_connected,
+        0u,
+        false,
+        out_docked_changed
     );
 }
