@@ -1,24 +1,24 @@
 # RecompDeck (`v0.0.1-dev`)
 
-**SteamOS** çalıştıran **Steam Deck (LCD)**, **Steam Deck (OLED)** ve **Steam Machine (2026)** cihazlarına özel, yerel `ARM64 -> x86_64` statik yeniden derleme motoru ve **Decky Loader** eklentisi (`-mcpu=znver2`, RADV Vulkan + SDL3 + PipeWire, uyumluluk katmanı olmadan yerel yürütme).
+Native `ARM64 -> x86_64` static recompilation engine and **Decky Loader** plugin built exclusively for **SteamOS** on **Steam Deck (LCD)**, **Steam Deck (OLED)**, and **Steam Machine (2026)** (`-mcpu=znver2`, RADV Vulkan + SDL3 + PipeWire, direct native execution with no compatibility layer).
 
 > [!NOTE]
-> Proje erken geliştirme aşamasındadır (`v0.0.1-dev`). Son kullanıcı için yalnızca yukarıdaki 3 SteamOS cihazı hedeflenir; derleme işlemleri cihaz üzerinde yerel yapılır ve SteamOS / Gamescope performans kontrolleriyle tam uyumlu çalışır.
+> This project is in early development (`v0.0.1-dev`). End-user builds target only the three SteamOS devices listed above; recompilation runs locally on-device with full SteamOS / Gamescope performance control integration.
 
-## Hedef Cihazlar
-- **Steam Deck LCD (800p / 60Hz):** Zen 2 yerli derleme, RADV Vulkan, canlı Dock geçişleri, Dual-LRA titreşim ve Gamescope TDP/FPS denetimi.
-- **Steam Deck OLED (90Hz / HDR):** OLED panel zamanlaması, güç profili ve yüksek yenileme hızıyla kare senkronizasyonu.
-- **Steam Machine (2026):** SteamOS masaüstü/TV ortamı için yüksek çözünürlüklü Vulkan ölçekleme ve performans profilleri.
+## Target Devices
+- **Steam Deck LCD (800p / 60Hz):** Native Zen 2 compilation, RADV Vulkan, live Dock transitions, Dual-LRA haptics, and Gamescope TDP/FPS control.
+- **Steam Deck OLED (90Hz / HDR):** OLED panel timing, power profile tuning, and high-refresh-rate frame pacing.
+- **Steam Machine (2026):** High-resolution Vulkan scaling and performance profiles for SteamOS living-room/desktop setups.
 
-## Dizin Yapısı
-- `native_runner/` — Yerel C/C++ çalışma zamanı, Vulkan GPU yürütücüsü (`gpu_edenvk/`), donanım katmanı (`deck_hw/`) ve işletim sistemi servis köprüleri (`src/hle/`).
-- `py_modules/` — ARM64->C99 dönüştürücü, sanal dosya sistemi (`PFS0`/`NSO0`), derleme hattı ve Decky arka uç yardımcıları.
-- `src/` & `main.py` — Decky Loader arayüzü (Basit Konsol Menüsü / Geliştirici Modu) ve Python eklenti köprüsü.
-- `recompforge/` — Hızlı çevrimdışı analiz ve paket hazırlama için Rust tabanlı yardımcı araç.
-- `docs/` — Türkçe mimari ve teknik karar belgeleri.
-- `tests/` — Birim ve entegrasyon doğrulama testleri.
+## Repository Layout
+- `native_runner/` — Native C/C++ runtime, Vulkan GPU executor (`gpu_edenvk/`), hardware layer (`deck_hw/`), and OS service bridges (`src/hle/`).
+- `py_modules/` — ARM64-to-C99 lifter, virtual filesystem (`PFS0`/`NSO0`), build pipeline, and Decky backend helpers.
+- `src/` & `main.py` — Decky Loader UI (Simple Console Menu / Developer Mode) and Python plugin bridge.
+- `recompforge/` — Rust helper tool for fast offline analysis and packaging.
+- `docs/` — Architecture, language, and technical decision documentation.
+- `tests/` — Unit and integration verification suite.
 
-## Doğrulama Testleri
+## Verification Tests
 ```bash
 python3 -m unittest discover -s tests -v
 cd recompforge && cargo test

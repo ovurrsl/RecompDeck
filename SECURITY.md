@@ -1,3 +1,3 @@
-# Güvenlik Bildirimi
+# Security Policy
 
-RecompDeck şu anda erken geliştirme aşamasındadır (`0.0.1`). Güvenlik açığı bulduğunuzda doğrudan açık Issue açmak yerine GitHub üzerinden özel güvenlik bildirimi (Private Vulnerability Reporting) veya depo sahibiyle doğrudan iletişim kurun.
+RecompDeck is currently in early development (`0.0.1`). If you discover a security vulnerability, please do not open a public issue; report it via GitHub Private Vulnerability Reporting or contact the repository owner directly.
