@@ -8272,6 +8272,46 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
         mme_inc = (val >> 12) & 0x3Fu;
     };
 
+    struct MmeCoalescedDraw {
+        bool active = false;
+        bool in_begin = false;
+        bool indexed = false;
+        bool got_count = false;
+        uint32_t topology = 0u;
+        uint32_t index_first = 0u;
+        uint32_t index_count = 0u;
+        uint32_t vertex_first = 0u;
+        uint32_t vertex_count = 0u;
+        uint32_t instances = 0u;
+        uint32_t start_offset = 0u;
+    };
+    MmeCoalescedDraw coal{};
+
+    auto flush_coalesced = [&]() -> int {
+        if (!coal.active || coal.instances == 0u) {
+            coal = {};
+            return 0;
+        }
+        const uint32_t prev_inst_cnt = gpu->instance_count;
+        gpu->draw_topology = coal.topology;
+        gpu->draw_instance_offset = coal.start_offset;
+        gpu->instance_count = coal.instances;
+        gpu->draw_begin_active = false;
+        gpu->draw_indexed_in_begin = false;
+        if (coal.indexed) {
+            gpu->index_first = coal.index_first;
+            gpu->index_count = coal.index_count;
+        } else {
+            gpu->vertex_first = coal.vertex_first;
+            gpu->vertex_count = coal.vertex_count;
+        }
+        const int rc = ExecuteRenderPass(gpu, true, coal.indexed);
+        gpu->instance_count = prev_inst_cnt;
+        gpu->draw_instance_offset = coal.start_offset + coal.instances - 1u;
+        coal = {};
+        return rc;
+    };
+
     auto send_method = [&](uint32_t val) -> int {
         const uint32_t m = mme_method;
         mme_method = (mme_method + mme_inc) & 0xFFFu;
@@ -8279,10 +8319,163 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
             gpu->trace.mme_emitted_methods++;
             emitted_here++;
         }
+
+        auto fallback_from_begin = [&]() -> int {
+            const uint32_t saved_topo = coal.topology;
+            const bool had_insts = (coal.instances > 0u);
+            const uint32_t saved_dio = coal.start_offset + coal.instances;
+            if (int rc = flush_coalesced(); rc != 0) {
+                return rc;
+            }
+            gpu->draw_topology = saved_topo;
+            gpu->draw_begin_active = true;
+            gpu->draw_indexed_in_begin = false;
+            gpu->draw_instance_offset = had_insts ? saved_dio : gpu->draw_instance_offset;
+            return 0;
+        };
+
+        if (m == 0x0586u) {
+            const uint32_t topo = val & 0xFFFFu;
+            const bool inst_next = ((val >> 26) & 1u) != 0u;
+            const bool inst_cont = ((val >> 27) & 1u) != 0u;
+            if (coal.active && !coal.in_begin && inst_next && topo == coal.topology) {
+                coal.in_begin = true;
+                coal.got_count = false;
+                return 0;
+            }
+            if (int rc = flush_coalesced(); rc != 0) {
+                return rc;
+            }
+            const uint32_t next_dio = inst_next
+                ? (gpu->draw_instance_offset + 1u)
+                : (inst_cont ? gpu->draw_instance_offset : 0u);
+            coal = {};
+            coal.active = true;
+            coal.in_begin = true;
+            coal.topology = topo;
+            coal.start_offset = next_dio;
+            gpu->draw_topology = topo;
+            gpu->draw_instance_offset = next_dio;
+            return 0;
+        }
+
+        if (coal.active && coal.in_begin) {
+            if (m == 0x05F7u) {
+                if (coal.instances == 0u) {
+                    coal.index_first = val;
+                    gpu->index_first = val;
+                    return 0;
+                }
+                if (coal.indexed && val == coal.index_first) {
+                    return 0;
+                }
+                if (int rc = fallback_from_begin(); rc != 0) {
+                    return rc;
+                }
+                return ApplyMaxwellMethod(gpu, m, val);
+            }
+            if (m == 0x05F8u) {
+                if (coal.instances == 0u && !coal.got_count) {
+                    coal.indexed = true;
+                    coal.index_first = gpu->index_first;
+                    coal.index_count = val;
+                    coal.got_count = true;
+                    gpu->index_count = val;
+                    if (GpuTraceEnabled()) {
+                        gpu->trace.draw_idx_calls++;
+                    }
+                    return 0;
+                }
+                if (coal.indexed && !coal.got_count &&
+                    val == coal.index_count && gpu->index_first == coal.index_first) {
+                    coal.got_count = true;
+                    if (GpuTraceEnabled()) {
+                        gpu->trace.draw_idx_calls++;
+                    }
+                    return 0;
+                }
+                if (int rc = fallback_from_begin(); rc != 0) {
+                    return rc;
+                }
+                return ApplyMaxwellMethod(gpu, m, val);
+            }
+            if (m == 0x035Du) {
+                if (coal.instances == 0u) {
+                    coal.vertex_first = val;
+                    gpu->vertex_first = val;
+                    return 0;
+                }
+                if (!coal.indexed && val == coal.vertex_first) {
+                    return 0;
+                }
+                if (int rc = fallback_from_begin(); rc != 0) {
+                    return rc;
+                }
+                return ApplyMaxwellMethod(gpu, m, val);
+            }
+            if (m == 0x035Eu) {
+                if (coal.instances == 0u && !coal.got_count) {
+                    coal.indexed = false;
+                    coal.vertex_first = gpu->vertex_first;
+                    coal.vertex_count = val;
+                    coal.got_count = true;
+                    gpu->vertex_count = val;
+                    return 0;
+                }
+                if (!coal.indexed && !coal.got_count &&
+                    val == coal.vertex_count && gpu->vertex_first == coal.vertex_first) {
+                    coal.got_count = true;
+                    return 0;
+                }
+                if (int rc = fallback_from_begin(); rc != 0) {
+                    return rc;
+                }
+                return ApplyMaxwellMethod(gpu, m, val);
+            }
+            if (m == 0x0585u) {
+                if (GpuTraceEnabled()) {
+                    gpu->trace.draw_end_calls++;
+                }
+                coal.in_begin = false;
+                if (coal.got_count) {
+                    coal.instances++;
+                    coal.got_count = false;
+                    return 0;
+                }
+                if (!coal.indexed &&
+                    (coal.instances == 0u
+                         ? (gpu->vertex_count > 0u)
+                         : (gpu->vertex_count == coal.vertex_count &&
+                            gpu->vertex_first == coal.vertex_first))) {
+                    if (coal.instances == 0u) {
+                        coal.vertex_first = gpu->vertex_first;
+                        coal.vertex_count = gpu->vertex_count;
+                    }
+                    coal.instances++;
+                    return 0;
+                }
+                return flush_coalesced();
+            }
+        }
+
+        if (coal.active) {
+            if (coal.in_begin) {
+                if (int rc = fallback_from_begin(); rc != 0) {
+                    return rc;
+                }
+            } else {
+                if (int rc = flush_coalesced(); rc != 0) {
+                    return rc;
+                }
+            }
+        }
         return ApplyMaxwellMethod(gpu, m, val);
     };
 
     auto finish_mme = [&](int rc) -> int {
+        if (rc == 0 && coal.active) {
+            rc = flush_coalesced();
+        }
         if (GpuTraceEnabled() && gpu->trace.logged_mme_calls < 5u) {
             gpu->trace.logged_mme_calls++;
             std::fprintf(
