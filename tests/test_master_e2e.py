@@ -338,11 +338,11 @@ class TestMasterEndToEnd(unittest.TestCase):
             # 2. Profile SDK + Dump SHA-256 + Cover Art + Achievements
             self.assertTrue(verify_dump_sha256(v2_bin, v2_sha))
             game_dir = tmp_path / "games" / "0100152000022000"
-            prof = GameProfile(title_id="0100152000022000", name="Mario Kart 8 Deluxe")
+            prof = GameProfile(title_id="0100152000022000", name="Sample Title")
             self.assertTrue(prof.requires_60hz_physics)
             save_game_profile(prof, game_dir)
             loaded_prof = load_game_profile(game_dir)
-            self.assertEqual(loaded_prof.name, "Mario Kart 8 Deluxe")
+            self.assertEqual(loaded_prof.name, "Sample Title")
 
             dummy_png = tmp_path / "art.png"
             dummy_png.write_bytes(b"\x89PNG\r\n\x1a\n")
