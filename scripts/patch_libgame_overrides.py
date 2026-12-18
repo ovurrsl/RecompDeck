@@ -608,6 +608,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     need_tpidr_el0 = "recomp_tpidr_el0" not in all_cached_syms
     emit_call_pc = (not args.no_override_call_pc) and ("recomp_lookup_fn" in all_cached_syms)
+    include_dir = REPO_ROOT / "native_runner" / "include"
+    compile_tasks: List[Tuple[str, Path, Path, Path]] = []
+
     if need_tpidr_el0:
         print("[patch] Defining missing TLS global recomp_tpidr_el0")
         g_c = shard_dir / "override_globals.c"
