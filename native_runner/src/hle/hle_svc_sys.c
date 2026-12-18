@@ -400,7 +400,7 @@ int hle_svc_sys_dispatch(HleCmifCtx *ctx) {
             *ctx->payload_sz = 4u;
         } else if (cmd_id == 2u) {
             /* GetSize */
-            uint32_t sz = HLE_PL_FONT_SIZE;
+            uint32_t sz = hle_pl_get_font_size();
             memcpy(payload, &sz, 4);
             *ctx->payload_sz = 4u;
         } else if (cmd_id == 3u) {
@@ -417,7 +417,7 @@ int hle_svc_sys_dispatch(HleCmifCtx *ctx) {
             uint32_t count = 1u;
             uint32_t font_code = 0u;
             uint32_t font_offset = 0u;
-            uint32_t font_size = HLE_PL_FONT_SIZE;
+            uint32_t font_size = hle_pl_get_font_size();
             const HleIpcBuf *b_types = sys_nth_out_buf(ctx, 0u);
             const HleIpcBuf *b_offsets = sys_nth_out_buf(ctx, 1u);
             const HleIpcBuf *b_sizes = sys_nth_out_buf(ctx, 2u);
