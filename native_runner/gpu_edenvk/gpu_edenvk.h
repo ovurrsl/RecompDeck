@@ -84,6 +84,8 @@ typedef struct EdenVkContext {
     int32_t last_ly;
     int32_t last_rx;
     int32_t last_ry;
+    uint32_t win_w;
+    uint32_t win_h;
 } EdenVkContext;
 
 int edenvk_init_device(EdenVkContext *ctx);

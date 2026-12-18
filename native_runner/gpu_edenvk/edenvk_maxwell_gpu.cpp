@@ -473,6 +473,57 @@ struct BatchShaderHashEntry {
     uint64_t head_hash = 0ULL;
 };
 
+struct BatchPageMask {
+    std::array<uint64_t, 64> bits{};
+    bool all_pages = false;
+
+    void Reset() noexcept {
+        bits.fill(0ULL);
+        all_pages = false;
+    }
+
+    void MarkRange(uint64_t va, uint64_t len) noexcept {
+        if (len == 0ULL || all_pages) {
+            return;
+        }
+        const uint64_t first_page = va >> 16;
+        const uint64_t last_page = (va > UINT64_MAX - (len - 1ULL))
+                                       ? (UINT64_MAX >> 16)
+                                       : ((va + (len - 1ULL)) >> 16);
+        if (last_page - first_page >= 64ULL) {
+            all_pages = true;
+            return;
+        }
+        for (uint64_t p = first_page; p <= last_page; p++) {
+            const uint32_t slot = static_cast<uint32_t>(p & 4095ULL);
+            bits[slot >> 6] |= (1ULL << (slot & 63u));
+        }
+    }
+
+    bool Overlaps(uint64_t va, uint64_t len) const noexcept {
+        if (len == 0ULL) {
+            return false;
+        }
+        if (all_pages) {
+            return true;
+        }
+        const uint64_t first_page = va >> 16;
+        const uint64_t last_page = (va > UINT64_MAX - (len - 1ULL))
+                                       ? (UINT64_MAX >> 16)
+                                       : ((va + (len - 1ULL)) >> 16);
+        if (last_page - first_page >= 64ULL) {
+            return true;
+        }
+        for (uint64_t p = first_page; p <= last_page; p++) {
+            const uint32_t slot = static_cast<uint32_t>(p & 4095ULL);
+            if ((bits[slot >> 6] & (1ULL << (slot & 63u))) != 0ULL) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
 struct TicDecodedFormat {
     VkFormat vk_format = VK_FORMAT_R8G8B8A8_UNORM;
     Shader::TexturePixelFormat shader_format = Shader::TexturePixelFormat::A8B8G8R8_UNORM;
@@ -569,15 +620,23 @@ struct EdenVkMaxwellGpu {
 
     /* Per-batch deduplication & fast-path caches */
     std::unordered_map<uint64_t, BatchVbEntry> batch_vb_cache;
+    BatchPageMask batch_vb_page_mask{};
     std::unordered_map<BatchIbKey, BatchIbEntry, BatchIbKeyHash> batch_ib_cache;
+    BatchPageMask batch_ib_page_mask{};
     std::unordered_map<uint64_t, BatchUboEntry> batch_ubo_cache;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> batch_ubo_by_page;
+    BatchPageMask batch_ubo_page_mask{};
     std::unordered_map<uint64_t, BatchStaticTexEntry> batch_static_tex_cache;
+    BatchPageMask batch_static_tex_page_mask{};
     uint64_t batch_static_tex_tic_base = 0ULL;
     uint32_t batch_static_tex_tic_limit = 0u;
     uint64_t batch_static_tex_tsc_base = 0ULL;
     uint32_t batch_static_tex_tsc_limit = 0u;
+    uint32_t batch_static_tex_max_tic_idx = 0u;
+    uint32_t batch_static_tex_max_tsc_idx = 0u;
     uint64_t batch_static_tex_dma_gen = 0ULL;
     std::unordered_map<uint64_t, BatchShaderHashEntry> batch_shader_hash_cache;
+    BatchPageMask batch_shader_hash_page_mask{};
     uint64_t batch_shader_hash_dma_gen = 0ULL;
     bool cb_inline_dirty = true;
     uint64_t cb_inline_dirty_end = 0ULL;
@@ -2376,6 +2435,9 @@ void DestroyAllCachedRenderTargets(EdenVkMaxwellGpu *gpu) {
     gpu->has_active_depth = false;
     gpu->active_depth_key = {};
     gpu->batch_static_tex_cache.clear();
+    gpu->batch_static_tex_page_mask.Reset();
+    gpu->batch_static_tex_max_tic_idx = 0u;
+    gpu->batch_static_tex_max_tsc_idx = 0u;
 }
 
 void DestroyRenderTarget(EdenVkMaxwellGpu *gpu) {
@@ -3199,15 +3261,81 @@ bool RangesOverlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen) noexcep
     return (a < b_end) && (b < a_end);
 }
 
+void ClearBatchStaticTexCache(EdenVkMaxwellGpu *gpu) noexcept {
+    if (!gpu) {
+        return;
+    }
+    gpu->batch_static_tex_cache.clear();
+    gpu->batch_static_tex_page_mask.Reset();
+    gpu->batch_static_tex_max_tic_idx = 0u;
+    gpu->batch_static_tex_max_tsc_idx = 0u;
+}
+
+void ClearBatchShaderHashCache(EdenVkMaxwellGpu *gpu) noexcept {
+    if (!gpu) {
+        return;
+    }
+    gpu->batch_shader_hash_cache.clear();
+    gpu->batch_shader_hash_page_mask.Reset();
+}
+
+void InsertBatchUboCache(
+    EdenVkMaxwellGpu *gpu,
+    uint64_t src_va,
+    const BatchUboEntry &entry
+) {
+    auto [it, inserted] = gpu->batch_ubo_cache.insert_or_assign(src_va, entry);
+    (void)it;
+    if (entry.copied_bytes == 0ULL) {
+        return;
+    }
+    gpu->batch_ubo_page_mask.MarkRange(src_va, entry.copied_bytes);
+    const uint64_t first_page = src_va >> 16;
+    const uint64_t last_page = (src_va > UINT64_MAX - (entry.copied_bytes - 1ULL))
+                                   ? (UINT64_MAX >> 16)
+                                   : ((src_va + (entry.copied_bytes - 1ULL)) >> 16);
+    for (uint64_t p = first_page; p <= last_page; p++) {
+        auto &vec = gpu->batch_ubo_by_page[p];
+        if (inserted || std::find(vec.begin(), vec.end(), src_va) == vec.end()) {
+            vec.push_back(src_va);
+        }
+    }
+}
+
+void InsertBatchStaticTexCache(
+    EdenVkMaxwellGpu *gpu,
+    uint32_t tic_idx,
+    uint32_t tsc_idx,
+    const CachedTexture *tex,
+    uint64_t tex_va,
+    uint64_t tex_bytes
+) {
+    const uint64_t bkey = (static_cast<uint64_t>(tic_idx) << 32) | static_cast<uint64_t>(tsc_idx);
+    gpu->batch_static_tex_cache[bkey] = {tex, tex_va, tex_bytes};
+    if (tex_va != 0ULL && tex_bytes > 0ULL) {
+        gpu->batch_static_tex_page_mask.MarkRange(tex_va, tex_bytes);
+    }
+    if (tic_idx > gpu->batch_static_tex_max_tic_idx) {
+        gpu->batch_static_tex_max_tic_idx = tic_idx;
+    }
+    if (tsc_idx > gpu->batch_static_tex_max_tsc_idx) {
+        gpu->batch_static_tex_max_tsc_idx = tsc_idx;
+    }
+}
+
 void InvalidateAllBatchCaches(EdenVkMaxwellGpu *gpu) noexcept {
     if (!gpu) {
         return;
     }
     gpu->batch_vb_cache.clear();
+    gpu->batch_vb_page_mask.Reset();
     gpu->batch_ib_cache.clear();
+    gpu->batch_ib_page_mask.Reset();
     gpu->batch_ubo_cache.clear();
-    gpu->batch_static_tex_cache.clear();
-    gpu->batch_shader_hash_cache.clear();
+    gpu->batch_ubo_by_page.clear();
+    gpu->batch_ubo_page_mask.Reset();
+    ClearBatchStaticTexCache(gpu);
+    ClearBatchShaderHashCache(gpu);
     gpu->cb_inline_dirty = true;
     gpu->cb_inline_dirty_end = 0ULL;
 }
@@ -3216,50 +3344,127 @@ void InvalidateBatchCachesForRange(EdenVkMaxwellGpu *gpu, uint64_t start_va, uin
     if (!gpu || start_va == 0ULL || len == 0ULL) {
         return;
     }
-    for (auto it = gpu->batch_vb_cache.begin(); it != gpu->batch_vb_cache.end();) {
-        if (RangesOverlap(it->first, it->second.copied_bytes, start_va, len)) {
-            it = gpu->batch_vb_cache.erase(it);
-        } else {
-            ++it;
+    if (!gpu->batch_vb_cache.empty() && gpu->batch_vb_page_mask.Overlaps(start_va, len)) {
+        for (auto it = gpu->batch_vb_cache.begin(); it != gpu->batch_vb_cache.end();) {
+            if (RangesOverlap(it->first, it->second.copied_bytes, start_va, len)) {
+                it = gpu->batch_vb_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (gpu->batch_vb_cache.empty()) {
+            gpu->batch_vb_page_mask.Reset();
         }
     }
-    for (auto it = gpu->batch_ib_cache.begin(); it != gpu->batch_ib_cache.end();) {
-        if (RangesOverlap(it->first.addr, it->first.bytes, start_va, len)) {
-            it = gpu->batch_ib_cache.erase(it);
-        } else {
-            ++it;
+    if (!gpu->batch_ib_cache.empty() && gpu->batch_ib_page_mask.Overlaps(start_va, len)) {
+        for (auto it = gpu->batch_ib_cache.begin(); it != gpu->batch_ib_cache.end();) {
+            if (RangesOverlap(it->first.addr, it->first.bytes, start_va, len)) {
+                it = gpu->batch_ib_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (gpu->batch_ib_cache.empty()) {
+            gpu->batch_ib_page_mask.Reset();
         }
     }
-    for (auto it = gpu->batch_ubo_cache.begin(); it != gpu->batch_ubo_cache.end();) {
-        if (RangesOverlap(it->first, it->second.copied_bytes, start_va, len)) {
-            it = gpu->batch_ubo_cache.erase(it);
+    if (!gpu->batch_ubo_cache.empty() && gpu->batch_ubo_page_mask.Overlaps(start_va, len)) {
+        const uint64_t first_page = start_va >> 16;
+        const uint64_t last_page = (start_va > UINT64_MAX - (len - 1ULL))
+                                       ? (UINT64_MAX >> 16)
+                                       : ((start_va + (len - 1ULL)) >> 16);
+        if (last_page - first_page < 64ULL) {
+            for (uint64_t p = first_page; p <= last_page; p++) {
+                auto pit = gpu->batch_ubo_by_page.find(p);
+                if (pit == gpu->batch_ubo_by_page.end()) {
+                    continue;
+                }
+                auto &keys = pit->second;
+                for (size_t i = 0u; i < keys.size();) {
+                    const uint64_t ubo_va = keys[i];
+                    auto uit = gpu->batch_ubo_cache.find(ubo_va);
+                    if (uit == gpu->batch_ubo_cache.end()) {
+                        keys[i] = keys.back();
+                        keys.pop_back();
+                        continue;
+                    }
+                    if (RangesOverlap(uit->first, uit->second.copied_bytes, start_va, len)) {
+                        gpu->batch_ubo_cache.erase(uit);
+                        keys[i] = keys.back();
+                        keys.pop_back();
+                    } else {
+                        i++;
+                    }
+                }
+                if (keys.empty()) {
+                    gpu->batch_ubo_by_page.erase(pit);
+                }
+            }
         } else {
-            ++it;
+            for (auto it = gpu->batch_ubo_cache.begin(); it != gpu->batch_ubo_cache.end();) {
+                if (RangesOverlap(it->first, it->second.copied_bytes, start_va, len)) {
+                    it = gpu->batch_ubo_cache.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (gpu->batch_ubo_cache.empty()) {
+            gpu->batch_ubo_by_page.clear();
+            gpu->batch_ubo_page_mask.Reset();
         }
     }
-    for (auto it = gpu->batch_static_tex_cache.begin(); it != gpu->batch_static_tex_cache.end();) {
-        const uint32_t tic_idx = static_cast<uint32_t>(it->first >> 32);
-        const uint32_t tsc_idx = static_cast<uint32_t>(it->first & 0xFFFFFFFFULL);
-        const bool hit_data = RangesOverlap(it->second.tex_va, it->second.tex_bytes, start_va, len);
-        const bool hit_tic =
+    if (!gpu->batch_static_tex_cache.empty()) {
+        const uint64_t tic_span =
+            (gpu->batch_static_tex_tic_limit != 0u)
+                ? (static_cast<uint64_t>(gpu->batch_static_tex_tic_limit) + 1ULL) * 32ULL
+                : (static_cast<uint64_t>(gpu->batch_static_tex_max_tic_idx) + 1ULL) * 32ULL;
+        const uint64_t tsc_span =
+            (gpu->batch_static_tex_tsc_limit != 0u)
+                ? (static_cast<uint64_t>(gpu->batch_static_tex_tsc_limit) + 1ULL) * 32ULL
+                : (static_cast<uint64_t>(gpu->batch_static_tex_max_tsc_idx) + 1ULL) * 32ULL;
+        const bool tic_overlap =
             (gpu->batch_static_tex_tic_base != 0ULL) &&
-            RangesOverlap(gpu->batch_static_tex_tic_base + static_cast<uint64_t>(tic_idx) * 32ULL,
-                          32ULL, start_va, len);
-        const bool hit_tsc =
+            RangesOverlap(gpu->batch_static_tex_tic_base, tic_span, start_va, len);
+        const bool tsc_overlap =
             (gpu->batch_static_tex_tsc_base != 0ULL) &&
-            RangesOverlap(gpu->batch_static_tex_tsc_base + static_cast<uint64_t>(tsc_idx) * 32ULL,
-                          32ULL, start_va, len);
-        if (hit_data || hit_tic || hit_tsc) {
-            it = gpu->batch_static_tex_cache.erase(it);
-        } else {
-            ++it;
+            RangesOverlap(gpu->batch_static_tex_tsc_base, tsc_span, start_va, len);
+        const bool data_overlap = gpu->batch_static_tex_page_mask.Overlaps(start_va, len);
+        if (tic_overlap || tsc_overlap || data_overlap) {
+            for (auto it = gpu->batch_static_tex_cache.begin(); it != gpu->batch_static_tex_cache.end();) {
+                const uint32_t tic_idx = static_cast<uint32_t>(it->first >> 32);
+                const uint32_t tsc_idx = static_cast<uint32_t>(it->first & 0xFFFFFFFFULL);
+                const bool hit_data =
+                    data_overlap && RangesOverlap(it->second.tex_va, it->second.tex_bytes, start_va, len);
+                const bool hit_tic =
+                    tic_overlap &&
+                    RangesOverlap(gpu->batch_static_tex_tic_base + static_cast<uint64_t>(tic_idx) * 32ULL,
+                                  32ULL, start_va, len);
+                const bool hit_tsc =
+                    tsc_overlap &&
+                    RangesOverlap(gpu->batch_static_tex_tsc_base + static_cast<uint64_t>(tsc_idx) * 32ULL,
+                                  32ULL, start_va, len);
+                if (hit_data || hit_tic || hit_tsc) {
+                    it = gpu->batch_static_tex_cache.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (gpu->batch_static_tex_cache.empty()) {
+                ClearBatchStaticTexCache(gpu);
+            }
         }
     }
-    for (auto it = gpu->batch_shader_hash_cache.begin(); it != gpu->batch_shader_hash_cache.end();) {
-        if (RangesOverlap(it->first, it->second.avail, start_va, len)) {
-            it = gpu->batch_shader_hash_cache.erase(it);
-        } else {
-            ++it;
+    if (!gpu->batch_shader_hash_cache.empty() && gpu->batch_shader_hash_page_mask.Overlaps(start_va, len)) {
+        for (auto it = gpu->batch_shader_hash_cache.begin(); it != gpu->batch_shader_hash_cache.end();) {
+            if (RangesOverlap(it->first, it->second.avail, start_va, len)) {
+                it = gpu->batch_shader_hash_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (gpu->batch_shader_hash_cache.empty()) {
+            ClearBatchShaderHashCache(gpu);
         }
     }
 }
@@ -3555,7 +3760,7 @@ CachedDepthTarget *EnsureSharedDepthTarget(
     auto [ins, ins_ok] = gpu->depth_cache.emplace(key, std::move(dt));
     (void)ins_ok;
     register_depth_aliases();
-    gpu->batch_static_tex_cache.clear();
+    ClearBatchStaticTexCache(gpu);
     return &ins->second;
 }
 
@@ -3765,7 +3970,7 @@ CachedColorTarget *EnsureSharedColorTarget(
     auto [ins, ins_ok] = gpu->color_cache.emplace(key, std::move(ct));
     (void)ins_ok;
     register_color_aliases();
-    gpu->batch_static_tex_cache.clear();
+    ClearBatchStaticTexCache(gpu);
     return &ins->second;
 }
 
@@ -4160,7 +4365,7 @@ bool EnsureRenderTarget(
     (void)ins_ok;
     RegisterRtCacheAlias(gpu, ins->second);
     sync_active(ins->second);
-    gpu->batch_static_tex_cache.clear();
+    ClearBatchStaticTexCache(gpu);
     return true;
 }
 
@@ -4606,7 +4811,7 @@ const CachedTexture *GetOrUploadTextureWithPool(
             gpu->batch_static_tex_tsc_base != tsc_base ||
             gpu->batch_static_tex_tsc_limit != tsc_limit ||
             gpu->batch_static_tex_dma_gen != gpu->dma_generation) {
-            gpu->batch_static_tex_cache.clear();
+            ClearBatchStaticTexCache(gpu);
             gpu->batch_static_tex_tic_base = tic_base;
             gpu->batch_static_tex_tic_limit = tic_limit;
             gpu->batch_static_tex_tsc_base = tsc_base;
@@ -5434,8 +5639,7 @@ const CachedTexture *GetOrUploadTextureWithPool(
     if (it != gpu->texture_cache.end()) {
         log_tic_once(false, false, true);
         if (!is_compute) {
-            const uint64_t bkey = (static_cast<uint64_t>(tic_idx) << 32) | static_cast<uint64_t>(tsc_idx);
-            gpu->batch_static_tex_cache[bkey] = {&it->second, tex_va, total_guest_bytes};
+            InsertBatchStaticTexCache(gpu, tic_idx, tsc_idx, &it->second, tex_va, total_guest_bytes);
         }
         return &it->second;
     }
@@ -5830,8 +6034,7 @@ const CachedTexture *GetOrUploadTextureWithPool(
     log_tic_once(false, format_fallback_rgba, true);
     auto [inserted, _] = gpu->texture_cache.emplace(key, tex);
     if (!is_compute) {
-        const uint64_t bkey = (static_cast<uint64_t>(tic_idx) << 32) | static_cast<uint64_t>(tsc_idx);
-        gpu->batch_static_tex_cache[bkey] = {&inserted->second, tex_va, total_guest_bytes};
+        InsertBatchStaticTexCache(gpu, tic_idx, tsc_idx, &inserted->second, tex_va, total_guest_bytes);
     }
     return &inserted->second;
 }
@@ -6141,7 +6344,7 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
 
     const bool has_fs = (fs_va != 0u);
     if (gpu->batch_shader_hash_dma_gen != gpu->dma_generation) {
-        gpu->batch_shader_hash_cache.clear();
+        ClearBatchShaderHashCache(gpu);
         gpu->batch_shader_hash_dma_gen = gpu->dma_generation;
     }
     auto get_shader_sig = [&](uint64_t va, uint64_t &out_avail, uint64_t &out_head_hash,
@@ -6173,6 +6376,7 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
             head_hash = HashMix64(head_hash, hash_tmp, static_cast<size_t>(hash_sz));
         }
         gpu->batch_shader_hash_cache[va] = {avail, head_hash};
+        gpu->batch_shader_hash_page_mask.MarkRange(va, avail);
         out_avail = avail;
         out_head_hash = head_hash;
         return true;
@@ -7444,7 +7648,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 if (vs.limit_addr >= vs.addr && vs.limit_addr != 0u) {
                     limit_sz = vs.limit_addr - vs.addr + 1ULL;
                 }
-                const uint64_t raw_sbytes = limit_sz ? std::min<uint64_t>(limit_sz, need) : need;
+                const uint64_t raw_sbytes = need;
                 stream_raw_sizes[s] = raw_sbytes;
                 raw_total_vb_bytes = ((raw_total_vb_bytes + 15ULL) & ~15ULL) + raw_sbytes;
 
@@ -7455,7 +7659,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     } else {
                         uint64_t grow_sz = std::max<uint64_t>(raw_sbytes, vbit->second.copied_bytes * 2ULL);
                         if (limit_sz != 0u) {
-                            grow_sz = std::min<uint64_t>(limit_sz, grow_sz);
+                            grow_sz = std::max<uint64_t>(raw_sbytes, std::min<uint64_t>(limit_sz, grow_sz));
                         }
                         if (grow_sz > raw_sbytes) {
                             uint64_t dummy = 0ULL;
@@ -7519,9 +7723,9 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     if (st < gpu->cbufs.size() && ci < gpu->cbufs[st].size()) {
                         const auto &cb = gpu->cbufs[st][ci];
                         if (cb.enabled && cb.addr != 0u && cb.size > 0u) {
-                            entry.size = cb.size;
-                            uint64_t guest_va = 0ULL;
                             const uint64_t resolve_sz = std::min<uint64_t>(cb.size, kUboSlotSize);
+                            entry.size = static_cast<uint32_t>(resolve_sz);
+                            uint64_t guest_va = 0ULL;
                             if (ResolveGpuVa(gpu, cb.addr, resolve_sz, guest_va)) {
                                 entry.host_ptr = gpu->guest_base + guest_va;
                                 entry.contiguous_ok = true;
@@ -7898,6 +8102,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     auto &e = gpu->batch_vb_cache[vb_puts[i].addr];
                     if (vb_puts[i].copied > e.copied_bytes) {
                         e = {vb_puts[i].off, vb_puts[i].copied};
+                        gpu->batch_vb_page_mask.MarkRange(vb_puts[i].addr, vb_puts[i].copied);
                     }
                 }
                 if (vb_put_cnt > 0u) {
@@ -7947,6 +8152,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     do_draw = false;
                 } else {
                     gpu->batch_ib_cache[ib_key] = {ib_base, max_idx, ib_scanned_max};
+                    gpu->batch_ib_page_mask.MarkRange(ib_key.addr, ib_key.bytes);
                     gpu->ib_cursor += raw_need_ib;
                 }
             }
@@ -8020,7 +8226,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                         gpu->ubo_cursor += plan.slice_len;
                         bind_off = ubo_off;
                         bind_range = plan.slice_len;
-                        gpu->batch_ubo_cache[plan.src_va] = {ubo_off, copied, plan.slice_len};
+                        InsertBatchUboCache(gpu, plan.src_va, {ubo_off, copied, plan.slice_len});
                     }
                 }
             }
@@ -10157,9 +10363,10 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         if (gpu->cb_selector_addr != 0u && gpu->cb_selector_addr <= UINT64_MAX - gpu->cb_pos) {
             const uint64_t dst_va = gpu->cb_selector_addr + gpu->cb_pos;
             if (gpu->cb_inline_dirty || dst_va + sizeof(value) > gpu->cb_inline_dirty_end) {
-                const uint64_t span = std::max<uint64_t>(gpu->cb_selector_size, 65536ULL);
-                InvalidateBatchCachesForRange(gpu, gpu->cb_selector_addr,
-                                              std::max<uint64_t>(span, static_cast<uint64_t>(gpu->cb_pos) + span));
+                const uint64_t span = gpu->cb_selector_size
+                                          ? std::min<uint64_t>(gpu->cb_selector_size, kUboSlotSize)
+                                          : 4096ULL;
+                InvalidateBatchCachesForRange(gpu, dst_va, span);
                 gpu->cb_inline_dirty = false;
                 gpu->cb_inline_dirty_end =
                     (dst_va > UINT64_MAX - span) ? UINT64_MAX : (dst_va + span);
@@ -12611,8 +12818,9 @@ int BlitImageToSwapchain(EdenVkMaxwellGpu *gpu, VkImage src_image, uint32_t src_
     int rc = -1;
     uint32_t idx = 0;
     do {
+        constexpr uint64_t kAcquireTimeoutNs = 2ULL * 1000000000ULL;
         VkSwapchainKHR swapchain = static_cast<VkSwapchainKHR>(gpu->vk_ctx->vk_swapchain);
-        VkResult ar = vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, sem_avail, VK_NULL_HANDLE, &idx);
+        VkResult ar = vkAcquireNextImageKHR(dev, swapchain, kAcquireTimeoutNs, sem_avail, VK_NULL_HANDLE, &idx);
         if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
             if (edenvk_recreate_swapchain(gpu->vk_ctx, 0, 0) != 0) {
                 break;
@@ -12623,9 +12831,13 @@ int BlitImageToSwapchain(EdenVkMaxwellGpu *gpu, VkImage src_image, uint32_t src_
             if (vkCreateSemaphore(dev, &sci, nullptr, &sem_avail) != VK_SUCCESS) {
                 break;
             }
-            ar = vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, sem_avail, VK_NULL_HANDLE, &idx);
+            ar = vkAcquireNextImageKHR(dev, swapchain, kAcquireTimeoutNs, sem_avail, VK_NULL_HANDLE, &idx);
         }
 
+        if (ar == VK_TIMEOUT || ar == VK_NOT_READY) {
+            rc = 0;
+            break;
+        }
         VkImage imgs[16]{};
         uint32_t img_cnt = gpu->vk_ctx->swapchain_image_count > 16u ? 16u : gpu->vk_ctx->swapchain_image_count;
         VkResult sir = vkGetSwapchainImagesKHR(dev, swapchain, &img_cnt, imgs);

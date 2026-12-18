@@ -4873,6 +4873,542 @@ int main() {
             out = subprocess.check_output([str(bin_path)], text=True)
             self.assertIn("BATCH_DEDUP_INVALIDATION_STREAM_MASK_DEPTH_DIM_OK", out)
 
+    def test_probe55_source_invariants(self) -> None:
+        c_text = (GPU_DIR / "gpu_edenvk.c").read_text(encoding="utf-8")
+        h_text = (GPU_DIR / "gpu_edenvk.h").read_text(encoding="utf-8")
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+
+        for sym in (
+            "struct BatchPageMask",
+            "batch_vb_page_mask",
+            "batch_ib_page_mask",
+            "batch_ubo_page_mask",
+            "batch_ubo_by_page",
+            "batch_static_tex_page_mask",
+            "batch_shader_hash_page_mask",
+            "const uint64_t raw_sbytes = need;",
+            "entry.size = static_cast<uint32_t>(resolve_sz);",
+            "2ULL * 1000000000ULL",
+            "VK_TIMEOUT",
+        ):
+            self.assertIn(sym, mgpu_cpp)
+
+        self.assertIn("uint32_t win_w;", h_text)
+        self.assertIn("uint32_t win_h;", h_text)
+        self.assertIn("g_edenvk_input_mtx", c_text)
+        self.assertIn("0x207u", c_text)
+
+        # Ensure SDL_PollEvent / event polling never acquires g_edenvk_mtx
+        poll_s = c_text.index("static int edenvk_poll_events_unlocked(")
+        poll_e = c_text.index("void edenvk_destroy_device(", poll_s)
+        poll_block = c_text[poll_s:poll_e]
+        self.assertNotIn("g_edenvk_mtx", poll_block)
+        self.assertIn("g_edenvk_input_mtx", poll_block)
+        self.assertIn("syms->poll_event", poll_block)
+
+        # Ensure edenvk_create_swapchain_locked never calls SDL_GetWindowSizeInPixels
+        sc_s = c_text.index("static int edenvk_create_swapchain_locked(")
+        sc_e = c_text.index("static void edenvk_cache_window_pixel_size(", sc_s)
+        sc_fn = c_text[sc_s:sc_e]
+        self.assertNotIn("get_window_size_in_pixels", sc_fn)
+        self.assertIn("ctx->win_w", sc_fn)
+        self.assertIn("ctx->win_h", sc_fn)
+        self.assertIn("1280", sc_fn)
+        self.assertIn("800", sc_fn)
+
+    def test_batch_page_mask_and_wsi_unlocked_poll_unit(self) -> None:
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        mask_s = mgpu_cpp.index("struct BatchPageMask {")
+        mask_e = mgpu_cpp.index("struct TicDecodedFormat {", mask_s)
+        mask_code = mgpu_cpp[mask_s:mask_e]
+
+        cpp_src = f"""
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+
+{mask_code}
+
+int main() {{
+    BatchPageMask m;
+    assert(!m.Overlaps(0x10000000ULL, 4096ULL));
+    assert(!m.Overlaps(0x10000000ULL, 0ULL));
+
+    // Mark a slice spanning page boundary 0x1000 and 0x1001
+    m.MarkRange(0x1000FFF0ULL, 32ULL);
+    assert(m.Overlaps(0x10000000ULL, 16ULL));
+    assert(m.Overlaps(0x10010000ULL, 16ULL));
+    assert(!m.Overlaps(0x10020000ULL, 65536ULL));
+    assert(!m.Overlaps(0x0FFF0000ULL, 65536ULL));
+
+    // Modulo-4096 page aliasing (page + 4096 maps to same slot safely)
+    assert(m.Overlaps(0x10000000ULL + (4096ULL << 16), 4ULL));
+
+    // Reset clears all bits and all_pages
+    m.Reset();
+    assert(!m.Overlaps(0x10000000ULL, 65536ULL));
+
+    // Span > 64 pages sets all_pages = true
+    m.MarkRange(0x20000000ULL, 65ULL * 65536ULL);
+    assert(m.all_pages);
+    assert(m.Overlaps(0x99990000ULL, 4ULL));
+
+    // Large Overlaps query (> 64 pages) conservatively returns true on non-empty mask
+    m.Reset();
+    m.MarkRange(0x30000000ULL, 4096ULL);
+    assert(m.Overlaps(0x40000000ULL, 65ULL * 65536ULL));
+    assert(!m.Overlaps(UINT64_MAX - 15ULL, 16ULL));
+
+    // Mark near UINT64_MAX safely
+    m.MarkRange(UINT64_MAX - 15ULL, 16ULL);
+    assert(m.Overlaps(UINT64_MAX - 15ULL, 16ULL));
+
+    std::printf("BATCH_PAGE_MASK_OK\\n");
+    return 0;
+}}
+"""
+        c_src = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "gpu_edenvk.c"
+
+static int g_mock_event_idx = 0;
+static bool mock_poll_event(void *ev_ptr) {
+    uint8_t *b = (uint8_t *)ev_ptr;
+    if (g_mock_event_idx == 0) {
+        g_mock_event_idx++;
+        memset(b, 0, 128);
+        uint32_t ty = 0x207u; /* SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED */
+        int32_t pw = 1920;
+        int32_t ph = 1080;
+        memcpy(b + 0, &ty, 4);
+        memcpy(b + 20, &pw, 4);
+        memcpy(b + 24, &ph, 4);
+        return true;
+    }
+    return false;
+}
+
+int main(void) {
+    EdenVkContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    EdenVkSdlSyms syms;
+    memset(&syms, 0, sizeof(syms));
+    syms.poll_event = mock_poll_event;
+    ctx.sdl_lib = (void *)(uintptr_t)1;
+    ctx.sdl_syms = &syms;
+
+    /* Hold g_edenvk_mtx across poll_events + get_gamepad_state: must NOT deadlock */
+    pthread_mutex_lock(&g_edenvk_mtx);
+    int rc = edenvk_poll_events(&ctx);
+    uint64_t btns = 1u;
+    int32_t lx = 1, ly = 1, rx = 1, ry = 1;
+    int grc = edenvk_get_gamepad_state(&ctx, &btns, &lx, &ly, &rx, &ry);
+    pthread_mutex_unlock(&g_edenvk_mtx);
+
+    if (rc != 0 || grc != 0) return 1;
+    if (ctx.swapchain_resize_needed != 1u) return 2;
+    if (ctx.win_w != 1920u || ctx.win_h != 1080u) return 3;
+    printf("WSI_UNLOCKED_POLL_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cpp_path = tdp / "batch_page_mask_test.cpp"
+            c_path = tdp / "wsi_unlocked_poll_test.c"
+            cpp_path.write_text(cpp_src, encoding="utf-8")
+            c_path.write_text(c_src, encoding="utf-8")
+
+            if sys.platform == "win32":
+                import importlib.util
+                spec = importlib.util.spec_from_file_location(
+                    "build_win_runner", REPO_ROOT / "scripts" / "build_win_runner.py"
+                )
+                mod = importlib.util.module_from_spec(spec)
+                assert spec.loader is not None
+                spec.loader.exec_module(mod)
+                try:
+                    zig_bin = mod.discover_zig()
+                except FileNotFoundError:
+                    self.skipTest("Zig not found on Windows")
+
+                cpp_bin = tdp / "batch_page_mask_test.exe"
+                c_bin = tdp / "wsi_unlocked_poll_test.exe"
+                subprocess.check_call([
+                    str(zig_bin), "c++", "-target", "x86_64-windows-gnu", "-std=c++20",
+                    "-O2", "-Wall", "-Wextra", "-Werror",
+                    str(cpp_path), "-o", str(cpp_bin),
+                ])
+                subprocess.check_call([
+                    str(zig_bin), "cc", "-target", "x86_64-windows-gnu", "-std=c99",
+                    "-O2", "-Wall", "-Wextra", "-Werror", "-DVK_NO_PROTOTYPES",
+                    "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-isystem{RUNNER_DIR / 'third_party'}",
+                    f"-I{GPU_DIR}",
+                    str(c_path),
+                    str(RUNNER_DIR / "third_party" / "volk" / "volk.c"),
+                    "-o", str(c_bin),
+                ])
+            else:
+                cxx = shutil.which("g++") or shutil.which("c++")
+                cc = shutil.which("gcc") or shutil.which("cc")
+                if not cxx or not cc:
+                    self.skipTest("C/C++ compiler not available")
+                cpp_bin = tdp / "batch_page_mask_test"
+                c_bin = tdp / "wsi_unlocked_poll_test"
+                subprocess.check_call([
+                    cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                    str(cpp_path), "-o", str(cpp_bin),
+                ])
+                subprocess.check_call([
+                    cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    "-DVK_NO_PROTOTYPES",
+                    f"-isystem{RUNNER_DIR / 'third_party'}",
+                    f"-I{GPU_DIR}",
+                    str(c_path),
+                    str(RUNNER_DIR / "third_party" / "volk" / "volk.c"),
+                    "-ldl", "-lm", "-o", str(c_bin),
+                ])
+
+            self.assertIn("BATCH_PAGE_MASK_OK", subprocess.check_output([str(cpp_bin)], text=True))
+            self.assertIn("WSI_UNLOCKED_POLL_OK", subprocess.check_output([str(c_bin)], text=True))
+
+    def test_probe55_ubo_inline_and_vb_bounds_on_gpu(self) -> None:
+        if sys.platform == "win32":
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "build_win_runner", REPO_ROOT / "scripts" / "build_win_runner.py"
+            )
+            mod = importlib.util.module_from_spec(spec)
+            assert spec.loader is not None
+            spec.loader.exec_module(mod)
+            try:
+                zig_bin = mod.discover_zig()
+            except FileNotFoundError:
+                self.skipTest("Zig not found on Windows")
+            obj_dir = RUNNER_DIR / "build_obj_win"
+        else:
+            cxx = shutil.which("g++") or shutil.which("c++")
+            if not cxx:
+                self.skipTest("No C++ compiler available")
+            obj_dir = RUNNER_DIR / "build_obj"
+
+        if not obj_dir.exists():
+            self.skipTest(f"{obj_dir} not built yet")
+
+        objs = [
+            str(p)
+            for p in sorted(obj_dir.rglob("*.o"))
+            if p.name != "main.o"
+        ]
+        if not objs:
+            self.skipTest(f"No object files in {obj_dir}")
+
+        harness = r"""
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "gpu_edenvk.h"
+#include "edenvk_maxwell_gpu.h"
+#include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
+
+using u32 = uint32_t;
+using u64 = uint64_t;
+
+namespace {
+constexpr u64 kCtrlNoDep = 0x001FC000FC0007E0ULL;
+constexpr u64 kPredTrue = 7ULL << 16;
+
+constexpr u64 EncAld128(u32 dst, u32 off) {
+    return (0xEFD8ULL << 48) | (3ULL << 47) | (255ULL << 39) |
+           (u64(off & 0x3FFu) << 20) | kPredTrue | (255ULL << 8) | dst;
+}
+constexpr u64 EncAst128(u32 off, u32 src) {
+    return (0xEFF0ULL << 48) | (3ULL << 47) | (255ULL << 39) |
+           (u64(off & 0x3FFu) << 20) | kPredTrue | (255ULL << 8) | src;
+}
+constexpr u64 EncLdc32(u32 dst, u32 cbuf_idx, u32 off) {
+    return (0xEF90ULL << 48) | (4ULL << 48) | (u64(cbuf_idx & 0x1Fu) << 36) | kPredTrue |
+           (u64(off & 0xFFFFu) << 20) | (255ULL << 8) | dst;
+}
+constexpr u64 EncExit() {
+    return (0xE300ULL << 48) | kPredTrue | 15ULL;
+}
+uint32_t PbInc(uint32_t m, uint32_t c, uint32_t sub = 0) {
+    return (1u << 29) | ((c & 0x1FFFu) << 16) | ((sub & 7u) << 13) | (m & 0x1FFFu);
+}
+uint32_t PbImm(uint32_t m, uint32_t v, uint32_t sub = 0) {
+    return (4u << 29) | ((v & 0x1FFFu) << 16) | ((sub & 7u) << 13) | (m & 0x1FFFu);
+}
+uint32_t FBits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+}
+uint32_t PackAttr(uint32_t stream, uint32_t off, uint32_t sz, uint32_t type) {
+    return (stream & 0x1Fu) | ((off & 0x3FFFu) << 7) | ((sz & 0x3Fu) << 21) | ((type & 7u) << 27);
+}
+uint64_t MakeGpfifoEntry(uint64_t gpu_va, uint32_t words) {
+    return (gpu_va & 0xFFFFFFFFFCULL) | (static_cast<uint64_t>(words & 0x1FFFFFu) << 42);
+}
+struct GmmuMap {
+    uint64_t gpu_base;
+    uint64_t guest_base_off;
+    uint64_t size;
+};
+bool TestGmmuResolve(void *ud, uint64_t gpu_va, uint64_t len, uint64_t *out_guest_va) {
+    auto *maps = static_cast<std::vector<GmmuMap> *>(ud);
+    for (const auto &m : *maps) {
+        if (gpu_va >= m.gpu_base && len <= m.size && (gpu_va - m.gpu_base) <= m.size - len) {
+            *out_guest_va = m.guest_base_off + (gpu_va - m.gpu_base);
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+int main() {
+    EdenVkContext vctx{};
+    if (edenvk_init_device(&vctx) != 0) return 10;
+
+    constexpr size_t kArenaSize = 0x100000u;
+    constexpr u64 G = 0x200000000ULL;
+    std::vector<uint8_t> arena(kArenaSize, 0u);
+    std::vector<GmmuMap> gmmu_maps{{G, 0ULL, kArenaSize}};
+
+    // VS at 0x0000: reads attr0 (0x80) -> pos (0x70)
+    Shader::ProgramHeader vs_sph{};
+    vs_sph.common0.sph_type.Assign(1u);
+    vs_sph.common0.version.Assign(3u);
+    vs_sph.common0.shader_type.Assign(1u);
+    std::memcpy(arena.data() + 0x0000, &vs_sph, sizeof(vs_sph));
+    const std::array<u64, 4> vs_words = {
+        kCtrlNoDep, EncAld128(0u, 0x80u), EncAst128(0x70u, 0u), EncExit(),
+    };
+    std::memcpy(arena.data() + 0x0050, vs_words.data(), sizeof(vs_words));
+
+    // FS at 0x1000: outputs cbuf[0][0..3]
+    Shader::ProgramHeader fs_sph{};
+    fs_sph.common0.sph_type.Assign(1u);
+    fs_sph.common0.version.Assign(3u);
+    fs_sph.common0.shader_type.Assign(5u);
+    fs_sph.ps.omap.target = 0xFu;
+    std::memcpy(arena.data() + 0x1000, &fs_sph, sizeof(fs_sph));
+    const std::array<u64, 8> fs_words = {
+        kCtrlNoDep, EncLdc32(0u, 0u, 0u), EncLdc32(1u, 0u, 4u), EncLdc32(2u, 0u, 8u),
+        kCtrlNoDep, EncLdc32(3u, 0u, 12u), EncExit(), 0ULL,
+    };
+    std::memcpy(arena.data() + 0x1050, fs_words.data(), sizeof(fs_words));
+
+    struct Vtx { float x, y, z, w; };
+    auto make_quad = [](float x0, float x1) -> std::array<Vtx, 6> {
+        return {{
+            {x0, -1.0f, 0.5f, 1.0f}, {x1, -1.0f, 0.5f, 1.0f}, {x1, 1.0f, 0.5f, 1.0f},
+            {x0, -1.0f, 0.5f, 1.0f}, {x1,  1.0f, 0.5f, 1.0f}, {x0, 1.0f, 0.5f, 1.0f},
+        }};
+    };
+    const auto q_left = make_quad(-1.0f, 0.0f);
+    const auto q_right = make_quad(0.0f, 1.0f);
+    const auto q_full = make_quad(-1.0f, 1.0f);
+    std::memcpy(arena.data() + 0x2000u, q_left.data(), sizeof(q_left));
+    std::memcpy(arena.data() + 0x2200u, q_right.data(), sizeof(q_right));
+    std::memcpy(arena.data() + 0x2400u, q_full.data(), sizeof(q_full));
+
+    // UBO at 0x4000: initial Red
+    const float ubo_red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    std::memcpy(arena.data() + 0x4000u, ubo_red, sizeof(ubo_red));
+
+    constexpr u64 kOutInline = G + 0x80000ULL;
+    constexpr u64 kOutBounds = G + 0x88000ULL;
+
+    std::vector<uint32_t> pb;
+    auto push = [&](uint32_t w) { pb.push_back(w); };
+    auto set_rt0 = [&](u64 addr, uint32_t w, uint32_t h) {
+        push(PbInc(0x0200u, 5u));
+        push(static_cast<uint32_t>(addr >> 32));
+        push(static_cast<uint32_t>(addr & 0xFFFFFFFFULL));
+        push(w); push(h); push(0xD5u);
+        push(PbInc(0x048Au, 2u));
+        push(w); push(h);
+        push(PbImm(0x054Eu, 0u));
+    };
+    auto bind_fs_cb0 = [&](u64 addr, uint32_t sz = 256u) {
+        push(PbInc(0x08E0u, 3u));
+        push(sz);
+        push(static_cast<uint32_t>(addr >> 32));
+        push(static_cast<uint32_t>(addr));
+        push(PbImm(0x0924u, 0x01u));
+    };
+    auto emit_draw = [&](u64 vb_addr, u64 vb_limit_addr) {
+        push(PbInc(0x0700u, 4u));
+        push((1u << 12) | 16u);
+        push(static_cast<uint32_t>(vb_addr >> 32));
+        push(static_cast<uint32_t>(vb_addr));
+        push(0u);
+        push(PbInc(0x07C0u, 2u));
+        push(static_cast<uint32_t>(vb_limit_addr >> 32));
+        push(static_cast<uint32_t>(vb_limit_addr));
+        push(PbInc(0x035Du, 2u));
+        push(0u);
+        push(6u);
+        push(PbImm(0x0586u, 4u));
+        push(PbImm(0x0585u, 0u));
+    };
+
+    push(PbImm(0x0487u, 1u));
+    push(PbInc(0x0582u, 2u));
+    push(static_cast<uint32_t>(G >> 32));
+    push(static_cast<uint32_t>(G));
+    push(PbImm(0x054Eu, 0u));
+    push(PbImm(0x0646u, 0u));
+    push(PbInc(0x0458u, 1u)); push(PackAttr(0u, 0u, 0x01u, 7u));
+    push(PbInc(0x0810u, 2u)); push(0x11u); push(0x0000u);
+    push(PbInc(0x0850u, 2u)); push(0x51u); push(0x1000u);
+
+    // (1) LOAD_INLINE_DATA with cb_selector_size=256 invalidates batch_ubo_by_page
+    set_rt0(kOutInline, 64u, 64u);
+    push(PbInc(0x0360u, 4u));
+    push(FBits(0.0f)); push(FBits(0.0f)); push(FBits(0.0f)); push(FBits(1.0f));
+    push(PbInc(0x0674u, 1u)); push(0x3Cu);
+    bind_fs_cb0(G + 0x4000ULL, 256u);
+    emit_draw(G + 0x2000ULL, G + 0x20FFULL); // left half = Red
+
+    // Update UBO at G+0x4000 via LOAD_INLINE_DATA to Green
+    push(PbInc(0x08E0u, 4u));
+    push(256u);
+    push(static_cast<uint32_t>((G + 0x4000ULL) >> 32));
+    push(static_cast<uint32_t>(G + 0x4000ULL));
+    push(0u);
+    push(PbInc(0x08E4u, 4u));
+    push(FBits(0.0f)); push(FBits(1.0f)); push(FBits(0.0f)); push(FBits(1.0f));
+    emit_draw(G + 0x2200ULL, G + 0x22FFULL); // right half = Green
+
+    // (2) Stale smaller vs.limit_addr (only 4 bytes!) must NOT truncate VB copy < need
+    set_rt0(kOutBounds, 64u, 64u);
+    push(PbInc(0x0360u, 4u));
+    push(FBits(0.0f)); push(FBits(0.0f)); push(FBits(0.0f)); push(FBits(1.0f));
+    push(PbInc(0x0674u, 1u)); push(0x3Cu);
+    emit_draw(G + 0x2400ULL, G + 0x2403ULL); // full quad = Green despite 4-byte limit!
+
+    std::memcpy(arena.data() + 0x6000u, pb.data(), pb.size() * sizeof(uint32_t));
+    const uint64_t gpfifo[1] = {MakeGpfifoEntry(G + 0x6000ULL, static_cast<uint32_t>(pb.size()))};
+
+    EdenVkMaxwellGpu *gpu = edenvk_maxwell_gpu_create(&vctx, arena.data(), kArenaSize, nullptr);
+    if (!gpu) return 11;
+    edenvk_set_gmmu_resolver(gpu, TestGmmuResolve, &gmmu_maps);
+
+    int rc = 12;
+    const size_t px_left = (32u * 64u + 16u) * 4u;
+    const size_t px_right = (32u * 64u + 48u) * 4u;
+    const size_t px_mid = (32u * 64u + 32u) * 4u;
+    if (edenvk_maxwell_gpu_submit_gpfifo(gpu, gpfifo, 1u) == 0 &&
+        edenvk_maxwell_gpu_present_buffer(gpu, kOutInline, 64u, 64u, 64u, 1u) == 0 &&
+        edenvk_maxwell_gpu_present_buffer(gpu, kOutBounds, 64u, 64u, 64u, 1u) == 0) {
+        const uint8_t *pL = arena.data() + 0x80000u + px_left;
+        const uint8_t *pR = arena.data() + 0x80000u + px_right;
+        const uint8_t *pB = arena.data() + 0x88000u + px_mid;
+        auto near_u8 = [](uint8_t a, uint8_t b, uint32_t tol = 6u) -> bool {
+            return static_cast<uint32_t>(a > b ? (a - b) : (b - a)) <= tol;
+        };
+        const bool ok_inline = near_u8(pL[0], 255u) && pL[1] <= 4u && pL[2] <= 4u &&
+                               pR[0] <= 4u && near_u8(pR[1], 255u) && pR[2] <= 4u;
+        const bool ok_bounds = pB[0] <= 4u && near_u8(pB[1], 255u) && pB[2] <= 4u;
+        if (ok_inline && ok_bounds) {
+            std::printf("PROBE55_UBO_BY_PAGE_AND_VB_BOUNDS_OK\n");
+            rc = 0;
+        } else {
+            std::fprintf(stderr, "FAIL inline=%d(%u,%u,%u|%u,%u,%u) bounds=%d(%u,%u,%u)\n",
+                         ok_inline, pL[0], pL[1], pL[2], pR[0], pR[1], pR[2],
+                         ok_bounds, pB[0], pB[1], pB[2]);
+            rc = 13;
+        }
+    }
+
+    edenvk_maxwell_gpu_destroy(gpu);
+    edenvk_destroy_device(&vctx);
+    return rc;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cpp_path = tdp / "probe55_gpu_test.cpp"
+            cpp_path.write_text(harness, encoding="utf-8")
+
+            if sys.platform == "win32":
+                rsp_path = tdp / "objs.rsp"
+                rsp_path.write_text(
+                    "\n".join(Path(p).as_posix() for p in objs) + "\n",
+                    encoding="utf-8",
+                )
+                bin_path = tdp / "probe55_gpu_test.exe"
+                cmd = [
+                    str(zig_bin),
+                    "c++",
+                    "-target", "x86_64-windows-gnu",
+                    "-std=c++20",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-DFMT_HEADER_ONLY",
+                    "-DVK_NO_PROTOTYPES",
+                    "-DWIN32_LEAN_AND_MEAN",
+                    "-DNOMINMAX",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{GPU_DIR}",
+                    f"-isystem{RUNNER_DIR / 'third_party'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'vma'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'externals' / 'SPIRV-Headers' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'eden_common'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'fmt'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'boost'}",
+                    str(cpp_path),
+                    f"@{rsp_path.as_posix()}",
+                    "-luser32", "-lkernel32", "-lole32", "-lwinmm", "-luuid", "-lgdi32",
+                    "-o", str(bin_path),
+                ]
+            else:
+                bin_path = tdp / "probe55_gpu_test"
+                cmd = [
+                    cxx,
+                    "-std=c++20",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-pthread",
+                    "-DFMT_HEADER_ONLY",
+                    "-DVK_NO_PROTOTYPES",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{GPU_DIR}",
+                    f"-isystem{RUNNER_DIR / 'third_party'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'vma'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'externals' / 'SPIRV-Headers' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'eden_common'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'fmt'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'boost'}",
+                    str(cpp_path),
+                    *objs,
+                    "-ldl", "-lm",
+                    "-o", str(bin_path),
+                ]
+            subprocess.check_call(cmd)
+            out = subprocess.check_output([str(bin_path)], text=True)
+            self.assertIn("PROBE55_UBO_BY_PAGE_AND_VB_BOUNDS_OK", out)
+
 
 if __name__ == "__main__":
     unittest.main()
