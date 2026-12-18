@@ -82,6 +82,14 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "swizzled_proxies",
             "bool depth_only = false",
             "rt_cache.size() >= 128u",
+            "MapMaxwellCompareToShader",
+            "EvaluateRenderEnable",
+            "0x056Eu",
+            "0x04BBu",
+            "0x064Bu",
+            "0x043Eu",
+            "0x0554u",
+            "0x0651u",
         ):
             self.assertIn(req_sym, mgpu_cpp)
 
@@ -152,6 +160,10 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "VkCompareOp MapMaxwellCompareOp(uint32_t val) noexcept {",
             "VkBlendOp MapMaxwellBlendOp(uint32_t val) noexcept {",
         )
+        render_enable_helpers = slice_between(
+            "bool EvaluateRenderEnable(const EdenVkMaxwellGpu *gpu) noexcept {",
+            "int ExecuteRenderPass(",
+        )
 
         # Python reference check for MME encodings: 0xC2014312, 0x06111B12, 0x84008212
         def decode_merge_fields(insn: int) -> tuple[int, int, int]:
@@ -191,6 +203,9 @@ struct EdenVkMaxwellGpu {
     uint64_t query_addr = 0;
     uint32_t query_seq = 0;
     uint64_t query_timestamp_counter = 1;
+    uint64_t render_enable_addr = 0;
+    uint32_t render_enable_mode = 1u;
+    uint32_t render_enable_override = 0u;
     uint32_t cb_selector_size = 0;
     uint64_t cb_selector_addr = 0;
     uint32_t cb_pos = 0;
@@ -451,11 +466,48 @@ int main() {
     ExecuteDmaCopyLaunch(&gpu, (0u << 7) | (1u << 8)); /* BL -> Pitch */
     if (std::memcmp(arena.data() + 0x18000u, expected.data(), expected.size()) != 0) return 9;
 
+    /* 6. EvaluateRenderEnable (overrides, modes 0..4, 24-byte ReportSemaphore::Compare) */
+    gpu.render_enable_addr = 0x1C000u;
+    gpu.render_enable_override = 1u;
+    gpu.render_enable_mode = 0u;
+    if (!EvaluateRenderEnable(&gpu)) return 11;
+    gpu.render_enable_override = 2u;
+    gpu.render_enable_mode = 1u;
+    if (EvaluateRenderEnable(&gpu)) return 12;
+    gpu.render_enable_override = 0u;
+    gpu.render_enable_mode = 0u;
+    if (EvaluateRenderEnable(&gpu)) return 13;
+    gpu.render_enable_mode = 1u;
+    if (!EvaluateRenderEnable(&gpu)) return 14;
+
+    uint32_t cmp_words[6]{10u, 1u, 0xDEADu, 0xBEEFu, 10u, 1u};
+    std::memcpy(arena.data() + 0x1C000u, cmp_words, sizeof(cmp_words));
+    gpu.render_enable_mode = 2u; /* Conditional */
+    if (!EvaluateRenderEnable(&gpu)) return 15;
+    cmp_words[1] = 0u;
+    std::memcpy(arena.data() + 0x1C000u, cmp_words, sizeof(cmp_words));
+    if (EvaluateRenderEnable(&gpu)) return 16;
+
+    cmp_words[0] = 42u; cmp_words[1] = 2u;
+    cmp_words[4] = 42u; cmp_words[5] = 2u;
+    std::memcpy(arena.data() + 0x1C000u, cmp_words, sizeof(cmp_words));
+    gpu.render_enable_mode = 3u; /* IfEqual */
+    if (!EvaluateRenderEnable(&gpu)) return 17;
+    gpu.render_enable_mode = 4u; /* IfNotEqual */
+    if (EvaluateRenderEnable(&gpu)) return 18;
+
+    cmp_words[4] = 43u;
+    std::memcpy(arena.data() + 0x1C000u, cmp_words, sizeof(cmp_words));
+    gpu.render_enable_mode = 3u;
+    if (EvaluateRenderEnable(&gpu)) return 19;
+    gpu.render_enable_mode = 4u;
+    if (!EvaluateRenderEnable(&gpu)) return 20;
+
     std::printf("HOST_CPP_MME_BL_QUERY_OK\n");
     return 0;
 }
 """
-        cpp_src = harness_head + "\n" + cmp_blend_helpers + "\n" + va_helpers + "\n" + bl_helpers + "\n" + mme_helpers + "\n" + dma_helpers + "\n" + harness_tail
+        cpp_src = harness_head + "\n" + cmp_blend_helpers + "\n" + va_helpers + "\n" + bl_helpers + "\n" + mme_helpers + "\n" + dma_helpers + "\n" + render_enable_helpers + "\n" + harness_tail
 
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
@@ -936,6 +988,14 @@ int main() {
         tic_struct = slice_between("struct TicDecodedFormat {", "} // namespace")
         tic_funcs = slice_between("TicDecodedFormat DecodeTicFormat(", "class MaxwellGraphicsEnv")
         rt_fmt_func = slice_between("VkFormat MapMaxwellRtFormatPure(", "VkFormat MapMaxwellRtFormat(")
+        cmp_shader_func = slice_between(
+            "Shader::CompareFunction MapMaxwellCompareToShader(",
+            "VkFormat MapMaxwellVertexAttribFormat(",
+        )
+        vfmt_func = slice_between(
+            "VkFormat MapMaxwellVertexAttribFormat(",
+            "void DestroyCachedTexture(",
+        )
 
         harness_head = r"""
 #ifndef VK_NO_PROTOTYPES
@@ -943,9 +1003,12 @@ int main() {
 #endif
 #include "vulkan/vulkan_core.h"
 #include "shader_recompiler/shader_info.h"
+#include "shader_recompiler/runtime_info.h"
 #include <array>
 #include <cstdint>
 #include <cstdio>
+
+static constexpr PFN_vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties = nullptr;
 
 namespace {
 """
@@ -1063,7 +1126,13 @@ int main() {
         MapMaxwellRtFormatPure(0xF2u) != VK_FORMAT_R16_SFLOAT ||
         MapMaxwellRtFormatPure(0xEEu) != VK_FORMAT_R16_UNORM ||
         MapMaxwellRtFormatPure(0xC7u) != VK_FORMAT_R8G8B8A8_UNORM ||
-        MapMaxwellRtFormatPure(0xD6u) != VK_FORMAT_R8G8B8A8_UNORM ||
+        MapMaxwellRtFormatPure(0xD6u) != VK_FORMAT_R8G8B8A8_SRGB ||
+        MapMaxwellRtFormatPure(0xD6u, true) != VK_FORMAT_R8G8B8A8_SRGB ||
+        MapMaxwellRtFormatPure(0xD6u, false) != VK_FORMAT_R8G8B8A8_UNORM ||
+        MapMaxwellRtFormatPure(0xD0u, true) != VK_FORMAT_R8G8B8A8_SRGB ||
+        MapMaxwellRtFormatPure(0xD0u, false) != VK_FORMAT_R8G8B8A8_UNORM ||
+        MapMaxwellRtFormatPure(0xE7u, true) != VK_FORMAT_R8G8B8A8_SRGB ||
+        MapMaxwellRtFormatPure(0xE7u, false) != VK_FORMAT_R8G8B8A8_UNORM ||
         MapMaxwellRtFormatPure(0xC0u) != VK_FORMAT_R32G32B32A32_SFLOAT ||
         MapMaxwellRtFormatPure(0xCBu) != VK_FORMAT_R32G32_SFLOAT ||
         MapMaxwellRtFormatPure(0xDEu) != VK_FORMAT_R16G16_SFLOAT ||
@@ -1071,11 +1140,45 @@ int main() {
         MapMaxwellRtFormatPure(0xE8u) != VK_FORMAT_R5G6B5_UNORM_PACK16 ||
         MapMaxwellRtFormatPure(0xF3u) != VK_FORMAT_R8_UNORM) return 28;
 
+    /* MapMaxwellCompareToShader D3D (1..8) + GL (0x0200..0x0207) */
+    const Shader::CompareFunction cmp_expected[8] = {
+        Shader::CompareFunction::Never,
+        Shader::CompareFunction::Less,
+        Shader::CompareFunction::Equal,
+        Shader::CompareFunction::LessThanEqual,
+        Shader::CompareFunction::Greater,
+        Shader::CompareFunction::NotEqual,
+        Shader::CompareFunction::GreaterThanEqual,
+        Shader::CompareFunction::Always,
+    };
+    for (uint32_t i = 0u; i < 8u; i++) {
+        if (MapMaxwellCompareToShader(1u + i) != cmp_expected[i] ||
+            MapMaxwellCompareToShader(0x0200u + i) != cmp_expected[i]) {
+            return 29;
+        }
+    }
+
+    /* MapMaxwellVertexAttribFormat 0x18u, 0x31u..0x34u, 0x13u, 0x05u */
+    if (MapMaxwellVertexAttribFormat(0x18u, 0u) != VK_FORMAT_R8G8_UNORM ||
+        MapMaxwellVertexAttribFormat(0x18u, 1u) != VK_FORMAT_R8G8_SNORM ||
+        MapMaxwellVertexAttribFormat(0x18u, 3u) != VK_FORMAT_R8G8_SINT ||
+        MapMaxwellVertexAttribFormat(0x18u, 4u) != VK_FORMAT_R8G8_UINT ||
+        MapMaxwellVertexAttribFormat(0x18u, 7u) != VK_FORMAT_R8G8_UNORM ||
+        MapMaxwellVertexAttribFormat(0x32u, 0u) != VK_FORMAT_R8G8_UNORM ||
+        MapMaxwellVertexAttribFormat(0x31u, 7u) != VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+        MapMaxwellVertexAttribFormat(0x31u, 2u) != VK_FORMAT_R8G8B8A8_UNORM ||
+        MapMaxwellVertexAttribFormat(0x34u, 0u) != VK_FORMAT_R8_UNORM ||
+        MapMaxwellVertexAttribFormat(0x33u, 1u) != VK_FORMAT_R8G8B8A8_SNORM ||
+        MapMaxwellVertexAttribFormat(0x13u, 2u) != VK_FORMAT_R8G8B8_UNORM ||
+        MapMaxwellVertexAttribFormat(0x05u, 7u) != VK_FORMAT_R16G16B16_SFLOAT) {
+        return 30;
+    }
+
     std::printf("HOST_CPP_TIC_FMT_SWIZZLE_OK\n");
     return 0;
 }
 """
-        cpp_src = harness_head + "\n" + tic_struct + "\n" + tic_funcs + "\n" + rt_fmt_func + "\n" + harness_tail
+        cpp_src = harness_head + "\n" + tic_struct + "\n" + tic_funcs + "\n" + rt_fmt_func + "\n" + cmp_shader_func + "\n" + vfmt_func + "\n" + harness_tail
 
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
