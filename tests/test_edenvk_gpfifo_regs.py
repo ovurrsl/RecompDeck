@@ -217,7 +217,7 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
         self.assertIn("[GPU_TRACE] pipe_exc", pipe_fn)
 
         self.assertIn("rt_tonemap_", mgpu_cpp)
-        self.assertIn("TracePostTonemapRtSample(gpu, active_rt_it->second, target_w, target_h)", rp_fn)
+        self.assertIn("TracePostTonemapRtSample(gpu, *active_rt_ptr, target_w, target_h)", rp_fn)
 
     @staticmethod
     def _find_msvc_vcvars() -> Path | None:
@@ -5474,7 +5474,7 @@ int main() {
         ensure_rt_s = mgpu_cpp.index("bool EnsureRenderTarget(")
         ensure_rt_e = mgpu_cpp.index("bool EnsureHostVisibleBuffer(", ensure_rt_s)
         ensure_rt_fn = mgpu_cpp[ensure_rt_s:ensure_rt_e]
-        self.assertIn("if (switched || bump_rt_gen)", ensure_rt_fn)
+        self.assertIn("if (!switched && !bump_rt_gen)", ensure_rt_fn)
         self.assertIn("sync_active(it->second, addrs_changed)", ensure_rt_fn)
 
         for entry_sym in (
@@ -5485,6 +5485,36 @@ int main() {
             sub_fn = mgpu_cpp[sub_s:sub_s + 500]
             self.assertIn("ClearBatchStaticTexCache(gpu)", sub_fn)
             self.assertIn("gpu->tex_rt_gen++", sub_fn)
+
+    def test_host_overhead_fastpath_source_invariants(self) -> None:
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        for sym in (
+            "struct BatchDescL1Entry",
+            "batch_desc_l1",
+            "batch_desc_arena",
+            "batch_desc_gen",
+            "rt_state_clean",
+            "active_rt_ptr",
+            "batch_bound_pipe",
+            "batch_bound_vp",
+            "batch_bound_sc",
+            "batch_bound_ib",
+            "last_pipe_key",
+            "scratch_ib_u8",
+            "scratch_ssbo_plan",
+        ):
+            self.assertIn(sym, mgpu_cpp)
+
+        ring_s = mgpu_cpp.index("void InvalidateBatchRingCaches(EdenVkMaxwellGpu *gpu) noexcept {")
+        ring_e = mgpu_cpp.index("void InvalidateAllBatchCaches(EdenVkMaxwellGpu *gpu) noexcept {", ring_s)
+        ring_fn = mgpu_cpp[ring_s:ring_e]
+        self.assertNotIn("ClearBatchShaderHashCache(gpu)", ring_fn)
+
+        ensure_rt_s = mgpu_cpp.index("bool EnsureRenderTarget(")
+        ensure_rt_e = mgpu_cpp.index("bool EnsureHostVisibleBuffer(", ensure_rt_s)
+        ensure_rt_fn = mgpu_cpp[ensure_rt_s:ensure_rt_e]
+        self.assertIn("if (gpu->rt_state_clean && gpu->has_active_rt && gpu->active_rt_ptr", ensure_rt_fn)
+        self.assertIn("if (!switched && !bump_rt_gen)", ensure_rt_fn)
 
 
 if __name__ == "__main__":
