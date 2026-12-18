@@ -1,4 +1,4 @@
-# RecompDeck Bugbot İnceleme Kuralları
+# RecompDeck Kod İnceleme Kuralları
 
 - **C99 ve Bellek Güvenliği (`native_runner/`):** Tüm C dosyaları `-std=c99 -Wall -Wextra -Werror` ile temiz derlenmelidir. 512 GiB `PROT_NONE` guest arena adreslerine `hle_guest_range_ok` doğrulaması olmadan doğrudan erişilmemelidir.
 - **ABI İzolasyonu (`libgame.so`):** Üretilen `libgame.so` asla SDL3 veya Vulkan'a bağlanmamalıdır; yalnızca `deck-recomp-runner` sistemdeki `libSDL3.so.0`, `libvulkan.so.1` ve `libpipewire-0.3.so.0` kütüphanelerini `dlopen` ile yükler.
