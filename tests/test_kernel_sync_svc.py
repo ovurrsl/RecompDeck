@@ -75,7 +75,9 @@ static inline uint64_t win_atom_load_u64(const volatile uint64_t *p) {
         uint32_t *: win_atom_load_u32, \
         volatile uint32_t *: win_atom_load_u32, \
         uint64_t *: win_atom_load_u64, \
+        const uint64_t *: win_atom_load_u64, \
         volatile uint64_t *: win_atom_load_u64, \
+        const volatile uint64_t *: win_atom_load_u64, \
         default: win_atom_load_i)((ptr)))
 
 static inline void win_atom_store_i32(volatile int32_t *p, int32_t v) {
@@ -130,6 +132,7 @@ static inline uint64_t win_atom_add_u64(volatile uint64_t *p, uint64_t v) {
 #define __ATOMIC_RELAXED 0
 #define __ATOMIC_ACQUIRE 2
 #define __ATOMIC_RELEASE 3
+#define __ATOMIC_ACQ_REL 4
 #define __ATOMIC_SEQ_CST 5
 #endif
 
@@ -808,6 +811,204 @@ int main(void) {
 }
 """
 
+C_HID_SEQLOCK_HARNESS = r"""
+#define _DEFAULT_SOURCE
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+/* Stub non-owned service families so only owned files need compiling. */
+int hle_svc_fs_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_vi_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_media_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+void hle_fs_reset_state(void) {}
+void hle_vi_reset(void) {}
+void hle_nvdrv_reset(void) {}
+
+static int check_lifo_get_npad_states(
+    uint8_t *lifo,
+    uint64_t expected_total,
+    uint64_t expected_buttons,
+    int32_t expected_lx,
+    int32_t expected_ly,
+    int32_t expected_rx,
+    int32_t expected_ry,
+    int check_latest_payload
+) {
+    uint64_t unused = __atomic_load_n((uint64_t *)(lifo + 0x00u), __ATOMIC_ACQUIRE);
+    uint64_t buf_count = __atomic_load_n((uint64_t *)(lifo + 0x08u), __ATOMIC_ACQUIRE);
+    uint64_t tail = __atomic_load_n((uint64_t *)(lifo + 0x10u), __ATOMIC_ACQUIRE);
+    uint64_t count = __atomic_load_n((uint64_t *)(lifo + 0x18u), __ATOMIC_ACQUIRE);
+
+    uint64_t exp_count = (expected_total < 17ULL) ? expected_total : 17ULL;
+    uint64_t exp_tail = (expected_total - 1ULL) % 17ULL;
+    if (unused != 0ULL || buf_count != 17ULL) return -1;
+    if (tail != exp_tail || count != exp_count) return -2;
+
+    uint64_t newer_sampling = 0ULL;
+    for (uint64_t k = 0ULL; k < count; k++) {
+        uint64_t slot = (tail + 17ULL - k) % 17ULL;
+        uint8_t *state = lifo + 0x20u + (size_t)slot * 0x30u;
+
+        /* GetNpadStates AtomicStorage<HidNpadCommonState> seqlock check */
+        uint64_t seq1 = __atomic_load_n((uint64_t *)(state + 0x00u), __ATOMIC_ACQUIRE);
+        if ((seq1 & 1ULL) != 0ULL || seq1 < 2ULL) return -3;
+
+        uint64_t sampling = 0ULL;
+        uint64_t buttons = 0ULL;
+        int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+        uint32_t attrs = 0u, reserved = 0u;
+        memcpy(&sampling, state + 0x08u, 8);
+        memcpy(&buttons, state + 0x10u, 8);
+        memcpy(&lx, state + 0x18u, 4);
+        memcpy(&ly, state + 0x1Cu, 4);
+        memcpy(&rx, state + 0x20u, 4);
+        memcpy(&ry, state + 0x24u, 4);
+        memcpy(&attrs, state + 0x28u, 4);
+        memcpy(&reserved, state + 0x2Cu, 4);
+
+        uint64_t seq2 = __atomic_load_n((uint64_t *)(state + 0x00u), __ATOMIC_ACQUIRE);
+        if (seq2 != seq1) return -4;
+
+        uint64_t exp_wraps = (expected_total - 1ULL - k) / 17ULL + 1ULL;
+        if (seq1 != exp_wraps * 2ULL) return -5;
+        if (sampling != expected_total - k) return -6;
+        if (k > 0ULL && (newer_sampling - sampling) != 1ULL) return -7;
+        if (attrs != 1u || reserved != 0u) return -8;
+
+        if (check_latest_payload && k == 0ULL) {
+            if (buttons != expected_buttons ||
+                lx != expected_lx || ly != expected_ly ||
+                rx != expected_rx || ry != expected_ry) {
+                return -9;
+            }
+        }
+        newer_sampling = sampling;
+    }
+    return 0;
+}
+
+static int check_all_npad_lifos(
+    uint8_t *hid_base,
+    uint64_t expected_total,
+    uint64_t expected_buttons,
+    int32_t expected_lx,
+    int32_t expected_ly,
+    int32_t expected_rx,
+    int32_t expected_ry,
+    int check_latest_payload
+) {
+    uint8_t *npad0 = hid_base + 0x9A00u;
+    uint8_t *npad8 = hid_base + 0x9A00u + 8u * 0x5000u;
+    if (check_lifo_get_npad_states(npad0 + 0x028u, expected_total, expected_buttons,
+                                   expected_lx, expected_ly, expected_rx, expected_ry,
+                                   check_latest_payload) != 0) {
+        return -10;
+    }
+    if (check_lifo_get_npad_states(npad0 + 0x6C8u, expected_total, expected_buttons,
+                                   expected_lx, expected_ly, expected_rx, expected_ry,
+                                   check_latest_payload) != 0) {
+        return -11;
+    }
+    if (check_lifo_get_npad_states(npad8 + 0x378u, expected_total, expected_buttons,
+                                   expected_lx, expected_ly, expected_rx, expected_ry,
+                                   check_latest_payload) != 0) {
+        return -12;
+    }
+    return 0;
+}
+
+typedef struct {
+    uint64_t start_id;
+    uint32_t iters;
+} HidWriterArgs;
+
+static void *hid_writer_worker(void *p) {
+    const HidWriterArgs *a = (const HidWriterArgs *)p;
+    for (uint32_t i = 0u; i < a->iters; i++) {
+        uint64_t btn = a->start_id | (uint64_t)i;
+        int32_t s = (int32_t)(i + 1u);
+        hle_hid_write_buttons(btn, s, -s, s * 2, -s * 2);
+    }
+    return NULL;
+}
+
+int main(void) {
+    uint64_t arena_sz = HLE_GUEST_STACK_BASE + HLE_GUEST_STACK_REGION_SIZE + 0x10000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+    if (mprotect(arena + HLE_GUEST_STACK_BASE, (size_t)HLE_GUEST_STACK_REGION_SIZE,
+                 PROT_READ | PROT_WRITE) != 0) return 2;
+
+    hle_kernel_init(arena, arena_sz);
+
+    /* 1. Initial 20 sequential writes on fallback/pre-map SHM (odd/even + 17-slot wraparound) */
+    for (uint64_t i = 1ULL; i <= 20ULL; i++) {
+        uint64_t btn = (1ULL << (i % 16ULL)) | i;
+        int32_t lx = (int32_t)(i * 100ULL);
+        int32_t ly = -(int32_t)(i * 50ULL);
+        int32_t rx = (int32_t)(i * 25ULL);
+        int32_t ry = -(int32_t)(i * 10ULL);
+        hle_hid_write_buttons(btn, lx, ly, rx, ry);
+        uint8_t *shm = hle_get_hid_shared_mem();
+        if (check_all_npad_lifos(shm, i, btn, lx, ly, rx, ry, 1) != 0) {
+            return (int)(10ULL + i);
+        }
+    }
+
+    /* 2. hle_kernel_init resets s_sampling cleanly; MapSharedMemory writes even seq=2 on first sample */
+    hle_kernel_init(arena, arena_sz);
+    uint64_t hid_va = 0x15000000ULL;
+    uint64_t r[8];
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_HANDLE_HID_SHM; r[1] = hid_va; r[2] = HLE_HID_SHMEM_SIZE; r[3] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_SHARED_MEMORY, r) != 0ULL) return 40;
+    if (check_all_npad_lifos(arena + hid_va, 1ULL, 0ULL, 0, 0, 0, 0, 1) != 0) return 41;
+
+    /* 3. 20 additional writes into mapped HID SHM verifying wraparound across samples 2..21 */
+    for (uint64_t i = 2ULL; i <= 21ULL; i++) {
+        uint64_t btn = (0xA000ULL | i);
+        int32_t lx = (int32_t)i;
+        int32_t ly = -(int32_t)i;
+        int32_t rx = (int32_t)(i * 3ULL);
+        int32_t ry = -(int32_t)(i * 5ULL);
+        hle_hid_write_buttons(btn, lx, ly, rx, ry);
+        if (check_all_npad_lifos(arena + hid_va, i, btn, lx, ly, rx, ry, 1) != 0) {
+            return (int)(50ULL + i);
+        }
+    }
+
+    /* 4. Concurrent writers preserve monotonic +1 sampling_number and even seqlock across 17 slots */
+    HidWriterArgs wa = { 0x10000ULL, 100u };
+    HidWriterArgs wb = { 0x20000ULL, 100u };
+    pthread_t ta, tb;
+    if (pthread_create(&ta, NULL, hid_writer_worker, &wa) != 0) return 80;
+    if (pthread_create(&tb, NULL, hid_writer_worker, &wb) != 0) return 81;
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+    if (check_all_npad_lifos(arena + hid_va, 221ULL, 0ULL, 0, 0, 0, 0, 0) != 0) return 82;
+
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_HANDLE_HID_SHM; r[1] = hid_va; r[2] = HLE_HID_SHMEM_SIZE;
+    if (hle_svc_dispatch(HLE_SVC_UNMAP_SHARED_MEMORY, r) != 0ULL) return 83;
+
+    munmap(arena, (size_t)arena_sz);
+    printf("HID_SEQLOCK_OK\n");
+    return 0;
+}
+"""
+
 
 def _find_msvc_vcvars():
     candidates = [
@@ -876,6 +1077,10 @@ class TestKernelSyncAndSvc(unittest.TestCase):
     def test_process_wide_key_and_worker_tls_isolation_unit(self):
         out = self._compile_and_run_c_harness(C_SYNC_TLS_HARNESS)
         self.assertIn("SYNC_TLS_OK", out)
+
+    def test_hid_atomic_storage_seqlock_and_wraparound_unit(self):
+        out = self._compile_and_run_c_harness(C_HID_SEQLOCK_HARNESS)
+        self.assertIn("HID_SEQLOCK_OK", out)
 
 
 if __name__ == "__main__":

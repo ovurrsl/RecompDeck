@@ -77,7 +77,11 @@ typedef struct HleWaiterNode {
 
 static uint8_t *g_hle_guest_base = NULL;
 static uint64_t g_hle_arena_size = 0;
-static uint8_t g_hid_shmem_fallback[HLE_HID_SHMEM_SIZE];
+static union {
+    uint64_t align;
+    uint8_t bytes[HLE_HID_SHMEM_SIZE];
+} g_hid_shmem_fallback_buf;
+#define g_hid_shmem_fallback (g_hid_shmem_fallback_buf.bytes)
 static uint64_t g_heap_size = 0;
 static uint64_t g_program_id = 0x0100000000001000ULL;
 static uint32_t g_next_thread_handle = 0x2001u;
@@ -109,10 +113,13 @@ typedef struct {
 static HleMappedAlias g_mapped_aliases[HLE_MAX_MAPPED_ALIASES];
 
 static pthread_once_t g_sync_once = PTHREAD_ONCE_INIT;
-/* Lock ordering invariant: never acquire g_sched_mtx while holding g_arb_mtx or vice versa. */
+/* Lock ordering invariant: never acquire g_sched_mtx while holding g_arb_mtx or vice versa;
+   never acquire g_mem_mtx, g_sched_mtx, or g_arb_mtx while holding g_hid_write_mtx. */
 static pthread_mutex_t g_sched_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_arb_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_ipc_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_hid_write_mtx = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_hid_sampling = 0ULL;
 static pthread_cond_t g_wait_cv;
 static pthread_cond_t g_arb_cv;
 static pthread_cond_t g_vsync_cv;
@@ -318,7 +325,6 @@ void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     memset(g_mapped_aliases, 0, sizeof(g_mapped_aliases));
     memset(g_tmems, 0, sizeof(g_tmems));
     g_main_sync_cancelled = 0;
-    memset(g_hid_shmem_fallback, 0, sizeof(g_hid_shmem_fallback));
     memset(g_events, 0, sizeof(g_events));
     hle_event_register_locked(HLE_HANDLE_OE_EVENT, 1);
     hle_event_register_locked(HLE_HANDLE_OE_SUSPEND_EVENT, 0);
@@ -344,6 +350,12 @@ void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     const char *trace_env = getenv("RECOMPDECK_IPC_TRACE");
     g_ipc_trace = (trace_env && trace_env[0] != '\0' && strcmp(trace_env, "0") != 0) ? 1 : 0;
     pthread_mutex_unlock(&g_ipc_mtx);
+
+    /* Keep g_hid_write_mtx unnested from g_mem_mtx/g_sched_mtx/g_arb_mtx/g_ipc_mtx. */
+    pthread_mutex_lock(&g_hid_write_mtx);
+    g_hid_sampling = 0ULL;
+    memset(g_hid_shmem_fallback, 0, sizeof(g_hid_shmem_fallback));
+    pthread_mutex_unlock(&g_hid_write_mtx);
 }
 
 uint64_t hle_get_current_tls_va(void) {
@@ -439,8 +451,15 @@ static void hle_hid_write_lifo(
     uint32_t attributes = HLE_HID_ATTR_IS_CONNECTED;
     uint32_t reserved = 0u;
     uint8_t *state = lifo + HLE_HID_LIFO_HEADER_SIZE + slot * (size_t)HLE_HID_NPAD_STATE_SIZE;
+    uint64_t *seq_word = (uint64_t *)(state + 0x00u);
+    uint64_t prev_seq = __atomic_load_n(seq_word, __ATOMIC_RELAXED);
+    uint64_t odd_seq = (prev_seq & ~1ULL) + 1ULL;
 
-    /* HidNpadCommonState starts at +0x08 after AtomicStorage sampling_number. */
+    /* AtomicStorage<HidNpadCommonState> seqlock: bit 0 is 1 while writing, 0 when committed. */
+    __atomic_store_n(seq_word, odd_seq, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_ACQ_REL);
+
+    /* HidNpadCommonState starts at +0x08 after AtomicStorage seqlock counter. */
     memcpy(state + 0x08u, &sampling, 8);
     memcpy(state + 0x10u, &buttons, 8);
     memcpy(state + 0x18u, &lx, 4);
@@ -449,24 +468,25 @@ static void hle_hid_write_lifo(
     memcpy(state + 0x24u, &ry, 4);
     memcpy(state + 0x28u, &attributes, 4);
     memcpy(state + 0x2Cu, &reserved, 4);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    memcpy(state + 0x00u, &sampling, 8);
 
-    /* HidCommonLifoHeader: unused, buffer_count, tail, count. */
-    memcpy(lifo + 0x00u, &unused, 8);
-    memcpy(lifo + 0x08u, &buf_count, 8);
-    memcpy(lifo + 0x10u, &tail, 8);
-    memcpy(lifo + 0x18u, &count, 8);
+    __atomic_store_n(seq_word, odd_seq + 1ULL, __ATOMIC_RELEASE);
+
+    /* HidCommonLifoHeader: unused, buffer_count, tail, count published after slot commit. */
+    __atomic_store_n((uint64_t *)(lifo + 0x00u), unused, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t *)(lifo + 0x08u), buf_count, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t *)(lifo + 0x10u), tail, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t *)(lifo + 0x18u), count, __ATOMIC_RELEASE);
 }
 
 void hle_hid_write_buttons(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
-    static uint64_t s_sampling = 0;
+    /* Resolve SHM before taking g_hid_write_mtx so g_mem_mtx is never nested inside it. */
     uint8_t *shmem = hle_hid_shmem_ptr();
+    pthread_mutex_lock(&g_hid_write_mtx);
     uint8_t *npad0 = shmem + HLE_HID_NPAD_OFF;
     uint8_t *npad8 = shmem + HLE_HID_NPAD_OFF + (size_t)HLE_HID_NPAD_HANDHELD_IDX * (size_t)HLE_HID_NPAD_ENTRY_SIZE;
     uint32_t style0 = HLE_HID_STYLE_FULLKEY;
     uint32_t style8 = HLE_HID_STYLE_HANDHELD;
-    uint64_t sampling = __atomic_add_fetch(&s_sampling, 1ULL, __ATOMIC_RELAXED);
+    uint64_t sampling = ++g_hid_sampling;
     size_t slot = (size_t)((sampling - 1ULL) % (uint64_t)HLE_HID_LIFO_COUNT);
 
     memcpy(npad0 + HLE_HID_NPAD_STYLE_OFF, &style0, sizeof(style0));
@@ -475,6 +495,7 @@ void hle_hid_write_buttons(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx,
 
     memcpy(npad8 + HLE_HID_NPAD_STYLE_OFF, &style8, sizeof(style8));
     hle_hid_write_lifo(npad8 + HLE_HID_NPAD_HANDHELD_LIFO, sampling, slot, buttons, lx, ly, rx, ry);
+    pthread_mutex_unlock(&g_hid_write_mtx);
 }
 
 uint32_t hle_service_lookup(const char *name) {
