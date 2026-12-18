@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from gpu_support import requires_gpu
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -13,6 +14,7 @@ RUNNER_DIR = REPO_ROOT / "native_runner"
 
 class TestDeckHwAndVkProbes(unittest.TestCase):
     @unittest.skipIf(sys.platform == "win32", "Linux/SteamOS runtime probe only")
+    @requires_gpu
     def test_vulkan_pipewire_and_hid_shmem_probes(self):
         cc = shutil.which("gcc") or shutil.which("cc")
         if not cc:
@@ -179,6 +181,7 @@ int main(void) {
             self.assertIn("disp=1", out)
 
     @unittest.skipIf(sys.platform == "win32", "Linux/SteamOS runtime probe only")
+    @requires_gpu
     def test_vma_sirit_radv_compute_selftest(self):
         runner = RUNNER_DIR / "deck-recomp-runner"
         if not runner.is_file():
@@ -194,6 +197,7 @@ int main(void) {
         self.assertIn("VMA_SIRIT_COMPUTE_OK", combined)
 
     @unittest.skipIf(sys.platform == "win32", "Linux/SteamOS runtime probe only")
+    @requires_gpu
     def test_maxwell_shader_recompiler_radv_selftest(self):
         runner = RUNNER_DIR / "deck-recomp-runner"
         if not runner.is_file():
@@ -209,6 +213,7 @@ int main(void) {
         self.assertIn("MAXWELL_SPIRV_RADV_OK", combined)
 
     @unittest.skipIf(sys.platform == "win32", "Linux/SteamOS runtime probe only")
+    @requires_gpu
     def test_maxwell_graphics_draw_radv_selftest(self):
         runner = RUNNER_DIR / "deck-recomp-runner"
         if not runner.is_file():
@@ -239,6 +244,7 @@ int main(void) {
         self.assertIn("MINIAUDIO_DECK_OK", combined)
 
     @unittest.skipIf(sys.platform == "win32", "Linux/SteamOS runtime probe only")
+    @requires_gpu
     def test_maxwell_3d_depth_ubo_indexed_selftest(self):
         runner = RUNNER_DIR / "deck-recomp-runner"
         if not runner.is_file():
@@ -254,6 +260,7 @@ int main(void) {
         self.assertIn("MAXWELL_3D_DEPTH_UBO_OK", combined)
 
     @unittest.skipIf(sys.platform == "win32", "Linux/SteamOS runtime probe only")
+    @requires_gpu
     def test_maxwell_texture_blend_cull_selftest(self):
         runner = RUNNER_DIR / "deck-recomp-runner"
         if not runner.is_file():

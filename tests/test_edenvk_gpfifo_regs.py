@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from gpu_support import requires_gpu
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -711,6 +712,7 @@ int main(void) {
             subprocess.check_call([str(bin_path)])
 
     @unittest.skipIf(sys.platform == "win32", "Linux/SteamOS Vulkan RADV runtime test only")
+    @requires_gpu
     def test_gpfifo_gmmu_mme_streams_tic_scissor_on_radv(self) -> None:
         cxx = shutil.which("g++") or shutil.which("c++")
         if not cxx:
@@ -1340,6 +1342,8 @@ int main() {
                 out = subprocess.check_output([str(bin_path)], text=True)
                 self.assertIn("HOST_CPP_TIC_FMT_SWIZZLE_OK", out)
 
+    @requires_gpu
+
     def test_r8_blocklinear_swizzle_blend_sampler_binding_on_gpu(self) -> None:
         if sys.platform == "win32":
             import importlib.util
@@ -1717,6 +1721,8 @@ int main() {
             subprocess.check_call(cmd)
             out = subprocess.check_output([str(bin_path)], text=True)
             self.assertIn("R8_BL_SWIZZLE_BLEND_SAMPLER_OK", out)
+
+    @requires_gpu
 
     def test_depth_only_rt_and_sequential_mrt_clear_on_gpu(self) -> None:
         if sys.platform == "win32":
@@ -2134,6 +2140,8 @@ int main() {
             out = subprocess.check_output([str(bin_path)], text=True)
             self.assertIn("DEPTH_ONLY_AND_MRT_CLEAR_OK", out)
 
+    @requires_gpu
+
     def test_shadow_ram_control_restores_vso_on_gpu(self) -> None:
         if sys.platform == "win32":
             import importlib.util
@@ -2453,6 +2461,8 @@ int main() {
             subprocess.check_call(cmd)
             out = subprocess.check_output([str(bin_path)], text=True)
             self.assertIn("SHADOW_RAM_CONTROL_VSO_OK", out)
+
+    @requires_gpu
 
     def test_zeta_enable_vs_line_width_smooth_on_gpu(self) -> None:
         if sys.platform == "win32":
@@ -2782,6 +2792,8 @@ int main() {
             out = subprocess.check_output([str(bin_path)], text=True)
             self.assertIn("ZETA_ENABLE_VS_LINE_WIDTH_OK", out)
 
+    @requires_gpu
+
     def test_compute_qmd_upload_preserves_tex_cache(self) -> None:
         if sys.platform == "win32":
             import importlib.util
@@ -2982,6 +2994,8 @@ int main() {
                 subprocess.check_call([cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", str(cpp_path), "-o", str(bin_path)])
                 out = subprocess.check_output([str(bin_path)], text=True)
             self.assertIn("WC_OPT_AND_3D_TRACE_OK", out)
+
+    @requires_gpu
 
     def test_b1c0_compute_dispatch_ssbo_on_gpu(self) -> None:
         if sys.platform == "win32":
@@ -3238,6 +3252,8 @@ int main() {
             env["RECOMPDECK_ENABLE_COMPUTE"] = "1"
             out = subprocess.check_output([str(bin_path)], text=True, env=env)
             self.assertIn("B1C0_COMPUTE_DISPATCH_SSBO_OK", out)
+
+    @requires_gpu
 
     def test_z16_sparse_mrt_cube_and_depth_disambig(self) -> None:
         if sys.platform == "win32":

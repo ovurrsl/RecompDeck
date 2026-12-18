@@ -5,6 +5,7 @@ import re
 import sys
 import tempfile
 import unittest
+from gpu_support import requires_gpu
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -682,6 +683,7 @@ int _start(void) {
         self.assertEqual(self._run_aarch64_nro(src), 77)
 
     @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck E2E only")
+    @requires_gpu
     def test_guest_nro_nvdrv_maxwell_draw_e2e(self):
         src = r"""
 typedef unsigned char u8;
@@ -834,6 +836,7 @@ int _start(void) {
         self.assertEqual(self._run_aarch64_nro(src), 82)
 
     @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck E2E only")
+    @requires_gpu
     def test_guest_nro_nvdrv_3d_depth_ubo_indexed_e2e(self):
         src = r"""
 typedef unsigned char u8;
@@ -1011,6 +1014,7 @@ int _start(void) {
         self.assertEqual(self._run_aarch64_nro(src), 91)
 
     @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck E2E only")
+    @requires_gpu
     def test_guest_nro_nvdrv_texture_blend_cull_e2e(self):
         src = r"""
 typedef unsigned char u8;
