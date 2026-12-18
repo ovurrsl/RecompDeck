@@ -2173,9 +2173,158 @@ int hle_svc_fs_dispatch(HleCmifCtx *ctx) {
                 *ctx->out_result = FS_RESULT_OK;
                 return 1;
             }
-            case 202u: /* OpenDataStorageByDataId */
-                *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+            case 202u: { /* OpenDataStorageByDataId(u32 storage_id @ +16, u64 data_id @ +24) */
+                if (!ctx->tls_buf || ctx->off + 32u > ctx->tls_len) {
+                    *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+                    return 1;
+                }
+                uint64_t data_id = 0ULL;
+                memcpy(&data_id, ctx->tls_buf + ctx->off + 24u, 8);
+
+                uint64_t base_id = 0x0100000000002000ULL;
+                const char *env_base = getenv("RECOMPDECK_DLC_BASE_ID");
+                if (env_base && env_base[0] != '\0') {
+                    errno = 0;
+                    char *end = NULL;
+                    unsigned long long v = strtoull(env_base, &end, 0);
+                    if (errno == 0 && end != env_base && *end == '\0' && v != 0ULL) {
+                        base_id = (uint64_t)v;
+                    }
+                } else {
+                    const char *env_tid = getenv("RECOMPDECK_TITLE_ID");
+                    if (env_tid && env_tid[0] != '\0') {
+                        errno = 0;
+                        char *end = NULL;
+                        unsigned long long tid = strtoull(env_tid, &end, 16);
+                        if (errno == 0 && end != env_tid && *end == '\0' && tid != 0ULL) {
+                            base_id = ((uint64_t)tid & ~0xFFFULL) + 0x1000ULL;
+                        }
+                    }
+                }
+                if (data_id < base_id || (data_id - base_id) > 0xFFFFULL) {
+                    *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+                    return 1;
+                }
+                uint64_t idx = data_id - base_id;
+
+                char dlc_dir[FS_MAX_PATH];
+                const char *env_dlc = getenv("RECOMPDECK_DLC_DIR");
+                if (env_dlc && env_dlc[0] != '\0') {
+                    int dn = snprintf(dlc_dir, sizeof(dlc_dir), "%s", env_dlc);
+                    if (dn <= 0 || (size_t)dn >= sizeof(dlc_dir)) {
+                        *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+                        return 1;
+                    }
+                } else {
+                    const char *env_data = getenv("RECOMPDECK_DATA_DIR");
+                    if (!env_data || env_data[0] == '\0') {
+                        *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+                        return 1;
+                    }
+                    int dn = snprintf(dlc_dir, sizeof(dlc_dir), "%s/dlc", env_data);
+                    if (dn <= 0 || (size_t)dn >= sizeof(dlc_dir)) {
+                        *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+                        return 1;
+                    }
+                }
+
+                char candidates[4][FS_MAX_PATH];
+                int n_cand = 0;
+                snprintf(candidates[n_cand++], FS_MAX_PATH, "%s/%llu.bin", dlc_dir, (unsigned long long)idx);
+                snprintf(candidates[n_cand++], FS_MAX_PATH, "%s/%llu/romfs.bin", dlc_dir, (unsigned long long)idx);
+                snprintf(candidates[n_cand++], FS_MAX_PATH, "%s/0x%llx.bin", dlc_dir, (unsigned long long)idx);
+                snprintf(candidates[n_cand++], FS_MAX_PATH, "%s/0x%llx/romfs.bin", dlc_dir, (unsigned long long)idx);
+
+                int dfd = -1;
+                for (int ci = 0; ci < n_cand && dfd < 0; ci++) {
+                    int tmp_fd = open(candidates[ci], O_RDONLY | O_CLOEXEC | O_BINARY);
+                    if (tmp_fd >= 0) {
+                        struct stat dst;
+                        if (fstat(tmp_fd, &dst) == 0 && S_ISREG(dst.st_mode)) {
+                            dfd = tmp_fd;
+                        } else {
+                            close(tmp_fd);
+                        }
+                    }
+                }
+                if (dfd < 0) {
+                    const char *env_tid = getenv("RECOMPDECK_TITLE_ID");
+                    if (env_tid && env_tid[0] != '\0' &&
+                        strchr(env_tid, '/') == NULL && strchr(env_tid, '\\') == NULL &&
+                        strstr(env_tid, "..") == NULL) {
+                        char tcand[2][FS_MAX_PATH];
+                        snprintf(tcand[0], FS_MAX_PATH, "%s/%s_dlc_%llu/romfs.bin",
+                                 dlc_dir, env_tid, (unsigned long long)idx);
+                        snprintf(tcand[1], FS_MAX_PATH, "%s/%s_dlc_%llu.bin",
+                                 dlc_dir, env_tid, (unsigned long long)idx);
+                        for (int ci = 0; ci < 2 && dfd < 0; ci++) {
+                            int tmp_fd = open(tcand[ci], O_RDONLY | O_CLOEXEC | O_BINARY);
+                            if (tmp_fd >= 0) {
+                                struct stat dst;
+                                if (fstat(tmp_fd, &dst) == 0 && S_ISREG(dst.st_mode)) {
+                                    dfd = tmp_fd;
+                                } else {
+                                    close(tmp_fd);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (dfd < 0) {
+                    DIR *dd = opendir(dlc_dir);
+                    if (dd) {
+                        char dec_suf[32], hex_suf[32];
+                        snprintf(dec_suf, sizeof(dec_suf), "_dlc_%llu", (unsigned long long)idx);
+                        snprintf(hex_suf, sizeof(hex_suf), "_dlc_0x%llx", (unsigned long long)idx);
+                        size_t dec_len = strlen(dec_suf), hex_len = strlen(hex_suf);
+                        struct dirent *ent = NULL;
+                        uint32_t scanned = 0u;
+                        while ((ent = readdir(dd)) != NULL && scanned < 4096u && dfd < 0) {
+                            scanned++;
+                            if (ent->d_name[0] == '.' || strchr(ent->d_name, '/') != NULL ||
+                                strstr(ent->d_name, "..") != NULL) {
+                                continue;
+                            }
+                            size_t elen = strlen(ent->d_name);
+                            int match = (elen > dec_len && strcmp(ent->d_name + elen - dec_len, dec_suf) == 0) ||
+                                        (elen > hex_len && strcmp(ent->d_name + elen - hex_len, hex_suf) == 0);
+                            if (!match) continue;
+                            char pbuf[FS_MAX_PATH];
+                            int pn = snprintf(pbuf, sizeof(pbuf), "%s/%s/romfs.bin", dlc_dir, ent->d_name);
+                            if (pn > 0 && (size_t)pn < sizeof(pbuf)) {
+                                int tmp_fd = open(pbuf, O_RDONLY | O_CLOEXEC | O_BINARY);
+                                if (tmp_fd >= 0) {
+                                    struct stat dst;
+                                    if (fstat(tmp_fd, &dst) == 0 && S_ISREG(dst.st_mode)) {
+                                        dfd = tmp_fd;
+                                    } else {
+                                        close(tmp_fd);
+                                    }
+                                }
+                            }
+                        }
+                        closedir(dd);
+                    }
+                }
+                if (dfd < 0) {
+                    *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+                    return 1;
+                }
+                pthread_mutex_lock(&g_fs_mtx);
+                FsHandleSlot *s = fs_alloc_slot_locked(FS_OBJ_STORAGE_PATCH);
+                if (!s) {
+                    pthread_mutex_unlock(&g_fs_mtx);
+                    close(dfd);
+                    *ctx->out_result = FS_RESULT_TARGET_LOCKED;
+                    return 1;
+                }
+                s->fd = dfd;
+                s->read_only = 1;
+                *ctx->out_handle = s->handle;
+                pthread_mutex_unlock(&g_fs_mtx);
+                *ctx->out_result = FS_RESULT_OK;
                 return 1;
+            }
             case 203u: { /* OpenPatchDataStorageByCurrentProcess */
                 const char *patch_env = getenv("RECOMPDECK_PATCH_ROMFS_DIR");
                 if (!patch_env || patch_env[0] == '\0') {
