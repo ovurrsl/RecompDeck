@@ -621,6 +621,7 @@ struct EdenVkMaxwellGpu {
         uint32_t logged_rp_exec_draw = 0;
         uint32_t logged_pipe_fail = 0;
         uint32_t logged_presents = 0;
+        uint32_t logged_stage_writes = 0u;
     } trace{};
 };
 
@@ -4162,14 +4163,30 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         const uint32_t field = (method - 0x0800u) & 0xFu;
         if (slot < gpu->stages.size()) {
             if (field == 0u) {
-                gpu->stages[slot].enabled = (value & 1u) != 0u;
+                gpu->stages[slot].enabled = (slot == 1u) ? true : ((value & 1u) != 0u);
                 const uint32_t raw_type = (value >> 4) & 0xFu;
                 gpu->stages[slot].type = (raw_type != 0u || slot == 0u) ? raw_type : slot;
             } else {
                 gpu->stages[slot].offset = value;
+                if (slot == 1u) {
+                    gpu->stages[1].enabled = true;
+                    gpu->stages[1].type = 1u;
+                }
             }
             if (GpuTraceEnabled()) {
                 gpu->trace.shader_stage_sets++;
+                if (gpu->trace.logged_stage_writes < 16u) {
+                    gpu->trace.logged_stage_writes++;
+                    std::fprintf(
+                        stderr,
+                        "[GPU_TRACE] stg#%u m=0x%x slot=%u field=%u val=0x%08x\n",
+                        gpu->trace.logged_stage_writes,
+                        method,
+                        slot,
+                        field,
+                        value
+                    );
+                }
             }
         }
         return 0;
@@ -4478,8 +4495,8 @@ uint32_t MmeAlu(uint32_t op, uint32_t a, uint32_t b) noexcept {
     case 8u: return a ^ b;
     case 9u: return a | b;
     case 10u: return a & b;
-    case 11u: return ~(a & b);
-    case 12u: return ~(a | b);
+    case 11u: return a & ~b;   /* AndNot */
+    case 12u: return ~(a & b); /* Nand */
     default: return a;
     }
 }
@@ -6076,6 +6093,22 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
         gpu->trace.present_calls++;
         gpu->trace.last_present_buf_va = buf_gpu_va;
     }
+    uint64_t dbg_buf_cpu = 0ULL;
+    uint64_t dbg_rt_cpu = 0ULL;
+    int dbg_hit = 0;
+    int dbg_init = 0;
+    auto capture_present_dbg = [&]() {
+        if (GpuTraceEnabled() && gpu->trace.logged_presents < 5u) {
+            dbg_buf_cpu = 0ULL;
+            dbg_rt_cpu = 0ULL;
+            (void)ResolveGpuVa(gpu, buf_gpu_va, 1ULL, dbg_buf_cpu);
+            (void)ResolveGpuVa(gpu, gpu->rt_addr, 1ULL, dbg_rt_cpu);
+            CachedRenderTarget *dbg_rt =
+                (buf_gpu_va != 0ULL) ? FindCachedRtByGpuVa(gpu, buf_gpu_va) : nullptr;
+            dbg_hit = (dbg_rt != nullptr) ? 1 : 0;
+            dbg_init = (dbg_rt && dbg_rt->initialized) ? 1 : 0;
+        }
+    };
     auto finish_present = [&](const char *branch, int rc) -> int {
         if (GpuTraceEnabled()) {
             if (gpu->trace.logged_presents < 5u) {
@@ -6083,7 +6116,8 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
                 std::fprintf(
                     stderr,
                     "[GPU_TRACE] present#%llu buf_va=0x%llx dim=%ux%u stride=%u fmt=0x%x branch=%s "
-                    "rt_cache=%zu va_map=%zu last_rt=0x%llx rt_addr=0x%llx rc=%d\n",
+                    "rt_cache=%zu va_map=%zu last_rt=0x%llx rt_addr=0x%llx "
+                    "buf_cpu=0x%llx rt_cpu=0x%llx hit=%d init=%d rc=%d\n",
                     static_cast<unsigned long long>(gpu->trace.present_calls),
                     static_cast<unsigned long long>(buf_gpu_va),
                     width,
@@ -6095,6 +6129,10 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
                     gpu->rt_va_to_cache_key.size(),
                     static_cast<unsigned long long>(gpu->last_rendered_rt_addr),
                     static_cast<unsigned long long>(gpu->rt_addr),
+                    static_cast<unsigned long long>(dbg_buf_cpu),
+                    static_cast<unsigned long long>(dbg_rt_cpu),
+                    dbg_hit,
+                    dbg_init,
                     rc
                 );
             }
@@ -6107,9 +6145,11 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
 
     if (gpu->clear_color_pending || gpu->clear_depth_pending) {
         if (ExecuteRenderPass(gpu, false, false) != 0) {
+            capture_present_dbg();
             return finish_present("clear_err", -1);
         }
     }
+    capture_present_dbg();
     if (buf_gpu_va != 0ULL) {
         CachedRenderTarget *rt = FindCachedRtByGpuVa(gpu, buf_gpu_va);
         if (rt && rt->initialized) {
@@ -6388,7 +6428,7 @@ extern "C" int edenvk_run_maxwell_draw_selftest(EdenVkContext *vk_ctx) {
         pb_imm(0x0674u, 0x3Fu),
         pb_imm(0x035Fu, 0u),
         pb_inc(0x0582u, 2u), 0u, 0u,
-        pb_inc(0x0810u, 2u), 0x11u, 0x0000u,
+        pb_inc(0x0810u, 2u), 0x10u, 0x0000u,
         pb_inc(0x0850u, 2u), 0x51u, 0x1000u,
         pb_inc(0x0700u, 4u), (1u << 12) | 32u, 0u, 0x2000u, 0u,
         pb_inc(0x07C0u, 2u), 0u, static_cast<uint32_t>(0x2000u + sizeof(verts) - 1u),
