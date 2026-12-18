@@ -2,6 +2,12 @@
 #include "hle_services.h"
 #include <string.h>
 
+static int g_oe_preselected_popped = 0;
+
+void hle_svc_am_reset(void) {
+    __atomic_store_n(&g_oe_preselected_popped, 0, __ATOMIC_RELEASE);
+}
+
 static const HleIpcBuf *am_first_out_buf(const HleCmifCtx *ctx) {
     for (uint32_t i = 0u; i < ctx->nb; i++) {
         if (ctx->b_bufs[i].addr != 0ULL && ctx->b_bufs[i].size > 0ULL) {
@@ -24,6 +30,7 @@ int hle_svc_am_dispatch(HleCmifCtx *ctx) {
 
     if (handle == HLE_HANDLE_OE) {
         if (cmd_id == 0u || cmd_id == 10u || cmd_id == 350u) {
+            __atomic_store_n(&g_oe_preselected_popped, 0, __ATOMIC_RELEASE);
             *ctx->out_handle = HLE_HANDLE_OE_APP_PROXY;
         }
         return 1;
@@ -159,10 +166,11 @@ int hle_svc_am_dispatch(HleCmifCtx *ctx) {
             if (ctx->off + 20u <= ctx->raw_end && ctx->off + 20u <= ctx->tls_len) {
                 memcpy(&kind, ctx->tls_buf + ctx->off + 16u, 4);
             }
-            if (kind == 1u) {
+            if (kind == 2u &&
+                __atomic_exchange_n(&g_oe_preselected_popped, 1, __ATOMIC_ACQ_REL) == 0) {
                 *ctx->out_handle = HLE_HANDLE_OE_STORAGE;
             } else {
-                *ctx->out_result = 0x680u;
+                *ctx->out_result = 0x480u;
             }
         } else if (cmd_id == 20u) {
             uint64_t req = 0ULL;

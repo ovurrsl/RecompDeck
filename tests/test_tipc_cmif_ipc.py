@@ -31,6 +31,19 @@ HLE_SRCS = [
 ]
 
 
+def _find_windows_zig() -> Path | None:
+    env_zig = os.environ.get("RECOMPDECK_ZIG_BIN", "").strip()
+    if env_zig and Path(env_zig).is_file():
+        return Path(env_zig)
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        cand = Path(local_app) / "RecompDeck-tools" / "zig" / "zig.exe"
+        if cand.is_file():
+            return cand
+    which = shutil.which("zig")
+    return Path(which) if which else None
+
+
 class TestTipcAndCmifDomainIpc(unittest.TestCase):
     @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck runtime test only")
     def test_tipc_and_cmif_control_domain_unit(self):
@@ -589,7 +602,7 @@ int main(void) {
     if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u32(tls + 48) != 1u) return 21;
 
     prep_domain(tls, sizeof(tls), appf_obj, 1u);
-    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u64(tls + 40) != 0x680ULL) return 22;
+    if (hle_ipc_handle_cmif(oe_h, tls, sizeof(tls)) != 0 || read_u64(tls + 40) != 0x480ULL) return 22;
 
     /* 6. apm, time:u, set, lm, and hid_shm copy handle */
     prep_cmif(tls, sizeof(tls), 0u);
@@ -678,6 +691,305 @@ int main(void) {
             subprocess.check_call(cmd)
             out = subprocess.check_output([str(bin_file)], text=True).strip()
             self.assertIn("OE_EARLY_BOOT_SERVICES_OK", out)
+
+    def test_oe_pop_launch_parameter_unit(self):
+        if sys.platform == "win32":
+            zig = _find_windows_zig()
+            if not zig:
+                self.skipTest("zig.exe not available on Windows")
+        else:
+            cc = shutil.which("gcc") or shutil.which("cc")
+            if not cc:
+                self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+int hle_svc_fs_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_sys_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_vi_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_media_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+void hle_fs_reset_state(void) {}
+void hle_vi_reset(void) {}
+void hle_nvdrv_reset(void) {}
+
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+static uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; memcpy(&v, p, 8); return v; }
+static int64_t get_i64(const uint8_t *p) { int64_t v = 0; memcpy(&v, p, 8); return v; }
+
+static void encode_b(uint8_t *d, uint64_t addr, uint64_t size) {
+    uint32_t d0 = (uint32_t)(size & 0xFFFFFFFFu);
+    uint32_t d1 = (uint32_t)(addr & 0xFFFFFFFFu);
+    uint32_t d2 = (uint32_t)((((addr >> 32) & 0xFu) << 28) |
+                             (((size >> 32) & 0xFu) << 24) |
+                             (((addr >> 36) & 0x3FFFFFu) << 2));
+    put_u32(d + 0, d0);
+    put_u32(d + 4, d1);
+    put_u32(d + 8, d2);
+}
+
+static void prep_cmif(uint8_t *tls, size_t sz, uint32_t cmd_id, uint32_t raw_words) {
+    memset(tls, 0, sz);
+    put_u32(tls + 0, 4u);
+    put_u32(tls + 4, raw_words);
+    put_u32(tls + 16, 0x49434653u);
+    put_u32(tls + 24, cmd_id);
+}
+
+static void prep_domain(uint8_t *tls, size_t sz, uint32_t obj_id, uint32_t cmd_id, uint32_t raw_words) {
+    memset(tls, 0, sz);
+    put_u32(tls + 0, 4u);
+    put_u32(tls + 4, raw_words);
+    tls[16] = 1u;
+    put_u32(tls + 20, obj_id);
+    put_u32(tls + 32, 0x49434653u);
+    put_u32(tls + 40, cmd_id);
+}
+
+static int check_preselected_buf(const uint8_t *buf) {
+    uint32_t magic = get_u32(buf + 0x00u);
+    uint32_t ver = get_u32(buf + 0x04u);
+    uint64_t uid_lo = get_u64(buf + 0x08u);
+    uint64_t uid_hi = get_u64(buf + 0x10u);
+    if (magic != 0xC79497CAu || ver != 1u) return -1;
+    if ((uid_lo | uid_hi) == 0ULL) return -2;
+    if (uid_lo != HLE_DEFAULT_USER_UID_LO || uid_hi != HLE_DEFAULT_USER_UID_HI) return -3;
+    for (size_t i = 0x18u; i < 0x88u; i++) {
+        if (buf[i] != 0u) return -4;
+    }
+    return 0;
+}
+
+int main(void) {
+    const uint64_t arena_sz = HLE_GUEST_STACK_BASE + 0x200000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+    if (mprotect(arena + HLE_GUEST_STACK_BASE, 0x100000ULL, PROT_READ | PROT_WRITE) != 0) return 2;
+
+    hle_kernel_init(arena, arena_sz);
+
+    uint64_t r[8] = {0};
+    r[0] = HLE_GUEST_STACK_BASE;
+    r[1] = 0x100000ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_PHYSICAL_MEMORY, r) != 0ULL) return 3;
+
+    uint64_t out_va = HLE_GUEST_STACK_BASE + 0x10000ULL;
+    uint8_t *out_p = arena + out_va;
+    uint8_t tls[256];
+
+    /* 1. Session mode: OpenApplicationProxy (0) -> GetApplicationFunctions (20) + GetCommonStateGetter (0) */
+    prep_cmif(tls, sizeof(tls), 0u, 8u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 10;
+    if ((get_u32(tls + 4) >> 31) != 1u || get_u32(tls + 8) != (1u << 5)) return 11;
+    uint32_t proxy_h = get_u32(tls + 12);
+    if (proxy_h != HLE_HANDLE_OE_APP_PROXY) return 12;
+
+    prep_cmif(tls, sizeof(tls), 20u, 8u);
+    if (hle_ipc_handle_cmif(proxy_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 13;
+    uint32_t appf_h = get_u32(tls + 12);
+    if (appf_h != HLE_HANDLE_OE_APP_FUNCS) return 14;
+
+    prep_cmif(tls, sizeof(tls), 0u, 8u);
+    if (hle_ipc_handle_cmif(proxy_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 15;
+    uint32_t csg_h = get_u32(tls + 12);
+    if (csg_h != HLE_HANDLE_OE_COMMON_STATE) return 16;
+
+    /* kind=1 returns 0x480 without consuming PreselectedUser */
+    prep_cmif(tls, sizeof(tls), 1u, 10u);
+    put_u32(tls + 32, 1u);
+    if (hle_ipc_handle_cmif(appf_h, tls, sizeof(tls)) != 0) return 17;
+    if ((get_u32(tls + 4) >> 31) != 0u || get_u64(tls + 24) != 0x480ULL) return 18;
+
+    /* First kind=2 succeeds -> HLE_HANDLE_OE_STORAGE -> Open -> HLE_HANDLE_OE_STORAGE_ACC -> GetSize 0x88 -> Read */
+    prep_cmif(tls, sizeof(tls), 1u, 10u);
+    put_u32(tls + 32, 2u);
+    if (hle_ipc_handle_cmif(appf_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 19;
+    if ((get_u32(tls + 4) >> 31) != 1u || get_u32(tls + 8) != (1u << 5)) return 20;
+    uint32_t stg_h = get_u32(tls + 12);
+    if (stg_h != HLE_HANDLE_OE_STORAGE) return 21;
+
+    prep_cmif(tls, sizeof(tls), 0u, 8u);
+    if (hle_ipc_handle_cmif(stg_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 22;
+    uint32_t acc_h = get_u32(tls + 12);
+    if (acc_h != HLE_HANDLE_OE_STORAGE_ACC) return 23;
+
+    prep_cmif(tls, sizeof(tls), 0u, 8u);
+    if (hle_ipc_handle_cmif(acc_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 24;
+    if (get_i64(tls + 32) != 0x88LL) return 25;
+
+    memset(out_p, 0xAA, 0x88u);
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 24)); /* nb = 1 */
+    put_u32(tls + 4, 12u);
+    encode_b(tls + 8, out_va, 0x88ULL);
+    put_u32(tls + 32, 0x49434653u);
+    put_u32(tls + 40, 11u); /* Read */
+    put_u64(tls + 48, 0ULL);
+    if (hle_ipc_handle_cmif(acc_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 26;
+    if (check_preselected_buf(out_p) != 0) return 27;
+
+    /* Second kind=2 returns 0x480; kind=1 returns 0x480 */
+    prep_cmif(tls, sizeof(tls), 1u, 10u);
+    put_u32(tls + 32, 2u);
+    if (hle_ipc_handle_cmif(appf_h, tls, sizeof(tls)) != 0) return 28;
+    if ((get_u32(tls + 4) >> 31) != 0u || get_u64(tls + 24) != 0x480ULL) return 29;
+
+    prep_cmif(tls, sizeof(tls), 1u, 10u);
+    put_u32(tls + 32, 1u);
+    if (hle_ipc_handle_cmif(appf_h, tls, sizeof(tls)) != 0) return 30;
+    if ((get_u32(tls + 4) >> 31) != 0u || get_u64(tls + 24) != 0x480ULL) return 31;
+
+    /* CommonStateGetter::ReceiveMessage still returns 0x680 when empty */
+    prep_cmif(tls, sizeof(tls), 1u, 8u);
+    if (hle_ipc_handle_cmif(csg_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL ||
+        get_u32(tls + 32) != 15u) return 32;
+    prep_cmif(tls, sizeof(tls), 1u, 8u);
+    if (hle_ipc_handle_cmif(csg_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL ||
+        get_u32(tls + 32) != 31u) return 33;
+    prep_cmif(tls, sizeof(tls), 1u, 8u);
+    if (hle_ipc_handle_cmif(csg_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0x680ULL) return 34;
+
+    /* 2. Re-opening HLE_HANDLE_OE (cmd=0) resets so kind=2 succeeds once again */
+    prep_cmif(tls, sizeof(tls), 0u, 8u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 35;
+    prep_cmif(tls, sizeof(tls), 1u, 10u);
+    put_u32(tls + 32, 2u);
+    if (hle_ipc_handle_cmif(appf_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 36;
+    if (get_u32(tls + 12) != HLE_HANDLE_OE_STORAGE) return 37;
+    prep_cmif(tls, sizeof(tls), 1u, 10u);
+    put_u32(tls + 32, 2u);
+    if (hle_ipc_handle_cmif(appf_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0x480ULL) return 38;
+
+    /* 3. Calling hle_svc_am_reset() directly resets without re-opening OE */
+    hle_svc_am_reset();
+    prep_cmif(tls, sizeof(tls), 1u, 10u);
+    put_u32(tls + 32, 2u);
+    if (hle_ipc_handle_cmif(appf_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 39;
+    if (get_u32(tls + 12) != HLE_HANDLE_OE_STORAGE) return 40;
+    prep_cmif(tls, sizeof(tls), 1u, 10u);
+    put_u32(tls + 32, 2u);
+    if (hle_ipc_handle_cmif(appf_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0x480ULL) return 41;
+
+    /* 4. Domain mode parity: ConvertCurrentObjectToDomain + PopLaunchParameter + Open + GetSize + Read */
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 5u);
+    put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u);
+    put_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0 || get_u32(tls + 32) != 1u) return 42;
+
+    prep_domain(tls, sizeof(tls), 1u, 0u, 12u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0 || get_u32(tls + 16) != 1u) return 43;
+    uint32_t proxy_obj = get_u32(tls + 48);
+
+    prep_domain(tls, sizeof(tls), proxy_obj, 20u, 12u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0 || get_u32(tls + 16) != 1u) return 44;
+    uint32_t appf_obj = get_u32(tls + 48);
+
+    prep_domain(tls, sizeof(tls), appf_obj, 1u, 14u);
+    put_u32(tls + 48, 2u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0 || get_u64(tls + 40) != 0ULL) return 45;
+    if (get_u32(tls + 16) != 1u) return 46;
+    uint32_t stg_obj = get_u32(tls + 48);
+    if (stg_obj == 0u) return 47;
+
+    prep_domain(tls, sizeof(tls), stg_obj, 0u, 12u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0 || get_u64(tls + 40) != 0ULL) return 48;
+    if (get_u32(tls + 16) != 1u) return 49;
+    uint32_t acc_obj = get_u32(tls + 48);
+
+    prep_domain(tls, sizeof(tls), acc_obj, 0u, 12u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0 || get_u64(tls + 40) != 0ULL) return 50;
+    if (get_i64(tls + 48) != 0x88LL) return 51;
+
+    memset(out_p, 0x55, 0x88u);
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 24)); /* nb = 1 */
+    put_u32(tls + 4, 16u);
+    encode_b(tls + 8, out_va, 0x88ULL);
+    tls[32] = 1u;
+    put_u32(tls + 36, acc_obj);
+    put_u32(tls + 48, 0x49434653u);
+    put_u32(tls + 56, 11u);
+    put_u64(tls + 64, 0ULL);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0 || get_u64(tls + 40) != 0ULL) return 52;
+    if (check_preselected_buf(out_p) != 0) return 53;
+
+    prep_domain(tls, sizeof(tls), appf_obj, 1u, 14u);
+    put_u32(tls + 48, 2u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0) return 54;
+    if (get_u32(tls + 16) != 0u || get_u64(tls + 40) != 0x480ULL) return 55;
+
+    hle_svc_am_reset();
+    prep_domain(tls, sizeof(tls), appf_obj, 1u, 14u);
+    put_u32(tls + 48, 2u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0 || get_u64(tls + 40) != 0ULL) return 56;
+    if (get_u32(tls + 16) != 1u) return 57;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 2u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_OE, tls, sizeof(tls)) != 0) return 58;
+
+    munmap(arena, (size_t)arena_sz);
+    printf("OE_POP_LAUNCH_PARAM_OK\n");
+    return 0;
+}
+"""
+        am_srcs = [
+            str(RUNNER_DIR / "src" / "hle_kernel.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_mem.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_svc_am.c"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_oe_lp.c"
+            c_file.write_text(harness, encoding="utf-8")
+            if sys.platform == "win32":
+                exe_file = tdp / "test_oe_lp.exe"
+                cmd = [
+                    str(zig), "cc", "-target", "x86_64-windows-gnu",
+                    "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *am_srcs,
+                    "-lws2_32", "-o", str(exe_file),
+                ]
+                subprocess.check_call(cmd)
+                out = subprocess.check_output([str(exe_file)], text=True).strip()
+            else:
+                bin_file = tdp / "test_oe_lp"
+                cmd = [
+                    cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *am_srcs,
+                    "-ldl", "-lm", "-o", str(bin_file),
+                ]
+                subprocess.check_call(cmd)
+                out = subprocess.check_output([str(bin_file)], text=True).strip()
+            self.assertIn("OE_POP_LAUNCH_PARAM_OK", out)
 
     @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck E2E only")
     def test_guest_nro_oe_applet_proxy_boot_e2e(self):

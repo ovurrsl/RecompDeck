@@ -80,6 +80,7 @@ int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx);
 int hle_svc_media_dispatch(HleCmifCtx *ctx);
 
 /* Reset per-session state on hle_kernel_init. */
+void hle_svc_am_reset(void);
 void hle_fs_reset_state(void);
 int hle_fs_close_handle(uint32_t handle);
 void hle_vi_reset(void);
