@@ -4193,7 +4193,13 @@ def lift_arm64_text_to_c(
     fn_ranges = merged_ranges
 
     fn_pcs = [base_pc + (s * 4) for s, _ in fn_ranges]
-    call_known_pcs = set(fn_pcs) if external_fn_pcs is None else (set(fn_pcs) | set(external_fn_pcs))
+    if external_fn_pcs is None:
+        call_known_pcs = set(fn_pcs)
+    elif isinstance(external_fn_pcs, (set, frozenset)) and all(pc in external_fn_pcs for pc in fn_pcs):
+        # Fast path: reuse caller's prebuilt set across per-function override lifts (avoids O(N*M) set copies).
+        call_known_pcs = external_fn_pcs
+    else:
+        call_known_pcs = set(fn_pcs) | set(external_fn_pcs)
     decls = "\n".join(
         f"uint64_t recomp_fn_{fpc:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);"
         for fpc in fn_pcs

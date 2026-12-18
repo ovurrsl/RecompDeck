@@ -493,6 +493,7 @@ def lift_selected_pcs_for_module(
         if j_idx >= 0:
             jt_by_fn.setdefault(module_pcs[j_idx], {})[k] = arms
 
+    module_pc_fset = frozenset(module_pcs)
     pc_to_idx = {pc: i for i, pc in enumerate(module_pcs)}
     results: List[Tuple[str, str]] = []
     for fn_pc in target_pcs:
@@ -508,7 +509,7 @@ def lift_selected_pcs_for_module(
             base_pc=fn_pc,
             extra_labels=slice_labels,
             jump_tables=slice_jt,
-            external_fn_pcs=module_pcs,
+            external_fn_pcs=module_pc_fset,
         )
         if len(prog.c_functions) < 4:
             continue
