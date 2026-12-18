@@ -1112,6 +1112,215 @@ int main(void) {
         self.assertIn("edenvk_get_sixaxis_state", main_c)
         self.assertIn("hle_hid_write_sixaxis", main_c)
 
+    def test_audren_mix_effects_and_clamp_unit(self):
+        if sys.platform == "win32":
+            self.skipTest("Linux/Steam Deck audren DSP harness")
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+#define CHECK(cond, code) do { if (!(cond)) { fprintf(stderr, "CHECK line %d code %d\n", __LINE__, (code)); return (code); } } while (0)
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_ASLR_BASE, 0x100000ULL },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+static int16_t g_cap_pcm[1024];
+static size_t g_cap_frames = 0;
+
+size_t deck_audio_backend_submit(const int16_t *pcm, size_t frames) {
+    size_t n = (frames > 240u) ? 240u : frames;
+    memcpy(g_cap_pcm, pcm, n * 2u * sizeof(int16_t));
+    g_cap_frames = n;
+    return n;
+}
+
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static void put_f32(uint8_t *p, float v) { memcpy(p, &v, 4); }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+
+static void encode_ab(uint8_t *d, uint64_t addr, uint64_t size) {
+    uint32_t d0 = (uint32_t)(size & 0xFFFFFFFFu);
+    uint32_t d1 = (uint32_t)(addr & 0xFFFFFFFFu);
+    uint32_t d2 = (uint32_t)((((addr >> 32) & 0xFu) << 28) |
+                             (((size >> 32) & 0xFu) << 24) |
+                             (((addr >> 36) & 0x3FFFFFu) << 2));
+    put_u32(d + 0, d0);
+    put_u32(d + 4, d1);
+    put_u32(d + 8, d2);
+}
+
+static void prep_cmif(uint8_t *tls, size_t tls_sz, uint32_t cmd_id, uint32_t raw_words) {
+    memset(tls, 0, tls_sz);
+    put_u32(tls + 0, 4u);
+    put_u32(tls + 4, raw_words);
+    put_u32(tls + 16, 0x49434653u);
+    put_u32(tls + 24, cmd_id);
+}
+
+int main(void) {
+    const uint64_t arena_sz = 0x10000000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    CHECK(arena != MAP_FAILED, 1);
+    hle_kernel_init(arena, arena_sz);
+
+    uint8_t tls[0x100];
+    prep_cmif(tls, sizeof(tls), 0u, 15u); /* OpenAudioRenderer */
+    put_u32(tls + 32, 48000u); /* sample_rate */
+    put_u32(tls + 36, 240u);   /* sample_count */
+    put_u32(tls + 40, 24u);    /* mix_buffer_count */
+    put_u32(tls + 48, 1u);     /* voice_count */
+    put_u32(tls + 52, 1u);     /* sink_count */
+    put_u32(tls + 56, 3u);     /* effect_count: BufferMixer + Biquad + Delay */
+    CHECK(hle_ipc_handle_cmif(HLE_HANDLE_AUDREN, tls, sizeof(tls)) == 0, 2);
+    uint32_t ar_h = get_u32(tls + 12);
+    CHECK(ar_h != 0u, 3);
+
+    prep_cmif(tls, sizeof(tls), 5u, 8u); /* Start */
+    CHECK(hle_ipc_handle_cmif(ar_h, tls, sizeof(tls)) == 0, 4);
+
+    /* Layout in guest RAM: in_va = HLE_GUEST_ASLR_BASE + 0x10000, out_va = +0x20000, pcm_va = +0x30000 */
+    const uint64_t in_va  = HLE_GUEST_ASLR_BASE + 0x10000ULL;
+    const uint64_t out_va = HLE_GUEST_ASLR_BASE + 0x20000ULL;
+    const uint64_t pcm_va = HLE_GUEST_ASLR_BASE + 0x30000ULL;
+    uint8_t *in_p  = arena + (size_t)in_va;
+    uint8_t *out_p = arena + (size_t)out_va;
+    int16_t *pcm_p = (int16_t *)(arena + (size_t)pcm_va);
+    for (size_t i = 0; i < 960u; i++) {
+        pcm_p[i] = 16000; /* ~0.488 full scale */
+    }
+
+    const uint32_t behav_sz  = 0xB0u;
+    const uint32_t pools_sz  = 0x20u;
+    const uint32_t voices_sz = 0x170u;
+    const uint32_t eff_sz    = 3u * 0xC0u;
+    const uint32_t mix_sz    = 0x40u;
+    const uint32_t sink_sz   = 0x140u;
+    const uint32_t in_total  = 0x40u + behav_sz + pools_sz + voices_sz + eff_sz + mix_sz + sink_sz;
+    const uint32_t out_total = 0x40u + 0x10u + 0x10u + 3u * 0x90u + 0x20u + 0x10u + 0xB0u + 0x10u;
+
+    memset(in_p, 0, in_total);
+    put_u32(in_p + 0x00u, 0x34564552u); /* REV4 */
+    put_u32(in_p + 0x04u, behav_sz);
+    put_u32(in_p + 0x08u, pools_sz);
+    put_u32(in_p + 0x0Cu, voices_sz);
+    put_u32(in_p + 0x14u, eff_sz);
+    put_u32(in_p + 0x18u, mix_sz);
+    put_u32(in_p + 0x1Cu, sink_sz);
+
+    uint8_t *v0 = in_p + 0x40u + behav_sz + pools_sz;
+    v0[0x09] = 1u; /* in_use */
+    v0[0x0A] = 0u; /* play_state = Play */
+    v0[0x0B] = 2u; /* PcmInt16 */
+    put_u32(v0 + 0x0Cu, 48000u);
+    put_u32(v0 + 0x18u, 2u);
+    put_f32(v0 + 0x1Cu, 1.0f);
+    put_f32(v0 + 0x20u, 1.0f);
+    put_u64(v0 + 0x50u + 0x00u, pcm_va);
+    put_u64(v0 + 0x50u + 0x08u, 480ULL * 4ULL);
+    put_u32(v0 + 0x50u + 0x10u, 0u);
+    put_u32(v0 + 0x50u + 0x14u, 480u);
+
+    uint8_t *eff = v0 + voices_sz;
+    /* Effect 0: BufferMixer gain 0.5 */
+    eff[0x00] = 1u;
+    eff[0x01] = 1u;
+    put_f32(eff + 0x20u, 0.5f);
+    /* Effect 1: BiquadFilter pass-through scale 0.5 */
+    eff[0xC0 + 0x00] = 6u;
+    eff[0xC0 + 0x01] = 1u;
+    put_f32(eff + 0xC0 + 0x20u, 0.5f);
+    /* Effect 2: Delay tap 10 samples, wet 0.5, feedback 0.25 */
+    eff[0x180 + 0x00] = 3u;
+    eff[0x180 + 0x01] = 1u;
+    put_u32(eff + 0x180 + 0x20u, 10u);
+    put_f32(eff + 0x180 + 0x24u, 0.5f);
+    put_f32(eff + 0x180 + 0x28u, 0.25f);
+
+    /* Mix 0: in_use = 1, volume = 2.0 -> 16000 * 2.0 * 0.5 * 0.5 = 8000 before delay wet */
+    uint8_t *mix0 = eff + eff_sz;
+    put_f32(mix0 + 0x00u, 2.0f);
+    mix0[0x04] = 1u;
+
+    memset(out_p, 0, out_total);
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24));
+    put_u32(tls + 4, 8u);
+    encode_ab(tls + 8, in_va, in_total);
+    encode_ab(tls + 20, out_va, out_total);
+    put_u32(tls + 32, 0x49434653u);
+    put_u32(tls + 40, 4u); /* RequestUpdate */
+    g_cap_frames = 0;
+    CHECK(hle_ipc_handle_cmif(ar_h, tls, sizeof(tls)) == 0, 5);
+    CHECK(g_cap_frames == 240u, 6);
+    /* Sample 0 has dry only (~8000); sample 10 (idx 20) adds wet (~12000); sample 20 (idx 40) adds feedback (~13000) */
+    CHECK(g_cap_pcm[0] > 7800 && g_cap_pcm[0] < 8200, 7);
+    CHECK(g_cap_pcm[20] > 11500 && g_cap_pcm[20] < 12500, 8);
+    CHECK(g_cap_pcm[40] > g_cap_pcm[20] && g_cap_pcm[40] < 13600, 11);
+
+    /* Reset delay & test NaN/extreme-clip clamping in sink */
+    put_f32(v0 + 0x20u, 3.5f); /* > 1.0 full scale after mix */
+    put_f32(eff + 0x20u, 1.0f);
+    eff[0xC0 + 0x01] = 0u;
+    eff[0x180 + 0x01] = 0u;
+    mix0[0x04] = 0u;
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24));
+    put_u32(tls + 4, 8u);
+    encode_ab(tls + 8, in_va, in_total);
+    encode_ab(tls + 20, out_va, out_total);
+    put_u32(tls + 32, 0x49434653u);
+    put_u32(tls + 40, 4u); /* RequestUpdate */
+    CHECK(hle_ipc_handle_cmif(ar_h, tls, sizeof(tls)) == 0, 9);
+    CHECK(g_cap_pcm[0] == 32767, 10);
+
+    munmap(arena, (size_t)arena_sz);
+    printf("AUDREN_DSP_OK\n");
+    return 0;
+}
+"""
+        srcs = [
+            str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+            str(RUNNER_DIR / "deck_hw" / "lra_haptics.c"),
+            str(RUNNER_DIR / "src" / "hle_kernel.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_mem.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_svc_am.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_svc_fs.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_svc_sys.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_svc_vi.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_svc_nvdrv.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_svc_media.c"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_audren_dsp.c"
+            b_file = tdp / "test_audren_dsp"
+            c_file.write_text(harness, encoding="utf-8")
+            subprocess.check_call([
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                f"-I{RUNNER_DIR / 'include'}",
+                f"-I{RUNNER_DIR / 'deck_hw'}",
+                f"-I{RUNNER_DIR / 'src'}",
+                str(c_file),
+                *srcs,
+                "-ldl", "-lm", "-o", str(b_file),
+            ])
+            out = subprocess.check_output([str(b_file)], text=True).strip()
+            self.assertEqual(out, "AUDREN_DSP_OK")
+
 
 if __name__ == "__main__":
     unittest.main()

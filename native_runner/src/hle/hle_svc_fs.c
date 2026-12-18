@@ -1075,6 +1075,7 @@ static int romfs_storage_read(uint8_t *dst, uint64_t offset, size_t size) {
 typedef enum {
     FS_OBJ_NONE = 0,
     FS_OBJ_STORAGE_ROMFS,
+    FS_OBJ_STORAGE_PATCH,
     FS_OBJ_FILESYSTEM,
     FS_OBJ_FILE,
     FS_OBJ_DIRECTORY,
@@ -1356,6 +1357,24 @@ static void fs_dispatch_storage(HleCmifCtx *ctx, FsHandleSlot *dyn_slot) {
         if (relpath[0] != '\0') {
             int64_t r = hle_fs_read_file(relpath, gb + ob->addr, foff, (size_t)max_len);
             *ctx->out_result = (r < 0) ? FS_RESULT_PATH_NOT_FOUND : FS_RESULT_OK;
+        } else if (dyn_slot && dyn_slot->kind == FS_OBJ_STORAGE_PATCH && dyn_slot->fd >= 0) {
+            size_t total = 0u;
+            int read_err = 0;
+            while (total < (size_t)max_len) {
+#ifdef _WIN32
+                ssize_t r = fs_win32_pread(dyn_slot->fd, gb + ob->addr + total, (size_t)max_len - total, foff + total);
+#else
+                ssize_t r = pread(dyn_slot->fd, gb + ob->addr + total, (size_t)max_len - total, (off_t)(foff + total));
+#endif
+                if (r < 0 && errno == EINTR) continue;
+                if (r < 0) { read_err = 1; break; }
+                if (r == 0) {
+                    memset(gb + ob->addr + total, 0, (size_t)max_len - total);
+                    break;
+                }
+                total += (size_t)r;
+            }
+            *ctx->out_result = read_err ? FS_RESULT_PATH_NOT_FOUND : FS_RESULT_OK;
         } else {
             int rc = romfs_storage_read(gb + ob->addr, foff, (size_t)max_len);
             *ctx->out_result = (rc != 0) ? FS_RESULT_PATH_NOT_FOUND : FS_RESULT_OK;
@@ -1415,6 +1434,13 @@ static void fs_dispatch_storage(HleCmifCtx *ctx, FsHandleSlot *dyn_slot) {
         if (relpath[0] != '\0') {
             int64_t fsz = hle_fs_file_size(relpath);
             sz_val = (fsz > 0) ? (uint64_t)fsz : 0ULL;
+        } else if (dyn_slot && dyn_slot->kind == FS_OBJ_STORAGE_PATCH && dyn_slot->fd >= 0) {
+            struct stat pst;
+            if (fstat(dyn_slot->fd, &pst) == 0 && pst.st_size >= 0) {
+                sz_val = (uint64_t)pst.st_size;
+            } else {
+                *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+            }
         } else {
             if (romfs_storage_get_size(&sz_val) != 0) {
                 sz_val = 0ULL;
@@ -2148,8 +2174,54 @@ int hle_svc_fs_dispatch(HleCmifCtx *ctx) {
                 return 1;
             }
             case 202u: /* OpenDataStorageByDataId */
-            case 203u: { /* OpenPatchDataStorageByCurrentProcess */
                 *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+                return 1;
+            case 203u: { /* OpenPatchDataStorageByCurrentProcess */
+                const char *patch_env = getenv("RECOMPDECK_PATCH_ROMFS_DIR");
+                if (!patch_env || patch_env[0] == '\0') {
+                    *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+                    return 1;
+                }
+                char patch_path[FS_MAX_PATH];
+                struct stat pst;
+                if (stat(patch_env, &pst) != 0) {
+                    *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+                    return 1;
+                }
+                if (S_ISDIR(pst.st_mode)) {
+                    int pn = snprintf(patch_path, sizeof(patch_path), "%s/romfs.bin", patch_env);
+                    if (pn <= 0 || (size_t)pn >= sizeof(patch_path) || stat(patch_path, &pst) != 0 || !S_ISREG(pst.st_mode)) {
+                        *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+                        return 1;
+                    }
+                } else if (S_ISREG(pst.st_mode)) {
+                    int pn = snprintf(patch_path, sizeof(patch_path), "%s", patch_env);
+                    if (pn <= 0 || (size_t)pn >= sizeof(patch_path)) {
+                        *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+                        return 1;
+                    }
+                } else {
+                    *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+                    return 1;
+                }
+                int pfd = open(patch_path, O_RDONLY | O_CLOEXEC | O_BINARY);
+                if (pfd < 0) {
+                    *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+                    return 1;
+                }
+                pthread_mutex_lock(&g_fs_mtx);
+                FsHandleSlot *s = fs_alloc_slot_locked(FS_OBJ_STORAGE_PATCH);
+                if (!s) {
+                    pthread_mutex_unlock(&g_fs_mtx);
+                    close(pfd);
+                    *ctx->out_result = FS_RESULT_TARGET_LOCKED;
+                    return 1;
+                }
+                s->fd = pfd;
+                s->read_only = 1;
+                *ctx->out_handle = s->handle;
+                pthread_mutex_unlock(&g_fs_mtx);
+                *ctx->out_result = FS_RESULT_OK;
                 return 1;
             }
             case 1005u: {
@@ -2207,6 +2279,7 @@ int hle_svc_fs_dispatch(HleCmifCtx *ctx) {
 
         switch (kind) {
             case FS_OBJ_STORAGE_ROMFS:
+            case FS_OBJ_STORAGE_PATCH:
                 fs_dispatch_storage(ctx, s);
                 break;
             case FS_OBJ_FILESYSTEM:
