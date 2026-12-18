@@ -539,6 +539,7 @@ uint32_t hle_service_lookup(const char *name) {
     if (strncmp(name, "prepo:", 6) == 0) return HLE_HANDLE_PREPO;
     if (strcmp(name, "hwopus") == 0) return HLE_HANDLE_HWOPUS;
     if (strcmp(name, "mm:u") == 0) return HLE_HANDLE_MM;
+    if (strncmp(name, "ectx:", 5) == 0) return HLE_HANDLE_ECTX;
     return HLE_HANDLE_NONE;
 }
 
