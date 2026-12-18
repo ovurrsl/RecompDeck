@@ -322,6 +322,7 @@ struct TicDecodedFormat {
     uint32_t block_h = 1;
     uint32_t block_bytes = 4;
     bool is_integer = false;
+    bool compact_d32s8_to_d32 = false;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
 };
 
@@ -528,6 +529,7 @@ struct EdenVkMaxwellGpu {
     uint64_t tsc_addr = 0;
     uint32_t tsc_limit = 0;
     uint32_t tex_cbuf_index = 0;
+    bool sampler_binding_via_header = false;
 
     uint64_t shader_region = 0;
     std::array<ShaderStageState, 6> stages{};
@@ -649,6 +651,8 @@ struct EdenVkMaxwellGpu {
         uint32_t logged_stage_writes = 0u;
         uint32_t logged_draw_dbg = 0;
         uint32_t logged_draw_dbg_late = 0;
+        uint32_t logged_tic_indices[24]{};
+        uint32_t logged_tic_cnt = 0;
     } trace{};
 };
 
@@ -951,15 +955,21 @@ TicDecodedFormat DecodeTicFormat(const uint32_t tic[8]) noexcept {
     TicDecodedFormat out{};
     const uint32_t fmt = tic[0] & 0x7Fu;
     const uint32_t r_type = (tic[0] >> 7) & 7u;
-    const uint32_t x_src = (tic[0] >> 19) & 7u;
-    const uint32_t z_src = (tic[0] >> 25) & 7u;
     const uint32_t header_version = (tic[2] >> 21) & 7u;
     const bool is_srgb = ((tic[4] >> 22) & 1u) != 0u;
-    const bool is_bgra = (x_src == 3u && z_src == 1u);
 
     if (fmt == 0u && header_version == 0u) {
         return out;
     }
+
+    auto set_astc = [&](uint32_t bw, uint32_t bh, VkFormat vk_u, VkFormat vk_s,
+                        Shader::TexturePixelFormat sh_u, Shader::TexturePixelFormat sh_s) {
+        out.block_w = bw;
+        out.block_h = bh;
+        out.block_bytes = 16u;
+        out.vk_format = is_srgb ? vk_s : vk_u;
+        out.shader_format = is_srgb ? sh_s : sh_u;
+    };
 
     switch (fmt) {
     case 0x01u: /* R32G32B32A32 */
@@ -1013,13 +1023,10 @@ TicDecodedFormat DecodeTicFormat(const uint32_t tic[8]) noexcept {
             out.shader_format = Shader::TexturePixelFormat::R32G32_FLOAT;
         }
         return out;
+    case 0x07u: /* X8B8G8R8 */
     case 0x08u: /* A8B8G8R8 */
         out.block_bytes = 4u;
-        if (is_bgra) {
-            out.vk_format = is_srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
-            out.shader_format = is_srgb ? Shader::TexturePixelFormat::B8G8R8A8_SRGB
-                                        : Shader::TexturePixelFormat::B8G8R8A8_UNORM;
-        } else if (r_type == 4u) {
+        if (r_type == 4u) {
             out.vk_format = VK_FORMAT_R8G8B8A8_UINT;
             out.shader_format = Shader::TexturePixelFormat::A8B8G8R8_UINT;
             out.is_integer = true;
@@ -1068,7 +1075,63 @@ TicDecodedFormat DecodeTicFormat(const uint32_t tic[8]) noexcept {
             out.shader_format = Shader::TexturePixelFormat::R16G16_UNORM;
         }
         return out;
-    case 0x0Du: /* R8G8 */
+    case 0x0Du: /* G8R24 */
+    case 0x0Eu: /* G24R8 */
+    case 0x29u: /* Z24S8 */
+    case 0x2Au: /* X8Z24 */
+    case 0x2Bu: /* S8Z24 */
+        out.block_bytes = 4u;
+        out.vk_format = VK_FORMAT_D24_UNORM_S8_UINT;
+        out.shader_format = Shader::TexturePixelFormat::D24_UNORM_S8_UINT;
+        out.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+        return out;
+    case 0x0Fu: /* R32 */
+        out.block_bytes = 4u;
+        if (r_type == 4u) {
+            out.vk_format = VK_FORMAT_R32_UINT;
+            out.shader_format = Shader::TexturePixelFormat::R32_UINT;
+            out.is_integer = true;
+        } else if (r_type == 3u) {
+            out.vk_format = VK_FORMAT_R32_SINT;
+            out.shader_format = Shader::TexturePixelFormat::R32_SINT;
+            out.is_integer = true;
+        } else {
+            out.vk_format = VK_FORMAT_R32_SFLOAT;
+            out.shader_format = Shader::TexturePixelFormat::R32_FLOAT;
+        }
+        return out;
+    case 0x10u: /* BC6H_S16 */
+        out.block_w = 4u; out.block_h = 4u; out.block_bytes = 16u;
+        out.vk_format = VK_FORMAT_BC6H_SFLOAT_BLOCK;
+        out.shader_format = Shader::TexturePixelFormat::BC6H_SFLOAT;
+        return out;
+    case 0x11u: /* BC6H_U16 */
+        out.block_w = 4u; out.block_h = 4u; out.block_bytes = 16u;
+        out.vk_format = VK_FORMAT_BC6H_UFLOAT_BLOCK;
+        out.shader_format = Shader::TexturePixelFormat::BC6H_UFLOAT;
+        return out;
+    case 0x12u: /* A4B4G4R4 */
+        out.block_bytes = 2u;
+        out.vk_format = VK_FORMAT_R4G4B4A4_UNORM_PACK16;
+        out.shader_format = Shader::TexturePixelFormat::A4B4G4R4_UNORM;
+        return out;
+    case 0x14u: /* A1B5G5R5 */
+        out.block_bytes = 2u;
+        out.vk_format = VK_FORMAT_A1R5G5B5_UNORM_PACK16;
+        out.shader_format = Shader::TexturePixelFormat::A1B5G5R5_UNORM;
+        return out;
+    case 0x15u: /* B5G6R5 */
+        out.block_bytes = 2u;
+        out.vk_format = VK_FORMAT_R5G6B5_UNORM_PACK16;
+        out.shader_format = Shader::TexturePixelFormat::R5G6B5_UNORM;
+        return out;
+    case 0x17u: /* BC7U */
+        out.block_w = 4u; out.block_h = 4u; out.block_bytes = 16u;
+        out.vk_format = is_srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+        out.shader_format = is_srgb ? Shader::TexturePixelFormat::BC7_SRGB
+                                    : Shader::TexturePixelFormat::BC7_UNORM;
+        return out;
+    case 0x18u: /* G8R8 (R8G8) */
         out.block_bytes = 2u;
         if (r_type == 4u) {
             out.vk_format = VK_FORMAT_R8G8_UINT;
@@ -1086,7 +1149,7 @@ TicDecodedFormat DecodeTicFormat(const uint32_t tic[8]) noexcept {
             out.shader_format = Shader::TexturePixelFormat::R8G8_UNORM;
         }
         return out;
-    case 0x0Fu: /* R16 */
+    case 0x1Bu: /* R16 */
         out.block_bytes = 2u;
         if (r_type == 7u) {
             out.vk_format = VK_FORMAT_R16_SFLOAT;
@@ -1107,27 +1170,7 @@ TicDecodedFormat DecodeTicFormat(const uint32_t tic[8]) noexcept {
             out.shader_format = Shader::TexturePixelFormat::R16_UNORM;
         }
         return out;
-    case 0x14u: /* R32 */
-        out.block_bytes = 4u;
-        if (r_type == 4u) {
-            out.vk_format = VK_FORMAT_R32_UINT;
-            out.shader_format = Shader::TexturePixelFormat::R32_UINT;
-            out.is_integer = true;
-        } else if (r_type == 3u) {
-            out.vk_format = VK_FORMAT_R32_SINT;
-            out.shader_format = Shader::TexturePixelFormat::R32_SINT;
-            out.is_integer = true;
-        } else {
-            out.vk_format = VK_FORMAT_R32_SFLOAT;
-            out.shader_format = Shader::TexturePixelFormat::R32_FLOAT;
-        }
-        return out;
-    case 0x15u: /* B5G6R5 */
-        out.block_bytes = 2u;
-        out.vk_format = VK_FORMAT_R5G6B5_UNORM_PACK16;
-        out.shader_format = Shader::TexturePixelFormat::R5G6B5_UNORM;
-        return out;
-    case 0x18u: /* R8 */
+    case 0x1Du: /* R8 */
         out.block_bytes = 1u;
         if (r_type == 4u) {
             out.vk_format = VK_FORMAT_R8_UINT;
@@ -1145,7 +1188,12 @@ TicDecodedFormat DecodeTicFormat(const uint32_t tic[8]) noexcept {
             out.shader_format = Shader::TexturePixelFormat::R8_UNORM;
         }
         return out;
-    case 0x20u: /* B10G11R11 */
+    case 0x20u: /* E5B9G9R9 */
+        out.block_bytes = 4u;
+        out.vk_format = VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+        out.shader_format = Shader::TexturePixelFormat::E5B9G9R9_FLOAT;
+        return out;
+    case 0x21u: /* B10G11R11 */
         out.block_bytes = 4u;
         out.vk_format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
         out.shader_format = Shader::TexturePixelFormat::B10G11R11_FLOAT;
@@ -1180,76 +1228,83 @@ TicDecodedFormat DecodeTicFormat(const uint32_t tic[8]) noexcept {
         out.shader_format = r_type == 1u ? Shader::TexturePixelFormat::BC5_SNORM
                                          : Shader::TexturePixelFormat::BC5_UNORM;
         return out;
-    case 0x29u: /* BC6H_SFLOAT */
-        out.block_w = 4u; out.block_h = 4u; out.block_bytes = 16u;
-        out.vk_format = VK_FORMAT_BC6H_SFLOAT_BLOCK;
-        out.shader_format = Shader::TexturePixelFormat::BC6H_SFLOAT;
-        return out;
-    case 0x2Au: /* BC6H_UFLOAT */
-        out.block_w = 4u; out.block_h = 4u; out.block_bytes = 16u;
-        out.vk_format = VK_FORMAT_BC6H_UFLOAT_BLOCK;
-        out.shader_format = Shader::TexturePixelFormat::BC6H_UFLOAT;
-        return out;
-    case 0x2Bu: /* BC7 */
-        out.block_w = 4u; out.block_h = 4u; out.block_bytes = 16u;
-        out.vk_format = is_srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
-        out.shader_format = is_srgb ? Shader::TexturePixelFormat::BC7_SRGB
-                                    : Shader::TexturePixelFormat::BC7_UNORM;
-        return out;
-    case 0x2Fu: /* D24S8 */
-        out.block_bytes = 4u;
-        out.vk_format = VK_FORMAT_D24_UNORM_S8_UINT;
-        out.shader_format = Shader::TexturePixelFormat::D24_UNORM_S8_UINT;
-        out.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
-        return out;
-    case 0x32u: /* D32_FLOAT */
+    case 0x2Fu: /* Z32 */
         out.block_bytes = 4u;
         out.vk_format = VK_FORMAT_D32_SFLOAT;
         out.shader_format = Shader::TexturePixelFormat::D32_FLOAT;
         out.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
         return out;
-    case 0x33u: /* D16_UNORM */
+    case 0x30u: /* Z32_X24S8 */
+        out.block_bytes = 8u;
+        out.vk_format = VK_FORMAT_D32_SFLOAT;
+        out.shader_format = Shader::TexturePixelFormat::D32_FLOAT_S8_UINT;
+        out.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+        out.compact_d32s8_to_d32 = true;
+        return out;
+    case 0x3Au: /* Z16 */
         out.block_bytes = 2u;
         out.vk_format = VK_FORMAT_D16_UNORM;
         out.shader_format = Shader::TexturePixelFormat::D16_UNORM;
         out.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
         return out;
+    case 0x40u:
+        set_astc(4u, 4u, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK,
+                 Shader::TexturePixelFormat::ASTC_2D_4X4_UNORM, Shader::TexturePixelFormat::ASTC_2D_4X4_SRGB);
+        return out;
+    case 0x41u:
+        set_astc(5u, 5u, VK_FORMAT_ASTC_5x5_UNORM_BLOCK, VK_FORMAT_ASTC_5x5_SRGB_BLOCK,
+                 Shader::TexturePixelFormat::ASTC_2D_5X5_UNORM, Shader::TexturePixelFormat::ASTC_2D_5X5_SRGB);
+        return out;
+    case 0x42u:
+        set_astc(6u, 6u, VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_FORMAT_ASTC_6x6_SRGB_BLOCK,
+                 Shader::TexturePixelFormat::ASTC_2D_6X6_UNORM, Shader::TexturePixelFormat::ASTC_2D_6X6_SRGB);
+        return out;
+    case 0x44u:
+        set_astc(8u, 8u, VK_FORMAT_ASTC_8x8_UNORM_BLOCK, VK_FORMAT_ASTC_8x8_SRGB_BLOCK,
+                 Shader::TexturePixelFormat::ASTC_2D_8X8_UNORM, Shader::TexturePixelFormat::ASTC_2D_8X8_SRGB);
+        return out;
+    case 0x45u:
+        set_astc(10u, 10u, VK_FORMAT_ASTC_10x10_UNORM_BLOCK, VK_FORMAT_ASTC_10x10_SRGB_BLOCK,
+                 Shader::TexturePixelFormat::ASTC_2D_10X10_UNORM, Shader::TexturePixelFormat::ASTC_2D_10X10_SRGB);
+        return out;
+    case 0x46u:
+        set_astc(12u, 12u, VK_FORMAT_ASTC_12x12_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK,
+                 Shader::TexturePixelFormat::ASTC_2D_12X12_UNORM, Shader::TexturePixelFormat::ASTC_2D_12X12_SRGB);
+        return out;
+    case 0x50u:
+        set_astc(5u, 4u, VK_FORMAT_ASTC_5x4_UNORM_BLOCK, VK_FORMAT_ASTC_5x4_SRGB_BLOCK,
+                 Shader::TexturePixelFormat::ASTC_2D_5X4_UNORM, Shader::TexturePixelFormat::ASTC_2D_5X4_SRGB);
+        return out;
+    case 0x51u:
+        set_astc(6u, 5u, VK_FORMAT_ASTC_6x5_UNORM_BLOCK, VK_FORMAT_ASTC_6x5_SRGB_BLOCK,
+                 Shader::TexturePixelFormat::ASTC_2D_6X5_UNORM, Shader::TexturePixelFormat::ASTC_2D_6X5_SRGB);
+        return out;
+    case 0x52u:
+        set_astc(8u, 6u, VK_FORMAT_ASTC_8x6_UNORM_BLOCK, VK_FORMAT_ASTC_8x6_SRGB_BLOCK,
+                 Shader::TexturePixelFormat::ASTC_2D_8X6_UNORM, Shader::TexturePixelFormat::ASTC_2D_8X6_SRGB);
+        return out;
+    case 0x53u:
+        set_astc(10u, 8u, VK_FORMAT_ASTC_10x8_UNORM_BLOCK, VK_FORMAT_ASTC_10x8_SRGB_BLOCK,
+                 Shader::TexturePixelFormat::ASTC_2D_10X8_UNORM, Shader::TexturePixelFormat::ASTC_2D_10X8_SRGB);
+        return out;
+    case 0x54u:
+        set_astc(12u, 10u, VK_FORMAT_ASTC_12x10_UNORM_BLOCK, VK_FORMAT_ASTC_12x10_SRGB_BLOCK,
+                 Shader::TexturePixelFormat::ASTC_2D_12X10_UNORM, Shader::TexturePixelFormat::ASTC_2D_12X10_SRGB);
+        return out;
+    case 0x55u:
+        set_astc(8u, 5u, VK_FORMAT_ASTC_8x5_UNORM_BLOCK, VK_FORMAT_ASTC_8x5_SRGB_BLOCK,
+                 Shader::TexturePixelFormat::ASTC_2D_8X5_UNORM, Shader::TexturePixelFormat::ASTC_2D_8X5_SRGB);
+        return out;
+    case 0x56u:
+        set_astc(10u, 5u, VK_FORMAT_ASTC_10x5_UNORM_BLOCK, VK_FORMAT_ASTC_10x5_SRGB_BLOCK,
+                 Shader::TexturePixelFormat::ASTC_2D_10X5_UNORM, Shader::TexturePixelFormat::ASTC_2D_10X5_SRGB);
+        return out;
+    case 0x57u:
+        set_astc(10u, 6u, VK_FORMAT_ASTC_10x6_UNORM_BLOCK, VK_FORMAT_ASTC_10x6_SRGB_BLOCK,
+                 Shader::TexturePixelFormat::ASTC_2D_10X6_UNORM, Shader::TexturePixelFormat::ASTC_2D_10X6_SRGB);
+        return out;
     default:
         break;
-    }
-
-    if (fmt >= 0x40u && fmt <= 0x4Du) {
-        struct AstcInfo {
-            uint32_t bw;
-            uint32_t bh;
-            VkFormat unorm;
-            VkFormat srgb;
-            Shader::TexturePixelFormat sh_unorm;
-            Shader::TexturePixelFormat sh_srgb;
-        };
-        static const AstcInfo astc_tbl[] = {
-            {4, 4, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK, Shader::TexturePixelFormat::ASTC_2D_4X4_UNORM, Shader::TexturePixelFormat::ASTC_2D_4X4_SRGB},
-            {5, 4, VK_FORMAT_ASTC_5x4_UNORM_BLOCK, VK_FORMAT_ASTC_5x4_SRGB_BLOCK, Shader::TexturePixelFormat::ASTC_2D_5X4_UNORM, Shader::TexturePixelFormat::ASTC_2D_5X4_SRGB},
-            {5, 5, VK_FORMAT_ASTC_5x5_UNORM_BLOCK, VK_FORMAT_ASTC_5x5_SRGB_BLOCK, Shader::TexturePixelFormat::ASTC_2D_5X5_UNORM, Shader::TexturePixelFormat::ASTC_2D_5X5_SRGB},
-            {6, 5, VK_FORMAT_ASTC_6x5_UNORM_BLOCK, VK_FORMAT_ASTC_6x5_SRGB_BLOCK, Shader::TexturePixelFormat::ASTC_2D_6X5_UNORM, Shader::TexturePixelFormat::ASTC_2D_6X5_SRGB},
-            {6, 6, VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_FORMAT_ASTC_6x6_SRGB_BLOCK, Shader::TexturePixelFormat::ASTC_2D_6X6_UNORM, Shader::TexturePixelFormat::ASTC_2D_6X6_SRGB},
-            {8, 5, VK_FORMAT_ASTC_8x5_UNORM_BLOCK, VK_FORMAT_ASTC_8x5_SRGB_BLOCK, Shader::TexturePixelFormat::ASTC_2D_8X5_UNORM, Shader::TexturePixelFormat::ASTC_2D_8X5_SRGB},
-            {8, 6, VK_FORMAT_ASTC_8x6_UNORM_BLOCK, VK_FORMAT_ASTC_8x6_SRGB_BLOCK, Shader::TexturePixelFormat::ASTC_2D_8X6_UNORM, Shader::TexturePixelFormat::ASTC_2D_8X6_SRGB},
-            {8, 8, VK_FORMAT_ASTC_8x8_UNORM_BLOCK, VK_FORMAT_ASTC_8x8_SRGB_BLOCK, Shader::TexturePixelFormat::ASTC_2D_8X8_UNORM, Shader::TexturePixelFormat::ASTC_2D_8X8_SRGB},
-            {10, 5, VK_FORMAT_ASTC_10x5_UNORM_BLOCK, VK_FORMAT_ASTC_10x5_SRGB_BLOCK, Shader::TexturePixelFormat::ASTC_2D_10X5_UNORM, Shader::TexturePixelFormat::ASTC_2D_10X5_SRGB},
-            {10, 6, VK_FORMAT_ASTC_10x6_UNORM_BLOCK, VK_FORMAT_ASTC_10x6_SRGB_BLOCK, Shader::TexturePixelFormat::ASTC_2D_10X6_UNORM, Shader::TexturePixelFormat::ASTC_2D_10X6_SRGB},
-            {10, 8, VK_FORMAT_ASTC_10x8_UNORM_BLOCK, VK_FORMAT_ASTC_10x8_SRGB_BLOCK, Shader::TexturePixelFormat::ASTC_2D_10X8_UNORM, Shader::TexturePixelFormat::ASTC_2D_10X8_SRGB},
-            {10, 10, VK_FORMAT_ASTC_10x10_UNORM_BLOCK, VK_FORMAT_ASTC_10x10_SRGB_BLOCK, Shader::TexturePixelFormat::ASTC_2D_10X10_UNORM, Shader::TexturePixelFormat::ASTC_2D_10X10_SRGB},
-            {12, 10, VK_FORMAT_ASTC_12x10_UNORM_BLOCK, VK_FORMAT_ASTC_12x10_SRGB_BLOCK, Shader::TexturePixelFormat::ASTC_2D_12X10_UNORM, Shader::TexturePixelFormat::ASTC_2D_12X10_SRGB},
-            {12, 12, VK_FORMAT_ASTC_12x12_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK, Shader::TexturePixelFormat::ASTC_2D_12X12_UNORM, Shader::TexturePixelFormat::ASTC_2D_12X12_SRGB},
-        };
-        const auto &a = astc_tbl[fmt - 0x40u];
-        out.block_w = a.bw;
-        out.block_h = a.bh;
-        out.block_bytes = 16u;
-        out.vk_format = is_srgb ? a.srgb : a.unorm;
-        out.shader_format = is_srgb ? a.sh_srgb : a.sh_unorm;
-        return out;
     }
 
     return out;
@@ -1257,7 +1312,7 @@ TicDecodedFormat DecodeTicFormat(const uint32_t tic[8]) noexcept {
 
 Shader::TextureType DecodeTicTextureType(const uint32_t tic[8]) noexcept {
     const uint32_t header_version = (tic[2] >> 21) & 7u;
-    if (header_version == 1u) {
+    if (header_version == 0u && (tic[0] & 0x7Fu) != 0u) {
         return Shader::TextureType::Buffer;
     }
     const uint32_t ttype = (tic[4] >> 23) & 0xFu;
@@ -1272,6 +1327,19 @@ Shader::TextureType DecodeTicTextureType(const uint32_t tic[8]) noexcept {
     case 6u: return Shader::TextureType::Buffer;
     case 8u: return Shader::TextureType::ColorArrayCube;
     default: return Shader::TextureType::Color2D;
+    }
+}
+
+VkComponentSwizzle MapTicSwizzle(uint32_t src, bool is_depth) noexcept {
+    switch (src & 7u) {
+    case 0u: return VK_COMPONENT_SWIZZLE_ZERO;
+    case 2u: return VK_COMPONENT_SWIZZLE_R;
+    case 3u: return is_depth ? VK_COMPONENT_SWIZZLE_R : VK_COMPONENT_SWIZZLE_G;
+    case 4u: return VK_COMPONENT_SWIZZLE_B;
+    case 5u: return VK_COMPONENT_SWIZZLE_A;
+    case 6u:
+    case 7u: return VK_COMPONENT_SWIZZLE_ONE;
+    default: return VK_COMPONENT_SWIZZLE_IDENTITY;
     }
 }
 
@@ -2369,6 +2437,38 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
 
     const uint64_t tex_va = (static_cast<uint64_t>(tic[2] & 0xFFFFu) << 32) | static_cast<uint64_t>(tic[1]);
 
+    auto log_tic_once = [&](bool rt_hit, bool fb_rgba, bool ok) {
+        if (!GpuTraceEnabled()) return;
+        for (uint32_t i = 0u; i < gpu->trace.logged_tic_cnt; i++) {
+            if (gpu->trace.logged_tic_indices[i] == tic_idx) return;
+        }
+        if (gpu->trace.logged_tic_cnt >= 24u) return;
+        gpu->trace.logged_tic_indices[gpu->trace.logged_tic_cnt++] = tic_idx;
+        std::fprintf(
+            stderr,
+            "[GPU_TRACE] tic_dbg#%u idx=%u fmt=0x%02x rt=%u hv=%u swiz=(%u,%u,%u,%u) "
+            "dim=%ux%ux%u bl_h=%u tt=%u va=0x%llx rthit=%u fb=%u ok=%u\n",
+            gpu->trace.logged_tic_cnt,
+            tic_idx,
+            tic[0] & 0x7Fu,
+            (tic[0] >> 7) & 7u,
+            (tic[2] >> 21) & 7u,
+            (tic[0] >> 19) & 7u,
+            (tic[0] >> 22) & 7u,
+            (tic[0] >> 25) & 7u,
+            (tic[0] >> 28) & 7u,
+            (tic[4] & 0xFFFFu) + 1u,
+            (tic[5] & 0xFFFFu) + 1u,
+            ((tic[5] >> 16) & 0x3FFFu) + 1u,
+            (tic[3] >> 3) & 7u,
+            (tic[4] >> 23) & 0xFu,
+            static_cast<unsigned long long>(tex_va),
+            rt_hit ? 1u : 0u,
+            fb_rgba ? 1u : 0u,
+            ok ? 1u : 0u
+        );
+    };
+
     /* Multi-pass RT cache hit: expose rendered offscreen RT directly as a sampled texture */
     if (tex_va != 0u) {
         CachedRenderTarget *rt = FindCachedRtByGpuVa(gpu, tex_va);
@@ -2378,6 +2478,7 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                    VK_ACCESS_SHADER_READ_BIT)) {
                 rt->last_use_seq = ++gpu->rt_use_seq;
+                log_tic_once(true, false, true);
                 return &rt->sampled_proxy;
             }
         }
@@ -2386,6 +2487,7 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
     const uint32_t width = (tic[4] & 0xFFFFu) + 1u;
     const uint32_t height = (tic[5] & 0xFFFFu) + 1u;
     if (tex_va == 0 || width == 0 || height == 0 || width > 4096u || height > 4096u) {
+        log_tic_once(false, false, false);
         return nullptr;
     }
 
@@ -2395,12 +2497,20 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
     const uint64_t row_bytes = static_cast<uint64_t>(blocks_x) * dfmt.block_bytes;
     const uint64_t packed_bytes = static_cast<uint64_t>(blocks_y) * row_bytes;
     if (packed_bytes == 0 || packed_bytes > 128ULL * 1024ULL * 1024ULL) {
+        log_tic_once(false, false, false);
         return nullptr;
     }
 
     const uint32_t header_version = (tic[2] >> 21) & 7u;
-    const bool is_block_linear = (header_version == 2u || header_version == 5u);
+    const bool is_block_linear = (header_version == 3u || header_version == 4u);
     const uint32_t block_height_log2 = (tic[3] >> 3) & 7u;
+    const uint32_t max_mip_level = (tic[3] >> 28) & 0xFu;
+    uint32_t eff_bh_log2 = std::min(block_height_log2, 5u);
+    if (max_mip_level > 0u) {
+        while (eff_bh_log2 > 0u && (8u << (eff_bh_log2 - 1u)) >= blocks_y) {
+            eff_bh_log2--;
+        }
+    }
 
     uint64_t pitch = row_bytes;
     uint64_t total_guest_bytes = packed_bytes;
@@ -2412,11 +2522,12 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
             pitch = encoded_pitch ? encoded_pitch : row_bytes;
         }
         if (pitch < row_bytes || blocks_y > UINT64_MAX / pitch) {
+            log_tic_once(false, false, false);
             return nullptr;
         }
         total_guest_bytes = static_cast<uint64_t>(blocks_y) * pitch;
     } else {
-        const uint32_t block_h_gobs = 1u << std::min(block_height_log2, 5u);
+        const uint32_t block_h_gobs = 1u << eff_bh_log2;
         const uint32_t width_gobs = std::max(1u, static_cast<uint32_t>((row_bytes + 63ULL) / 64ULL));
         const uint32_t aligned_blocks_y = ((blocks_y + (8u * block_h_gobs - 1u)) / (8u * block_h_gobs)) * (8u * block_h_gobs);
         total_guest_bytes = static_cast<uint64_t>(width_gobs) * (aligned_blocks_y / 8u) * 512ULL;
@@ -2426,21 +2537,22 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
     uint32_t tsc[8]{};
     bool has_tsc = false;
     if (gpu->tsc_addr != 0) {
-        if (gpu->tsc_limit != 0u && tsc_idx > gpu->tsc_limit) {
-            return nullptr;
+        if (gpu->tsc_limit == 0u || tsc_idx <= gpu->tsc_limit) {
+            const uint64_t tsc_off = static_cast<uint64_t>(tsc_idx) * 32ULL;
+            if (gpu->tsc_addr <= UINT64_MAX - tsc_off &&
+                CopyFromGpuVa(gpu, gpu->tsc_addr + tsc_off, tsc, sizeof(tsc))) {
+                has_tsc = true;
+            } else {
+                std::memset(tsc, 0, sizeof(tsc));
+            }
         }
-        const uint64_t tsc_off = static_cast<uint64_t>(tsc_idx) * 32ULL;
-        if (gpu->tsc_addr > UINT64_MAX - tsc_off ||
-            !CopyFromGpuVa(gpu, gpu->tsc_addr + tsc_off, tsc, sizeof(tsc))) {
-            return nullptr;
-        }
-        has_tsc = true;
     }
 
     /* Fast O(1) texture cache key: TIC + TSC + dma_generation + 32-byte head/tail fingerprint */
     uint8_t sample_bytes[32]{};
     const uint64_t head_sz = std::min<uint64_t>(16ULL, total_guest_bytes);
     if (!CopyFromGpuVa(gpu, tex_va, sample_bytes, head_sz)) {
+        log_tic_once(false, false, false);
         return nullptr;
     }
     if (total_guest_bytes > 16ULL) {
@@ -2456,6 +2568,7 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
 
     auto it = gpu->texture_cache.find(key);
     if (it != gpu->texture_cache.end()) {
+        log_tic_once(false, false, true);
         return &it->second;
     }
 
@@ -2468,11 +2581,93 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
     if (vkGetPhysicalDeviceFormatProperties) {
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(phys, dfmt.vk_format, &fp);
-        if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0u) {
+        constexpr VkFormatFeatureFlags kReqFeatures =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if ((fp.optimalTilingFeatures & kReqFeatures) != kReqFeatures) {
             dfmt.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
             dfmt.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
             format_fallback_rgba = true;
         }
+    }
+
+    const bool synthetic_tic0 = ((tic[0] & 0x7Fu) == 0u && header_version == 0u);
+    const Shader::TextureType ttype = synthetic_tic0 ? Shader::TextureType::Color2D : DecodeTicTextureType(tic);
+    const uint32_t raw_depth = ((tic[5] >> 16) & 0x3FFFu) + 1u;
+
+    VkImageType img_type = VK_IMAGE_TYPE_2D;
+    VkImageCreateFlags img_flags = 0u;
+    VkExtent3D img_extent = {width, height, 1u};
+    uint32_t img_layers = 1u;
+    VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+
+    switch (ttype) {
+    case Shader::TextureType::Color1D:
+        img_type = VK_IMAGE_TYPE_1D;
+        img_extent = {width, 1u, 1u};
+        img_layers = 1u;
+        view_type = VK_IMAGE_VIEW_TYPE_1D;
+        break;
+    case Shader::TextureType::ColorArray1D:
+        img_type = VK_IMAGE_TYPE_1D;
+        img_extent = {width, 1u, 1u};
+        img_layers = std::clamp(raw_depth, 1u, 256u);
+        view_type = VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+        break;
+    case Shader::TextureType::ColorArray2D:
+        img_type = VK_IMAGE_TYPE_2D;
+        img_extent = {width, height, 1u};
+        img_layers = std::clamp(raw_depth, 1u, 256u);
+        view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        break;
+    case Shader::TextureType::ColorCube:
+        if (width == height) {
+            img_type = VK_IMAGE_TYPE_2D;
+            img_flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            img_extent = {width, height, 1u};
+            img_layers = 6u;
+            view_type = VK_IMAGE_VIEW_TYPE_CUBE;
+        }
+        break;
+    case Shader::TextureType::ColorArrayCube:
+        if (width == height) {
+            img_type = VK_IMAGE_TYPE_2D;
+            img_flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            img_extent = {width, height, 1u};
+            img_layers = 6u * std::clamp(raw_depth, 1u, 32u);
+            view_type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+        }
+        break;
+    case Shader::TextureType::Color3D:
+        img_type = VK_IMAGE_TYPE_3D;
+        img_extent = {width, height, std::clamp(raw_depth, 1u, 64u)};
+        img_layers = 1u;
+        view_type = VK_IMAGE_VIEW_TYPE_3D;
+        break;
+    case Shader::TextureType::Color2D:
+    case Shader::TextureType::Buffer:
+    default:
+        break;
+    }
+
+    const bool do_compact_d32s8 = dfmt.compact_d32s8_to_d32 && !format_fallback_rgba;
+    const bool upload_multi_layer =
+        (img_layers > 1u && img_type != VK_IMAGE_TYPE_3D && max_mip_level == 0u &&
+         !format_fallback_rgba && !do_compact_d32s8 &&
+         static_cast<uint64_t>(img_layers) * packed_bytes <= 32ULL * 1024ULL * 1024ULL);
+    const bool upload_multi_depth_3d =
+        (img_type == VK_IMAGE_TYPE_3D && img_extent.depth > 1u && max_mip_level == 0u &&
+         !format_fallback_rgba && !do_compact_d32s8 &&
+         static_cast<uint64_t>(img_extent.depth) * packed_bytes <= 32ULL * 1024ULL * 1024ULL);
+
+    VkDeviceSize staging_size = packed_bytes;
+    if (format_fallback_rgba) {
+        staging_size = static_cast<VkDeviceSize>(img_extent.width) * img_extent.height * 4ULL;
+    } else if (do_compact_d32s8) {
+        staging_size = static_cast<VkDeviceSize>(width) * height * 4ULL;
+    } else if (upload_multi_layer) {
+        staging_size = static_cast<VkDeviceSize>(img_layers) * packed_bytes;
+    } else if (upload_multi_depth_3d) {
+        staging_size = static_cast<VkDeviceSize>(img_extent.depth) * packed_bytes;
     }
 
     VkBuffer src_buf = VK_NULL_HANDLE;
@@ -2480,7 +2675,7 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
     VmaAllocationInfo src_info{};
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = format_fallback_rgba ? (static_cast<VkDeviceSize>(width) * height * 4ULL) : packed_bytes;
+    bci.size = staging_size;
     bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
@@ -2493,32 +2688,117 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
     if (vmaCreateBuffer(gpu->allocator, &bci, &vaci, &src_buf, &src_alloc, &src_info) != VK_SUCCESS ||
         !src_info.pMappedData) {
         if (src_buf) vmaDestroyBuffer(gpu->allocator, src_buf, src_alloc);
+        log_tic_once(false, format_fallback_rgba, false);
         return nullptr;
     }
 
-    uint8_t *dst_px = static_cast<uint8_t *>(src_info.pMappedData);
-    if (format_fallback_rgba) {
-        std::memset(dst_px, 0xFF, static_cast<size_t>(width) * height * 4u);
-    } else if (is_block_linear) {
-        std::vector<uint8_t> raw_bl(static_cast<size_t>(total_guest_bytes), 0u);
-        if (!CopyFromGpuVa(gpu, tex_va, raw_bl.data(), total_guest_bytes)) {
-            vmaDestroyBuffer(gpu->allocator, src_buf, src_alloc);
-            return nullptr;
+    auto read_2d_slice = [&](uint64_t slice_va, uint8_t *out_dst) -> bool {
+        if (is_block_linear) {
+            std::vector<uint8_t> raw_bl(static_cast<size_t>(total_guest_bytes), 0u);
+            if (!CopyFromGpuVa(gpu, slice_va, raw_bl.data(), total_guest_bytes)) {
+                return false;
+            }
+            DeswizzleBlockLinear2D(raw_bl.data(), raw_bl.size(), out_dst,
+                                   blocks_x, blocks_y, dfmt.block_bytes, eff_bh_log2);
+            return true;
         }
-        DeswizzleBlockLinear2D(raw_bl.data(), raw_bl.size(), dst_px,
-                               blocks_x, blocks_y, dfmt.block_bytes, block_height_log2);
-    } else if (pitch == row_bytes) {
-        if (!CopyFromGpuVa(gpu, tex_va, dst_px, packed_bytes)) {
-            vmaDestroyBuffer(gpu->allocator, src_buf, src_alloc);
-            return nullptr;
+        if (pitch == row_bytes) {
+            return CopyFromGpuVa(gpu, slice_va, out_dst, packed_bytes);
         }
-    } else {
         for (uint32_t y = 0; y < blocks_y; y++) {
-            if (!CopyFromGpuVa(gpu, tex_va + static_cast<uint64_t>(y) * pitch,
-                               dst_px + static_cast<size_t>(y) * row_bytes, row_bytes)) {
+            if (!CopyFromGpuVa(gpu, slice_va + static_cast<uint64_t>(y) * pitch,
+                               out_dst + static_cast<size_t>(y) * row_bytes, row_bytes)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    uint8_t *dst_px = static_cast<uint8_t *>(src_info.pMappedData);
+    uint32_t copy_layers = 1u;
+    uint32_t copy_depth = 1u;
+
+    if (format_fallback_rgba) {
+        std::memset(dst_px, 0xFF, static_cast<size_t>(staging_size));
+        copy_layers = img_layers;
+        copy_depth = img_extent.depth;
+    } else if (do_compact_d32s8) {
+        std::vector<uint8_t> raw_d32s8(static_cast<size_t>(packed_bytes), 0u);
+        if (!read_2d_slice(tex_va, raw_d32s8.data())) {
+            vmaDestroyBuffer(gpu->allocator, src_buf, src_alloc);
+            log_tic_once(false, format_fallback_rgba, false);
+            return nullptr;
+        }
+        const uint64_t texel_cnt = static_cast<uint64_t>(width) * height;
+        for (uint64_t i = 0; i < texel_cnt; i++) {
+            std::memcpy(dst_px + i * 4ULL, raw_d32s8.data() + i * 8ULL, 4u);
+        }
+    } else if (upload_multi_layer) {
+        if (!read_2d_slice(tex_va, dst_px)) {
+            vmaDestroyBuffer(gpu->allocator, src_buf, src_alloc);
+            log_tic_once(false, format_fallback_rgba, false);
+            return nullptr;
+        }
+        for (uint32_t l = 1u; l < img_layers; l++) {
+            uint8_t *layer_dst = dst_px + static_cast<size_t>(l) * packed_bytes;
+            const uint64_t layer_off = static_cast<uint64_t>(l) * total_guest_bytes;
+            if (tex_va > UINT64_MAX - layer_off || !read_2d_slice(tex_va + layer_off, layer_dst)) {
+                std::memset(layer_dst, 0, static_cast<size_t>(packed_bytes));
+            }
+        }
+        copy_layers = img_layers;
+    } else if (upload_multi_depth_3d) {
+        const uint32_t gob_d_log2 = (tic[3] >> 6) & 7u;
+        if (is_block_linear && gob_d_log2 > 0u) {
+            const uint32_t eff_bd_log2 = std::min(gob_d_log2, 5u);
+            const uint64_t total_3d_bytes = ComputeBlockLinearSurfaceSize(
+                static_cast<uint32_t>(row_bytes), blocks_y, img_extent.depth, eff_bh_log2, eff_bd_log2);
+            std::vector<uint8_t> raw_3d(static_cast<size_t>(total_3d_bytes), 0u);
+            if (CopyFromGpuVa(gpu, tex_va, raw_3d.data(), total_3d_bytes)) {
+                for (uint32_t z = 0; z < img_extent.depth; z++) {
+                    uint8_t *slice_dst = dst_px + static_cast<size_t>(z) * packed_bytes;
+                    for (uint32_t y = 0; y < blocks_y; y++) {
+                        uint8_t *row_dst = slice_dst + static_cast<size_t>(y) * row_bytes;
+                        for (uint32_t x_byte = 0; x_byte < row_bytes; x_byte += 16u) {
+                            const uint32_t chunk = std::min<uint32_t>(16u, static_cast<uint32_t>(row_bytes - x_byte));
+                            const size_t src_off = ComputeBlockLinearOffset(
+                                x_byte, y, z, static_cast<uint32_t>(row_bytes), blocks_y,
+                                eff_bh_log2, eff_bd_log2);
+                            if (src_off + chunk <= raw_3d.size()) {
+                                std::memcpy(row_dst + x_byte, raw_3d.data() + src_off, chunk);
+                            }
+                        }
+                    }
+                }
+                copy_depth = img_extent.depth;
+            } else {
+                if (!read_2d_slice(tex_va, dst_px)) {
+                    vmaDestroyBuffer(gpu->allocator, src_buf, src_alloc);
+                    log_tic_once(false, format_fallback_rgba, false);
+                    return nullptr;
+                }
+                copy_depth = 1u;
+            }
+        } else {
+            if (!read_2d_slice(tex_va, dst_px)) {
                 vmaDestroyBuffer(gpu->allocator, src_buf, src_alloc);
+                log_tic_once(false, format_fallback_rgba, false);
                 return nullptr;
             }
+            for (uint32_t z = 1u; z < img_extent.depth; z++) {
+                uint8_t *slice_dst = dst_px + static_cast<size_t>(z) * packed_bytes;
+                const uint64_t slice_off = static_cast<uint64_t>(z) * total_guest_bytes;
+                if (tex_va > UINT64_MAX - slice_off || !read_2d_slice(tex_va + slice_off, slice_dst)) {
+                    std::memset(slice_dst, 0, static_cast<size_t>(packed_bytes));
+                }
+            }
+            copy_depth = img_extent.depth;
+        }
+    } else {
+        if (!read_2d_slice(tex_va, dst_px)) {
+            vmaDestroyBuffer(gpu->allocator, src_buf, src_alloc);
+            log_tic_once(false, format_fallback_rgba, false);
+            return nullptr;
         }
     }
     vmaFlushAllocation(gpu->allocator, src_alloc, 0, VK_WHOLE_SIZE);
@@ -2529,11 +2809,12 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
 
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.flags = img_flags;
+    ici.imageType = img_type;
     ici.format = dfmt.vk_format;
-    ici.extent = {width, height, 1u};
+    ici.extent = img_extent;
     ici.mipLevels = 1u;
-    ici.arrayLayers = 1u;
+    ici.arrayLayers = img_layers;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -2544,6 +2825,7 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
     ivaci.usage = VMA_MEMORY_USAGE_AUTO;
     if (vmaCreateImage(gpu->allocator, &ici, &ivaci, &tex.image, &tex.alloc, nullptr) != VK_SUCCESS) {
         vmaDestroyBuffer(gpu->allocator, src_buf, src_alloc);
+        log_tic_once(false, format_fallback_rgba, false);
         return nullptr;
     }
 
@@ -2560,7 +2842,7 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
             break;
         }
 
-        VkImageSubresourceRange rng{dfmt.aspect, 0u, 1u, 0u, 1u};
+        VkImageSubresourceRange rng{dfmt.aspect, 0u, 1u, 0u, img_layers};
         VkImageMemoryBarrier b1{};
         b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         b1.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2573,11 +2855,28 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
         vkCmdPipelineBarrier(gpu->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &b1);
 
-        VkBufferImageCopy reg{};
-        reg.imageSubresource = {dfmt.aspect, 0u, 0u, 1u};
-        reg.imageExtent = {width, height, 1u};
-        vkCmdCopyBufferToImage(gpu->cmd_buf, src_buf, tex.image,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &reg);
+        if (format_fallback_rgba && (copy_layers > 1u || copy_depth > 1u)) {
+            std::vector<VkBufferImageCopy> regs;
+            regs.reserve(static_cast<size_t>(copy_layers) * copy_depth);
+            for (uint32_t l = 0u; l < copy_layers; l++) {
+                for (uint32_t z = 0u; z < copy_depth; z++) {
+                    VkBufferImageCopy reg{};
+                    reg.imageSubresource = {dfmt.aspect, 0u, l, 1u};
+                    reg.imageOffset = {0, 0, static_cast<int32_t>(z)};
+                    reg.imageExtent = {img_extent.width, img_extent.height, 1u};
+                    regs.push_back(reg);
+                }
+            }
+            vkCmdCopyBufferToImage(gpu->cmd_buf, src_buf, tex.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   static_cast<uint32_t>(regs.size()), regs.data());
+        } else {
+            VkBufferImageCopy reg{};
+            reg.imageSubresource = {dfmt.aspect, 0u, 0u, copy_layers};
+            reg.imageExtent = {img_extent.width, img_extent.height, copy_depth};
+            vkCmdCopyBufferToImage(gpu->cmd_buf, src_buf, tex.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &reg);
+        }
 
         VkImageMemoryBarrier b2{};
         b2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -2609,17 +2908,26 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
     vmaDestroyBuffer(gpu->allocator, src_buf, src_alloc);
     if (!upload_ok) {
         DestroyCachedTexture(dev, gpu->allocator, tex);
+        log_tic_once(false, format_fallback_rgba, false);
         return nullptr;
     }
 
     VkImageViewCreateInfo ivci{};
     ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     ivci.image = tex.image;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.viewType = view_type;
     ivci.format = dfmt.vk_format;
-    ivci.subresourceRange = {dfmt.aspect, 0u, 1u, 0u, 1u};
+    if (!synthetic_tic0 && !format_fallback_rgba) {
+        const bool is_depth = (dfmt.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
+        ivci.components.r = MapTicSwizzle((tic[0] >> 19) & 7u, is_depth);
+        ivci.components.g = MapTicSwizzle((tic[0] >> 22) & 7u, is_depth);
+        ivci.components.b = MapTicSwizzle((tic[0] >> 25) & 7u, is_depth);
+        ivci.components.a = MapTicSwizzle((tic[0] >> 28) & 7u, is_depth);
+    }
+    ivci.subresourceRange = {dfmt.aspect, 0u, 1u, 0u, img_layers};
     if (vkCreateImageView(dev, &ivci, nullptr, &tex.view) != VK_SUCCESS) {
         DestroyCachedTexture(dev, gpu->allocator, tex);
+        log_tic_once(false, format_fallback_rgba, false);
         return nullptr;
     }
 
@@ -2630,13 +2938,19 @@ const CachedTexture *GetOrUploadTexture(EdenVkMaxwellGpu *gpu, uint32_t tic_idx,
     sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     sci.addressModeU = MapMaxwellWrapMode(has_tsc ? (tsc[0] & 7u) : 2u);
     sci.addressModeV = MapMaxwellWrapMode(has_tsc ? ((tsc[0] >> 3) & 7u) : 2u);
-    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeW = MapMaxwellWrapMode(has_tsc ? ((tsc[0] >> 6) & 7u) : 2u);
+    if (has_tsc && ((tsc[0] >> 9) & 1u) != 0u) {
+        sci.compareEnable = VK_TRUE;
+        sci.compareOp = MapMaxwellCompareOp(((tsc[0] >> 10) & 7u) + 1u);
+    }
     sci.maxLod = 1.0f;
     if (vkCreateSampler(dev, &sci, nullptr, &tex.sampler) != VK_SUCCESS) {
         DestroyCachedTexture(dev, gpu->allocator, tex);
+        log_tic_once(false, format_fallback_rgba, false);
         return nullptr;
     }
 
+    log_tic_once(false, format_fallback_rgba, true);
     auto [inserted, _] = gpu->texture_cache.emplace(key, tex);
     return &inserted->second;
 }
@@ -3737,10 +4051,14 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                         uint8_t *dst_slice = ssbo_base + slice_idx * static_cast<size_t>(kSsboSlotSize);
                         std::memset(dst_slice, 0, static_cast<size_t>(kSsboSlotSize));
                         const uint64_t ssbo_va = ReadCbufU64(gpu, slot.stage_idx, slot.cbuf_index, slot.cbuf_offset);
-                        uint32_t ssbo_sz = ReadCbufU32(gpu, slot.stage_idx, slot.cbuf_index, slot.cbuf_offset + 8u);
+                        const uint64_t next_qword = ReadCbufU64(gpu, slot.stage_idx, slot.cbuf_index, slot.cbuf_offset + 8u);
+                        const uint32_t ssbo_sz_lo = static_cast<uint32_t>(next_qword & 0xFFFFFFFFULL);
+                        const uint32_t ssbo_sz_hi = static_cast<uint32_t>(next_qword >> 32);
+                        const uint64_t req_sz = (ssbo_sz_hi == 0u && ssbo_sz_lo != 0u)
+                                                    ? std::min<uint64_t>(ssbo_sz_lo, kSsboSlotSize)
+                                                    : kSsboSlotSize;
                         if (ssbo_va != 0u) {
-                            const uint64_t avail = ClampAvailableGpuBytes(
-                                gpu, ssbo_va, ssbo_sz ? std::min<uint64_t>(ssbo_sz, kSsboSlotSize) : kSsboSlotSize);
+                            const uint64_t avail = ClampAvailableGpuBytes(gpu, ssbo_va, req_sz);
                             if (avail > 0u) {
                                 (void)CopyFromGpuVa(gpu, ssbo_va, dst_slice, avail);
                             }
@@ -3798,7 +4116,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                             has_first_tex_handle = true;
                         }
                         const uint32_t tic_idx = raw_handle & 0xFFFFFu;
-                        const uint32_t tsc_idx = (raw_handle >> 20) & 0xFFFu;
+                        const uint32_t tsc_idx = gpu->sampler_binding_via_header ? tic_idx : ((raw_handle >> 20) & 0xFFFu);
                         const CachedTexture *tex = GetOrUploadTexture(gpu, tic_idx, tsc_idx);
                         if (tex) {
                             if (GpuTraceEnabled()) {
@@ -4581,7 +4899,7 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         case 3u: rb.color_dst = value; break;
         case 4u: rb.alpha_op = value; break;
         case 5u: rb.alpha_src = value; break;
-        case 7u: rb.alpha_dst = value; break;
+        case 6u: rb.alpha_dst = value; break;
         default: break;
         }
         return 0;
@@ -4701,6 +5019,9 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         return 0;
     case 0x048Bu:
         gpu->depth_height = value;
+        return 0;
+    case 0x048Du:
+        gpu->sampler_binding_via_header = (value & 1u) != 0u;
         return 0;
     case 0x04B3u:
         gpu->depth_test_enable = (value & 1u) != 0u;
@@ -6613,7 +6934,8 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
                 if (GpuTraceEnabled()) {
                     gpu->trace.present_rt_va_hit++;
                     if (gpu->trace.present_calls == 60ULL || gpu->trace.present_calls == 300ULL ||
-                        gpu->trace.present_calls == 600ULL || gpu->trace.present_calls == 900ULL) {
+                        gpu->trace.present_calls == 600ULL || gpu->trace.present_calls == 900ULL ||
+                        gpu->trace.present_calls == 1200ULL) {
                         TraceReadbackRtPixels(gpu, rt->color_images[0], rt->key.width, rt->key.height,
                                               gpu->trace.present_calls);
                     }
@@ -6650,7 +6972,8 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
         if (GpuTraceEnabled()) {
             gpu->trace.present_active_rt_hit++;
             if (gpu->trace.present_calls == 60ULL || gpu->trace.present_calls == 300ULL ||
-                gpu->trace.present_calls == 600ULL || gpu->trace.present_calls == 900ULL) {
+                gpu->trace.present_calls == 600ULL || gpu->trace.present_calls == 900ULL ||
+                gpu->trace.present_calls == 1200ULL) {
                 TraceReadbackRtPixels(gpu, gpu->color_images[0], gpu->target_w, gpu->target_h,
                                       gpu->trace.present_calls);
             }

@@ -72,6 +72,10 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "ExecuteDmaCopyLaunch",
             "ExecuteFermi2DBlit",
             "0xB1C0u",
+            "MapTicSwizzle",
+            "0x048Du",
+            "sampler_binding_via_header",
+            "case 6u: rb.alpha_dst = value;",
         ):
             self.assertIn(req_sym, mgpu_cpp)
 
@@ -678,13 +682,13 @@ int main() {
     std::memcpy(bl + 16, px01, 4);
     std::memcpy(bl + 20, px11, 4);
 
-    /* TIC[0] at +0x4000: format=0x08 (A8B8G8R8), r/g/b/a=UNORM(2), swizzle RGBA,
-       header_version=2 (BlockLinear), block_height_log2=0, 2x2 */
+    /* TIC[0] at +0x4000: format=0x08 (A8B8G8R8), r/g/b/a=UNORM(2), swizzle RGBA (2,3,4,5),
+       header_version=3 (BlockLinear), block_height_log2=0, 2x2 */
     const uint32_t tic0[8] = {
         0x08u | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) |
-            (1u << 19) | (2u << 22) | (3u << 25) | (4u << 28),
+            (2u << 19) | (3u << 22) | (4u << 25) | (5u << 28),
         static_cast<uint32_t>((G + 0x5000ULL) & 0xFFFFFFFFULL),
-        static_cast<uint32_t>(((G + 0x5000ULL) >> 32) & 0xFFFFu) | (2u << 21),
+        static_cast<uint32_t>(((G + 0x5000ULL) >> 32) & 0xFFFFu) | (3u << 21),
         0u,
         1u | (1u << 23), /* width=2, 2D */
         1u,              /* height=2 */
@@ -914,6 +918,560 @@ int main() {
                 ]
             )
             subprocess.check_call([str(bin_path)])
+
+    def test_tic_format_type_swizzle_host_cpp(self) -> None:
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+
+        def slice_between(start_marker: str, end_marker: str) -> str:
+            s = mgpu_cpp.index(start_marker)
+            e = mgpu_cpp.index(end_marker, s)
+            return mgpu_cpp[s:e]
+
+        tic_struct = slice_between("struct TicDecodedFormat {", "} // namespace")
+        tic_funcs = slice_between("TicDecodedFormat DecodeTicFormat(", "class MaxwellGraphicsEnv")
+
+        harness_head = r"""
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES
+#endif
+#include "vulkan/vulkan_core.h"
+#include "shader_recompiler/shader_info.h"
+#include <array>
+#include <cstdint>
+#include <cstdio>
+
+namespace {
+"""
+        harness_tail = r"""
+} // namespace
+
+int main() {
+    auto make_tic = [](uint32_t fmt, uint32_t r_type, uint32_t hv, bool srgb, uint32_t tt,
+                       uint32_t x_src = 2u, uint32_t z_src = 4u) {
+        std::array<uint32_t, 8> tic{};
+        tic[0] = (fmt & 0x7Fu) | ((r_type & 7u) << 7) | ((r_type & 7u) << 10) |
+                 ((r_type & 7u) << 13) | ((r_type & 7u) << 16) |
+                 ((x_src & 7u) << 19) | (3u << 22) | ((z_src & 7u) << 25) | (5u << 28);
+        tic[2] = (hv & 7u) << 21;
+        tic[4] = (srgb ? (1u << 22) : 0u) | ((tt & 0xFu) << 23);
+        return tic;
+    };
+
+    /* Synthetic --gpu-tex-test TIC (fmt=0, hv=0) */
+    {
+        uint32_t tic[8]{};
+        const auto d = DecodeTicFormat(tic);
+        if (d.vk_format != VK_FORMAT_R8G8B8A8_UNORM || d.block_bytes != 4u) return 1;
+    }
+
+    /* 0x07 X8B8G8R8 & 0x08 A8B8G8R8 must ignore old bogus BGRA swizzle hack */
+    for (uint32_t fmt : {0x07u, 0x08u}) {
+        const auto t_unorm = make_tic(fmt, 2u, 3u, false, 1u, 3u, 1u);
+        const auto d_unorm = DecodeTicFormat(t_unorm.data());
+        if (d_unorm.vk_format != VK_FORMAT_R8G8B8A8_UNORM ||
+            d_unorm.shader_format != Shader::TexturePixelFormat::A8B8G8R8_UNORM) return 2;
+
+        const auto t_srgb = make_tic(fmt, 2u, 3u, true, 1u, 3u, 1u);
+        const auto d_srgb = DecodeTicFormat(t_srgb.data());
+        if (d_srgb.vk_format != VK_FORMAT_R8G8B8A8_SRGB ||
+            d_srgb.shader_format != Shader::TexturePixelFormat::A8B8G8R8_SRGB) return 3;
+
+        const auto t_uint = make_tic(fmt, 4u, 3u, false, 1u);
+        if (DecodeTicFormat(t_uint.data()).vk_format != VK_FORMAT_R8G8B8A8_UINT ||
+            !DecodeTicFormat(t_uint.data()).is_integer) return 4;
+    }
+
+    /* Depth/stencil formats & D32S8 compaction */
+    for (uint32_t fmt : {0x0Du, 0x0Eu, 0x29u, 0x2Au, 0x2Bu}) {
+        const auto d = DecodeTicFormat(make_tic(fmt, 2u, 3u, false, 1u).data());
+        if (d.vk_format != VK_FORMAT_D24_UNORM_S8_UINT || d.aspect != VK_IMAGE_ASPECT_DEPTH_BIT) return 5;
+    }
+    if (DecodeTicFormat(make_tic(0x2Fu, 7u, 3u, false, 1u).data()).vk_format != VK_FORMAT_D32_SFLOAT) return 6;
+    {
+        const auto d = DecodeTicFormat(make_tic(0x30u, 7u, 3u, false, 1u).data());
+        if (d.vk_format != VK_FORMAT_D32_SFLOAT || d.block_bytes != 8u ||
+            !d.compact_d32s8_to_d32 || d.aspect != VK_IMAGE_ASPECT_DEPTH_BIT) return 7;
+    }
+    if (DecodeTicFormat(make_tic(0x3Au, 2u, 3u, false, 1u).data()).vk_format != VK_FORMAT_D16_UNORM) return 8;
+
+    /* R32, BC6H, 16-bit packed, BC7, G8R8, R16, R8, E5B9G9R9, B10G11R11 */
+    if (DecodeTicFormat(make_tic(0x0Fu, 7u, 3u, false, 1u).data()).vk_format != VK_FORMAT_R32_SFLOAT) return 9;
+    if (DecodeTicFormat(make_tic(0x0Fu, 4u, 3u, false, 1u).data()).vk_format != VK_FORMAT_R32_UINT) return 10;
+    if (DecodeTicFormat(make_tic(0x10u, 7u, 3u, false, 1u).data()).vk_format != VK_FORMAT_BC6H_SFLOAT_BLOCK) return 11;
+    if (DecodeTicFormat(make_tic(0x11u, 7u, 3u, false, 1u).data()).vk_format != VK_FORMAT_BC6H_UFLOAT_BLOCK) return 12;
+    if (DecodeTicFormat(make_tic(0x12u, 2u, 3u, false, 1u).data()).vk_format != VK_FORMAT_R4G4B4A4_UNORM_PACK16) return 13;
+    if (DecodeTicFormat(make_tic(0x14u, 2u, 3u, false, 1u).data()).vk_format != VK_FORMAT_A1R5G5B5_UNORM_PACK16) return 14;
+    if (DecodeTicFormat(make_tic(0x15u, 2u, 3u, false, 1u).data()).vk_format != VK_FORMAT_R5G6B5_UNORM_PACK16) return 15;
+    if (DecodeTicFormat(make_tic(0x17u, 2u, 3u, true, 1u).data()).vk_format != VK_FORMAT_BC7_SRGB_BLOCK) return 16;
+    if (DecodeTicFormat(make_tic(0x18u, 2u, 3u, false, 1u).data()).vk_format != VK_FORMAT_R8G8_UNORM) return 17;
+    if (DecodeTicFormat(make_tic(0x1Bu, 7u, 3u, false, 1u).data()).vk_format != VK_FORMAT_R16_SFLOAT) return 18;
+    if (DecodeTicFormat(make_tic(0x1Du, 2u, 3u, false, 1u).data()).vk_format != VK_FORMAT_R8_UNORM ||
+        DecodeTicFormat(make_tic(0x1Du, 2u, 3u, false, 1u).data()).block_bytes != 1u) return 19;
+    if (DecodeTicFormat(make_tic(0x20u, 7u, 3u, false, 1u).data()).vk_format != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) return 20;
+    if (DecodeTicFormat(make_tic(0x21u, 7u, 3u, false, 1u).data()).vk_format != VK_FORMAT_B10G11R11_UFLOAT_PACK32) return 21;
+
+    /* ASTC exact format code table (0x40..0x46, 0x50..0x57) */
+    struct AstcExpect { uint32_t fmt; uint32_t bw; uint32_t bh; VkFormat unorm; VkFormat srgb; };
+    const AstcExpect astc_cases[] = {
+        {0x40u, 4u, 4u, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK},
+        {0x41u, 5u, 5u, VK_FORMAT_ASTC_5x5_UNORM_BLOCK, VK_FORMAT_ASTC_5x5_SRGB_BLOCK},
+        {0x42u, 6u, 6u, VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_FORMAT_ASTC_6x6_SRGB_BLOCK},
+        {0x44u, 8u, 8u, VK_FORMAT_ASTC_8x8_UNORM_BLOCK, VK_FORMAT_ASTC_8x8_SRGB_BLOCK},
+        {0x45u, 10u, 10u, VK_FORMAT_ASTC_10x10_UNORM_BLOCK, VK_FORMAT_ASTC_10x10_SRGB_BLOCK},
+        {0x46u, 12u, 12u, VK_FORMAT_ASTC_12x12_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK},
+        {0x50u, 5u, 4u, VK_FORMAT_ASTC_5x4_UNORM_BLOCK, VK_FORMAT_ASTC_5x4_SRGB_BLOCK},
+        {0x51u, 6u, 5u, VK_FORMAT_ASTC_6x5_UNORM_BLOCK, VK_FORMAT_ASTC_6x5_SRGB_BLOCK},
+        {0x52u, 8u, 6u, VK_FORMAT_ASTC_8x6_UNORM_BLOCK, VK_FORMAT_ASTC_8x6_SRGB_BLOCK},
+        {0x53u, 10u, 8u, VK_FORMAT_ASTC_10x8_UNORM_BLOCK, VK_FORMAT_ASTC_10x8_SRGB_BLOCK},
+        {0x54u, 12u, 10u, VK_FORMAT_ASTC_12x10_UNORM_BLOCK, VK_FORMAT_ASTC_12x10_SRGB_BLOCK},
+        {0x55u, 8u, 5u, VK_FORMAT_ASTC_8x5_UNORM_BLOCK, VK_FORMAT_ASTC_8x5_SRGB_BLOCK},
+        {0x56u, 10u, 5u, VK_FORMAT_ASTC_10x5_UNORM_BLOCK, VK_FORMAT_ASTC_10x5_SRGB_BLOCK},
+        {0x57u, 10u, 6u, VK_FORMAT_ASTC_10x6_UNORM_BLOCK, VK_FORMAT_ASTC_10x6_SRGB_BLOCK},
+    };
+    for (const auto &c : astc_cases) {
+        const auto du = DecodeTicFormat(make_tic(c.fmt, 2u, 3u, false, 1u).data());
+        const auto ds = DecodeTicFormat(make_tic(c.fmt, 2u, 3u, true, 1u).data());
+        if (du.block_w != c.bw || du.block_h != c.bh || du.block_bytes != 16u ||
+            du.vk_format != c.unorm || ds.vk_format != c.srgb) return 22;
+    }
+
+    /* DecodeTicTextureType + MapTicSwizzle */
+    if (DecodeTicTextureType(make_tic(0x08u, 2u, 0u, false, 1u).data()) != Shader::TextureType::Buffer) return 23;
+    if (DecodeTicTextureType(make_tic(0x00u, 0u, 0u, false, 0u).data()) != Shader::TextureType::Color1D) return 24;
+    if (DecodeTicTextureType(make_tic(0x08u, 2u, 3u, false, 3u).data()) != Shader::TextureType::ColorCube) return 25;
+    if (DecodeTicTextureType(make_tic(0x08u, 2u, 3u, false, 8u).data()) != Shader::TextureType::ColorArrayCube) return 26;
+
+    if (MapTicSwizzle(0u, false) != VK_COMPONENT_SWIZZLE_ZERO ||
+        MapTicSwizzle(2u, false) != VK_COMPONENT_SWIZZLE_R ||
+        MapTicSwizzle(3u, false) != VK_COMPONENT_SWIZZLE_G ||
+        MapTicSwizzle(3u, true) != VK_COMPONENT_SWIZZLE_R ||
+        MapTicSwizzle(4u, false) != VK_COMPONENT_SWIZZLE_B ||
+        MapTicSwizzle(5u, false) != VK_COMPONENT_SWIZZLE_A ||
+        MapTicSwizzle(6u, false) != VK_COMPONENT_SWIZZLE_ONE ||
+        MapTicSwizzle(7u, false) != VK_COMPONENT_SWIZZLE_ONE) return 27;
+
+    std::printf("HOST_CPP_TIC_FMT_SWIZZLE_OK\n");
+    return 0;
+}
+"""
+        cpp_src = harness_head + "\n" + tic_struct + "\n" + tic_funcs + "\n" + harness_tail
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cpp_path = tdp / "host_tic_test.cpp"
+            cpp_path.write_text(cpp_src, encoding="utf-8")
+
+            if sys.platform == "win32":
+                vcvars = self._find_msvc_vcvars()
+                if not vcvars:
+                    self.skipTest("MSVC vcvars64.bat not found")
+                exe_path = tdp / "host_tic_test.exe"
+                build_cmd = (
+                    f'"{vcvars}" >nul && cl /nologo /std:c++20 /utf-8 /EHsc /W4 '
+                    f'/DFMT_HEADER_ONLY /DVK_NO_PROTOTYPES '
+                    f'/I"{RUNNER_DIR / "third_party"}" '
+                    f'/I"{RUNNER_DIR / "third_party" / "eden_common"}" '
+                    f'/I"{RUNNER_DIR / "third_party" / "fmt"}" '
+                    f'/I"{RUNNER_DIR / "third_party" / "boost"}" '
+                    f'"{cpp_path}" /Fe:"{exe_path}"'
+                )
+                subprocess.check_call(build_cmd, shell=True, cwd=td)
+                out = subprocess.check_output([str(exe_path)], text=True)
+                self.assertIn("HOST_CPP_TIC_FMT_SWIZZLE_OK", out)
+            else:
+                cxx = shutil.which("g++") or shutil.which("c++")
+                if not cxx:
+                    self.skipTest("No C++ compiler available")
+                bin_path = tdp / "host_tic_test"
+                subprocess.check_call([
+                    cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-DFMT_HEADER_ONLY", "-DVK_NO_PROTOTYPES",
+                    f"-isystem{RUNNER_DIR / 'third_party'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'eden_common'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'fmt'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'boost'}",
+                    str(cpp_path), "-o", str(bin_path),
+                ])
+                out = subprocess.check_output([str(bin_path)], text=True)
+                self.assertIn("HOST_CPP_TIC_FMT_SWIZZLE_OK", out)
+
+    def test_r8_blocklinear_swizzle_blend_sampler_binding_on_gpu(self) -> None:
+        if sys.platform == "win32":
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "build_win_runner", REPO_ROOT / "scripts" / "build_win_runner.py"
+            )
+            mod = importlib.util.module_from_spec(spec)
+            assert spec.loader is not None
+            spec.loader.exec_module(mod)
+            try:
+                zig_bin = mod.discover_zig()
+            except FileNotFoundError:
+                self.skipTest("Zig not found on Windows")
+            obj_dir = RUNNER_DIR / "build_obj_win"
+        else:
+            cxx = shutil.which("g++") or shutil.which("c++")
+            if not cxx:
+                self.skipTest("No C++ compiler available")
+            obj_dir = RUNNER_DIR / "build_obj"
+
+        if not obj_dir.exists():
+            self.skipTest(f"{obj_dir} not built yet")
+
+        objs = [
+            str(p)
+            for p in sorted(obj_dir.rglob("*.o"))
+            if p.name != "main.o"
+        ]
+        if not objs:
+            self.skipTest(f"No object files in {obj_dir}")
+
+        harness = r"""
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "gpu_edenvk.h"
+#include "edenvk_maxwell_gpu.h"
+#include "shader_recompiler/program_header.h"
+
+namespace {
+constexpr u64 kCtrlNoDep = 0x001FC000FC0007E0ULL;
+constexpr u64 kPredTrue = 7ULL << 16;
+
+constexpr u64 EncAld128(u32 dst, u32 off) {
+    return (0xEFD8ULL << 48) | (3ULL << 47) | (255ULL << 39) |
+           (u64(off & 0x3FFu) << 20) | kPredTrue | (255ULL << 8) | dst;
+}
+constexpr u64 EncAst128(u32 off, u32 src) {
+    return (0xEFF0ULL << 48) | (3ULL << 47) | (255ULL << 39) |
+           (u64(off & 0x3FFu) << 20) | kPredTrue | (255ULL << 8) | src;
+}
+constexpr u64 EncIpa(u32 dst, u32 attr) {
+    return (0xE0ULL << 56) | (u64(attr & 0xFFu) << 30) | kPredTrue | (255ULL << 8) | dst;
+}
+constexpr u64 EncTexs2d(u32 da, u32 db, u32 u, u32 v, u32 cbuf_off_w) {
+    return (0xD850ULL << 48) | (u64(cbuf_off_w & 0x1FFFu) << 36) |
+           (u64(db & 0xFFu) << 28) | (u64(v & 0xFFu) << 20) |
+           kPredTrue | (u64(u & 0xFFu) << 8) | da;
+}
+constexpr u64 EncExit() {
+    return (0xE300ULL << 48) | kPredTrue | 15ULL;
+}
+uint32_t PbInc(uint32_t m, uint32_t c, uint32_t sub = 0) {
+    return (1u << 29) | ((c & 0x1FFFu) << 16) | ((sub & 7u) << 13) | (m & 0x1FFFu);
+}
+uint32_t PbImm(uint32_t m, uint32_t v, uint32_t sub = 0) {
+    return (4u << 29) | ((v & 0x1FFFu) << 16) | ((sub & 7u) << 13) | (m & 0x1FFFu);
+}
+uint32_t FBits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+}
+uint32_t PackAttr(uint32_t stream, uint32_t off, uint32_t sz, uint32_t type) {
+    return (stream & 0x1Fu) | ((off & 0x3FFFu) << 7) | ((sz & 0x3Fu) << 21) | ((type & 7u) << 27);
+}
+uint64_t MakeGpfifoEntry(uint64_t gpu_va, uint32_t words) {
+    return (gpu_va & 0xFFFFFFFFFCULL) | (static_cast<uint64_t>(words & 0x1FFFFFu) << 42);
+}
+
+struct GmmuMap {
+    uint64_t gpu_base;
+    uint64_t guest_base_off;
+    uint64_t size;
+};
+
+bool TestGmmuResolve(void *ud, uint64_t gpu_va, uint64_t len, uint64_t *out_guest_va) {
+    auto *maps = static_cast<std::vector<GmmuMap> *>(ud);
+    for (const auto &m : *maps) {
+        if (gpu_va >= m.gpu_base && len <= m.size && (gpu_va - m.gpu_base) <= m.size - len) {
+            *out_guest_va = m.guest_base_off + (gpu_va - m.gpu_base);
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+int main() {
+    EdenVkContext vctx{};
+    if (edenvk_init_device(&vctx) != 0) return 10;
+
+    constexpr size_t kArenaSize = 512u * 1024u;
+    std::vector<uint8_t> arena(kArenaSize, 0u);
+    std::vector<GmmuMap> gmmu_maps = {
+        {0x400000000ULL, 0x0ULL, kArenaSize},
+    };
+    const uint64_t G = 0x400000000ULL;
+
+    Shader::ProgramHeader vs_sph{};
+    vs_sph.common0.sph_type.Assign(1u);
+    vs_sph.common0.version.Assign(3u);
+    vs_sph.common0.shader_type.Assign(1u);
+    std::memcpy(arena.data() + 0x0000, &vs_sph, sizeof(vs_sph));
+    const std::array<u64, 8> vs_words = {
+        kCtrlNoDep, EncAld128(0, 0x80), EncAld128(4, 0x90), EncAst128(0x70, 0),
+        kCtrlNoDep, EncAst128(0x80, 4), EncExit(), 0ULL,
+    };
+    std::memcpy(arena.data() + 0x0050, vs_words.data(), sizeof(vs_words));
+
+    Shader::ProgramHeader fs_sph{};
+    fs_sph.common0.sph_type.Assign(1u);
+    fs_sph.common0.version.Assign(3u);
+    fs_sph.common0.shader_type.Assign(5u);
+    fs_sph.ps.omap.target = 0xFu;
+    fs_sph.ps.imap_generic_vector[0].raw = 0xFFu;
+    std::memcpy(arena.data() + 0x1000, &fs_sph, sizeof(fs_sph));
+    const std::array<u64, 8> fs_words = {
+        kCtrlNoDep, EncIpa(4, 32), EncIpa(5, 33), EncTexs2d(0, 2, 4, 5, 0),
+        kCtrlNoDep, EncExit(), 0ULL, 0ULL,
+    };
+    std::memcpy(arena.data() + 0x1050, fs_words.data(), sizeof(fs_words));
+
+    struct Vert { float pos[4]; float uv[4]; };
+    /* Left half: u = 0.25 -> texel x=0 (0xC8); Right half: u = 1.25 -> Repeat wraps to x=0 (0xC8), Clamp gives x=1 (0x00) */
+    const std::array<Vert, 4> q_left = {{
+        {{-1.0f, -1.0f, 0.0f, 1.0f}, {0.25f, 0.25f, 0.0f, 0.0f}},
+        {{-1.0f,  1.0f, 0.0f, 1.0f}, {0.25f, 0.25f, 0.0f, 0.0f}},
+        {{ 0.0f,  1.0f, 0.0f, 1.0f}, {0.25f, 0.25f, 0.0f, 0.0f}},
+        {{ 0.0f, -1.0f, 0.0f, 1.0f}, {0.25f, 0.25f, 0.0f, 0.0f}},
+    }};
+    const std::array<Vert, 4> q_right = {{
+        {{ 0.0f, -1.0f, 0.0f, 1.0f}, {1.25f, 0.25f, 0.0f, 0.0f}},
+        {{ 0.0f,  1.0f, 0.0f, 1.0f}, {1.25f, 0.25f, 0.0f, 0.0f}},
+        {{ 1.0f,  1.0f, 0.0f, 1.0f}, {1.25f, 0.25f, 0.0f, 0.0f}},
+        {{ 1.0f, -1.0f, 0.0f, 1.0f}, {1.25f, 0.25f, 0.0f, 0.0f}},
+    }};
+    std::memcpy(arena.data() + 0x2000, q_left.data(), sizeof(q_left));
+    std::memcpy(arena.data() + 0x2100, q_right.data(), sizeof(q_right));
+    const uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+    std::memcpy(arena.data() + 0x2400, idx, sizeof(idx));
+
+    /* 2x2 R8 BlockLinear texture at +0x5000 (GOB offsets: (0,0)=0, (1,0)=1, (0,1)=16, (1,1)=17) */
+    uint8_t *bl = arena.data() + 0x5000;
+    bl[0] = 0xC8u;
+    bl[1] = 0x00u;
+    bl[16] = 0xC8u;
+    bl[17] = 0x00u;
+
+    /* TIC[1] at +0x4020: fmt=0x1D (R8), UNORM(2), Swizzle=(R=2,R=2,R=2,ONE_FLOAT=7), hv=3 (BlockLinear), 2x2 */
+    const uint32_t tic1[8] = {
+        0x1Du | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) |
+            (2u << 19) | (2u << 22) | (2u << 25) | (7u << 28),
+        static_cast<uint32_t>((G + 0x5000ULL) & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(((G + 0x5000ULL) >> 32) & 0xFFFFu) | (3u << 21),
+        0u,
+        1u | (1u << 23),
+        1u,
+        0u,
+        0u,
+    };
+    /* TSC[0] = ClampToEdge(2), TSC[1] = Repeat(0) */
+    const uint32_t tsc0[8] = {(2u << 6) | (2u << 3) | 2u, (1u << 4) | 1u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const uint32_t tsc1[8] = {0u, (1u << 4) | 1u, 0u, 0u, 0u, 0u, 0u, 0u};
+    std::memcpy(arena.data() + 0x4020, tic1, sizeof(tic1));
+    std::memcpy(arena.data() + 0x4100, tsc0, sizeof(tsc0));
+    std::memcpy(arena.data() + 0x4120, tsc1, sizeof(tsc1));
+
+    /* Handle at c[2][0]: tic_idx=1, handle bits [31:20]=0 (would hit Clamp TSC[0] unless 0x048D=1) */
+    const uint32_t handle = 1u;
+    std::memcpy(arena.data() + 0x3000, &handle, sizeof(handle));
+
+    std::vector<uint32_t> pb;
+    auto push = [&](uint32_t w) { pb.push_back(w); };
+
+    push(PbInc(0x0200u, 5u));
+    push(static_cast<uint32_t>((G + 0x10000ULL) >> 32));
+    push(static_cast<uint32_t>((G + 0x10000ULL) & 0xFFFFFFFFULL));
+    push(64u); push(64u); push(0xC7u);
+    /* Clear color (0, 0, 0, 0.5) */
+    push(PbInc(0x0360u, 4u)); push(FBits(0.0f)); push(FBits(0.0f)); push(FBits(0.0f)); push(FBits(0.5f));
+    push(PbImm(0x0674u, 0x3Fu));
+
+    /* SamplerBinding = ViaHeaderBinding (0x048D = 1), BlendPerTarget = 1 (0x04B9 = 1) */
+    push(PbImm(0x048Du, 1u));
+    push(PbImm(0x04B9u, 1u));
+    push(PbImm(0x04D8u, 1u));
+
+    push(PbImm(0x0982u, 2u));
+    push(PbInc(0x0557u, 3u));
+    push(static_cast<uint32_t>((G + 0x4100ULL) >> 32));
+    push(static_cast<uint32_t>((G + 0x4100ULL) & 0xFFFFFFFFULL));
+    push(2u);
+    push(PbInc(0x055Du, 3u));
+    push(static_cast<uint32_t>((G + 0x4000ULL) >> 32));
+    push(static_cast<uint32_t>((G + 0x4000ULL) & 0xFFFFFFFFULL));
+    push(2u);
+    push(PbInc(0x0582u, 2u));
+    push(static_cast<uint32_t>((G + 0x0000ULL) >> 32));
+    push(static_cast<uint32_t>((G + 0x0000ULL) & 0xFFFFFFFFULL));
+    push(PbInc(0x0810u, 2u)); push(0x11u); push(0x0000u);
+    push(PbInc(0x0850u, 2u)); push(0x51u); push(0x1000u);
+    push(PbInc(0x08E0u, 3u)); push(256u);
+    push(static_cast<uint32_t>((G + 0x3000ULL) >> 32));
+    push(static_cast<uint32_t>((G + 0x3000ULL) & 0xFFFFFFFFULL));
+    push(PbImm(0x0924u, (2u << 4) | 1u));
+
+    push(PbInc(0x0458u, 2u));
+    push(PackAttr(0u, 0u, 0x01u, 7u));
+    push(PackAttr(0u, 16u, 0x01u, 7u));
+
+    /* Draw 1 (left half): BlendPerTarget RT0 alpha_src=ZERO(0x4000), alpha_dst=ONE(0x4001) via 0x0786 -> A=128 */
+    push(PbInc(0x0780u, 7u));
+    push(1u);      /* separate_alpha */
+    push(1u);      /* color_op = ADD */
+    push(0x4001u); /* color_src = ONE */
+    push(0x4000u); /* color_dst = ZERO */
+    push(1u);      /* alpha_op = ADD */
+    push(0x4000u); /* alpha_src = ZERO */
+    push(0x4001u); /* alpha_dst = ONE (0x0786) */
+
+    push(PbInc(0x0700u, 4u));
+    push((1u << 12) | 32u);
+    push(static_cast<uint32_t>((G + 0x2000ULL) >> 32));
+    push(static_cast<uint32_t>((G + 0x2000ULL) & 0xFFFFFFFFULL));
+    push(0u);
+    push(PbInc(0x07C0u, 2u));
+    push(static_cast<uint32_t>((G + 0x2000ULL + sizeof(q_left) - 1u) >> 32));
+    push(static_cast<uint32_t>((G + 0x2000ULL + sizeof(q_left) - 1u) & 0xFFFFFFFFULL));
+    push(PbImm(0x0586u, 4u));
+    push(PbInc(0x05F2u, 7u));
+    push(static_cast<uint32_t>((G + 0x2400ULL) >> 32));
+    push(static_cast<uint32_t>((G + 0x2400ULL) & 0xFFFFFFFFULL));
+    push(0u); push(sizeof(idx)); push(1u); push(0u); push(6u);
+    push(PbImm(0x0585u, 0u));
+
+    /* Draw 2 (right half): BlendPerTarget RT0 alpha_dst=ZERO(0x4000) via 0x0786 -> A=0, UV=1.25 tests TSC[1] */
+    push(PbInc(0x0786u, 1u));
+    push(0x4000u); /* alpha_dst = ZERO */
+    push(PbInc(0x0700u, 4u));
+    push((1u << 12) | 32u);
+    push(static_cast<uint32_t>((G + 0x2100ULL) >> 32));
+    push(static_cast<uint32_t>((G + 0x2100ULL) & 0xFFFFFFFFULL));
+    push(0u);
+    push(PbInc(0x07C0u, 2u));
+    push(static_cast<uint32_t>((G + 0x2100ULL + sizeof(q_right) - 1u) >> 32));
+    push(static_cast<uint32_t>((G + 0x2100ULL + sizeof(q_right) - 1u) & 0xFFFFFFFFULL));
+    push(PbImm(0x0586u, 4u));
+    push(PbInc(0x05F2u, 7u));
+    push(static_cast<uint32_t>((G + 0x2400ULL) >> 32));
+    push(static_cast<uint32_t>((G + 0x2400ULL) & 0xFFFFFFFFULL));
+    push(0u); push(sizeof(idx)); push(1u); push(0u); push(6u);
+    push(PbImm(0x0585u, 0u));
+
+    std::memcpy(arena.data() + 0x6000, pb.data(), pb.size() * sizeof(uint32_t));
+    const uint64_t gpfifo[1] = {
+        MakeGpfifoEntry(G + 0x6000ULL, static_cast<uint32_t>(pb.size())),
+    };
+
+    EdenVkMaxwellGpu *gpu = edenvk_maxwell_gpu_create(&vctx, arena.data(), kArenaSize, nullptr);
+    if (!gpu) return 11;
+    edenvk_set_gmmu_resolver(gpu, TestGmmuResolve, &gmmu_maps);
+
+    int rc = 12;
+    if (edenvk_maxwell_gpu_submit_gpfifo(gpu, gpfifo, 1u) == 0 &&
+        edenvk_maxwell_gpu_present(gpu, 0u) == 0) {
+        const uint8_t *rt = arena.data() + 0x10000;
+        const uint8_t *pl = rt + (32u * 64u + 16u) * 4u;
+        const uint8_t *pr = rt + (32u * 64u + 48u) * 4u;
+        auto diff = [](uint8_t a, uint8_t b) -> uint32_t {
+            return static_cast<uint32_t>(a > b ? (a - b) : (b - a));
+        };
+        const bool left_grey = (pl[0] >= 180u && pl[1] >= 180u && pl[2] >= 180u &&
+                                diff(pl[0], pl[1]) <= 3u && diff(pl[1], pl[2]) <= 3u);
+        const bool right_grey = (pr[0] >= 180u && pr[1] >= 180u && pr[2] >= 180u &&
+                                 diff(pr[0], pr[1]) <= 3u && diff(pr[1], pr[2]) <= 3u);
+        const bool alpha_one_ok = diff(pl[3], 128u) <= 3u;
+        const bool alpha_zero_ok = pr[3] <= 3u;
+        if (left_grey && right_grey && alpha_one_ok && alpha_zero_ok) {
+            std::printf("R8_BL_SWIZZLE_BLEND_SAMPLER_OK pl=%u,%u,%u,%u pr=%u,%u,%u,%u\n",
+                        pl[0], pl[1], pl[2], pl[3], pr[0], pr[1], pr[2], pr[3]);
+            rc = 0;
+        } else {
+            std::fprintf(stderr, "Mismatch pl=%u,%u,%u,%u pr=%u,%u,%u,%u\n",
+                         pl[0], pl[1], pl[2], pl[3], pr[0], pr[1], pr[2], pr[3]);
+            rc = 13;
+        }
+    }
+
+    edenvk_maxwell_gpu_destroy(gpu);
+    edenvk_destroy_device(&vctx);
+    return rc;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cpp_path = tdp / "r8_swizzle_blend_sampler_test.cpp"
+            cpp_path.write_text(harness, encoding="utf-8")
+
+            if sys.platform == "win32":
+                rsp_path = tdp / "objs.rsp"
+                rsp_path.write_text(
+                    "\n".join(Path(p).as_posix() for p in objs) + "\n",
+                    encoding="utf-8",
+                )
+                bin_path = tdp / "r8_swizzle_blend_sampler_test.exe"
+                cmd = [
+                    str(zig_bin),
+                    "c++",
+                    "-target", "x86_64-windows-gnu",
+                    "-std=c++20",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-DFMT_HEADER_ONLY",
+                    "-DVK_NO_PROTOTYPES",
+                    "-DWIN32_LEAN_AND_MEAN",
+                    "-DNOMINMAX",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{GPU_DIR}",
+                    f"-isystem{RUNNER_DIR / 'third_party'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'vma'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'externals' / 'SPIRV-Headers' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'eden_common'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'fmt'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'boost'}",
+                    str(cpp_path),
+                    f"@{rsp_path.as_posix()}",
+                    "-luser32", "-lkernel32", "-lole32", "-lwinmm", "-luuid", "-lgdi32",
+                    "-o", str(bin_path),
+                ]
+            else:
+                bin_path = tdp / "r8_swizzle_blend_sampler_test"
+                cmd = [
+                    cxx,
+                    "-std=c++20",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-pthread",
+                    "-DFMT_HEADER_ONLY",
+                    "-DVK_NO_PROTOTYPES",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{GPU_DIR}",
+                    f"-isystem{RUNNER_DIR / 'third_party'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'vma'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'externals' / 'SPIRV-Headers' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'eden_common'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'fmt'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'boost'}",
+                    str(cpp_path),
+                    *objs,
+                    "-ldl", "-lm",
+                    "-o", str(bin_path),
+                ]
+            subprocess.check_call(cmd)
+            out = subprocess.check_output([str(bin_path)], text=True)
+            self.assertIn("R8_BL_SWIZZLE_BLEND_SAMPLER_OK", out)
 
 
 if __name__ == "__main__":
