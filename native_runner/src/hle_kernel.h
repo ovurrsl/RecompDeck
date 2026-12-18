@@ -152,7 +152,8 @@ typedef enum {
     HLE_HANDLE_NFP_USER         = 0x104B,
     HLE_HANDLE_NFP_EVENT        = 0x104C,
     HLE_HANDLE_MM               = 0x104D,
-    HLE_HANDLE_STUB_SVC         = 0x104E
+    HLE_HANDLE_STUB_SVC         = 0x104E,
+    HLE_HANDLE_HID_VIB_LIST     = 0x104F
 } hle_handle_t;
 
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size);
