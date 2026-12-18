@@ -22,6 +22,15 @@ typedef enum DeckDeviceProfile {
     DECK_PROFILE_STEAM_MACHINE_2026 = 3
 } DeckDeviceProfile;
 
+typedef struct SteamOSTelemetry {
+    float apu_watts;
+    float temp_c;
+    int battery_pct;         /* 0..100, or -1 if no battery is present */
+    bool battery_charging;
+    uint32_t gpu_mhz;
+    uint32_t cpu_mhz;
+} SteamOSTelemetry;
+
 typedef struct DockState {
     bool external_display_connected;
     bool external_controller_present;
@@ -46,11 +55,23 @@ typedef struct DockState {
     char limiter_last_text[128];
     uint64_t last_present_ns;
     uint32_t limiter_poll_counter;
+    SteamOSTelemetry telemetry;
+    uint64_t telemetry_last_poll_ns;
 } DockState;
 
 typedef DockState DeckDisplayState;
 
 void dock_state_init(DockState *state);
+void dock_telemetry_init(SteamOSTelemetry *telemetry);
+bool dock_poll_steamos_telemetry_from_roots(
+    DockState *state,
+    uint64_t now_ns,
+    const char *hwmon_root,
+    const char *power_supply_root,
+    const char *cpu_cur_freq_path,
+    const char *drm_sclk_path
+);
+bool dock_poll_steamos_telemetry(DockState *state, uint64_t now_ns);
 void dock_update_display_and_controller(
     DockState *state,
     bool hdmi_connected,

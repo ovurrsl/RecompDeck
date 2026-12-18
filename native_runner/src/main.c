@@ -624,7 +624,9 @@ static void handle_ipc_client(RunnerIpcContext *ctx, int client_fd) {
         }
     }
 
-    char resp[1024];
+    (void)dock_poll_steamos_telemetry(&ctx->dock_state, host_monotonic_ns());
+
+    char resp[1536];
     snprintf(
         resp,
         sizeof(resp),
@@ -633,7 +635,9 @@ static void handle_ipc_client(RunnerIpcContext *ctx, int client_fd) {
         "\"fsr31_fg\":%s,\"r5_turbo\":%u,\"time_travel_sec\":%lld,\"frozen_for_sleep\":%s,"
         "\"accumulated_sleep_ns\":%llu,\"developer_mode\":%s,\"telemetry_mode\":%d,"
         "\"device_profile\":\"%s\",\"max_refresh_hz\":%u,\"target_fps_cap\":%u,"
-        "\"vrr_supported\":%s,\"dynamic_fps_limiter\":%s,\"hdr_supported\":%s}\n",
+        "\"vrr_supported\":%s,\"dynamic_fps_limiter\":%s,\"hdr_supported\":%s,"
+        "\"apu_watts\":%.1f,\"temp_c\":%.1f,\"battery_pct\":%d,\"battery_charging\":%s,"
+        "\"gpu_mhz\":%u,\"cpu_mhz\":%u}\n",
         ctx->title_id ? ctx->title_id : "0000000000000000",
         ctx->dock_state.gamescope_refresh_hz,
         ctx->dock_state.external_display_connected ? "true" : "false",
@@ -653,7 +657,13 @@ static void handle_ipc_client(RunnerIpcContext *ctx, int client_fd) {
         ctx->dock_state.target_fps_cap,
         ctx->dock_state.vrr_supported ? "true" : "false",
         ctx->dock_state.dynamic_fps_limiter ? "true" : "false",
-        ctx->dock_state.hdr_supported ? "true" : "false"
+        ctx->dock_state.hdr_supported ? "true" : "false",
+        (double)ctx->dock_state.telemetry.apu_watts,
+        (double)ctx->dock_state.telemetry.temp_c,
+        ctx->dock_state.telemetry.battery_pct,
+        ctx->dock_state.telemetry.battery_charging ? "true" : "false",
+        ctx->dock_state.telemetry.gpu_mhz,
+        ctx->dock_state.telemetry.cpu_mhz
     );
     pthread_mutex_unlock(&ctx->lock);
 

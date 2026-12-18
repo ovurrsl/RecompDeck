@@ -30,6 +30,12 @@ export interface RunnerStatus {
   vrr_supported?: boolean;
   dynamic_fps_limiter?: boolean;
   hdr_supported?: boolean;
+  apu_watts?: number;
+  temp_c?: number;
+  battery_pct?: number;
+  battery_charging?: boolean;
+  gpu_mhz?: number;
+  cpu_mhz?: number;
 }
 
 export const SimpleGameDrawer: React.FC = () => {
@@ -53,6 +59,12 @@ export const SimpleGameDrawer: React.FC = () => {
     vrr_supported: false,
     dynamic_fps_limiter: false,
     hdr_supported: false,
+    apu_watts: 0,
+    temp_c: 0,
+    battery_pct: -1,
+    battery_charging: false,
+    gpu_mhz: 0,
+    cpu_mhz: 0,
   });
 
   const refreshStatus = () => {
@@ -201,10 +213,32 @@ export const SimpleGameDrawer: React.FC = () => {
       </PanelSection>
 
       {status.developer_mode && (
-        <DevTelemetryDrawer
-          telemetryMode={status.telemetry_mode ?? 0}
-          onChangeMode={(nextMode) => setStatus((s) => ({ ...s, telemetry_mode: nextMode }))}
-        />
+        <>
+          {status.running && (
+            <PanelSection title="Performance Telemetry">
+              <PanelSectionRow>
+                <div style={{ fontSize: "12px", fontFamily: "monospace", opacity: 0.9 }}>
+                  {`${status.fps.toFixed(1)} FPS | ${(status.apu_watts ?? 0).toFixed(1)} W | ${(status.temp_c ?? 0).toFixed(0)} °C | ${
+                    (status.battery_pct ?? -1) >= 0
+                      ? `${status.battery_pct}%${status.battery_charging ? "+" : ""}`
+                      : "AC"
+                  }`}
+                </div>
+              </PanelSectionRow>
+              {((status.gpu_mhz ?? 0) > 0 || (status.cpu_mhz ?? 0) > 0) && (
+                <PanelSectionRow>
+                  <div style={{ fontSize: "11px", opacity: 0.75 }}>
+                    {`GPU ${status.gpu_mhz ?? 0} MHz · CPU ${status.cpu_mhz ?? 0} MHz`}
+                  </div>
+                </PanelSectionRow>
+              )}
+            </PanelSection>
+          )}
+          <DevTelemetryDrawer
+            telemetryMode={status.telemetry_mode ?? 0}
+            onChangeMode={(nextMode) => setStatus((s) => ({ ...s, telemetry_mode: nextMode }))}
+          />
+        </>
       )}
     </>
   );

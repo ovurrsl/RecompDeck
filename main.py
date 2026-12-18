@@ -599,6 +599,12 @@ class Plugin:
             "vrr_supported": False,
             "dynamic_fps_limiter": False,
             "hdr_supported": False,
+            "apu_watts": 0.0,
+            "temp_c": 0.0,
+            "battery_pct": -1,
+            "battery_charging": False,
+            "gpu_mhz": 0,
+            "cpu_mhz": 0,
         }
         if not os.path.exists(IPC_SOCK_PATH):
             return default_state

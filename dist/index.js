@@ -8,7 +8,7 @@
     "api_version": 1,
     "publish": {
       "tags": ["emulation", "recompilation", "arm64", "vulkan"],
-      "description": "Native static recompilation engine and launcher for Steam Deck (100% Native Linux ELF, RADV Vulkan, zero Proton).",
+      "description": "Native ARM64-to-x86_64 static recompilation engine and Decky Loader plugin for SteamOS (Steam Deck LCD, Steam Deck OLED, and Steam Machine 2026) — native Linux ELF with RADV Vulkan.",
       "image": ""
     }
   }
@@ -240,6 +240,12 @@
           vrr_supported: false,
           dynamic_fps_limiter: false,
           hdr_supported: false,
+          apu_watts: 0,
+          temp_c: 0,
+          battery_pct: -1,
+          battery_charging: false,
+          gpu_mhz: 0,
+          cpu_mhz: 0,
       });
       const refreshStatus = () => {
           call("get_runner_status")
@@ -336,7 +342,15 @@
                           setStatus((s) => ({ ...s, developer_mode: val, telemetry_mode: val ? s.telemetry_mode : 0 }));
                           call("set_developer_mode", val);
                       } }))),
-          status.developer_mode && (React.createElement(DevTelemetryDrawer, { telemetryMode: status.telemetry_mode ?? 0, onChangeMode: (nextMode) => setStatus((s) => ({ ...s, telemetry_mode: nextMode })) }))));
+          status.developer_mode && (React.createElement(React.Fragment, null,
+              status.running && (React.createElement(ui.PanelSection, { title: "Performance Telemetry" },
+                  React.createElement(ui.PanelSectionRow, null,
+                      React.createElement("div", { style: { fontSize: "12px", fontFamily: "monospace", opacity: 0.9 } }, `${status.fps.toFixed(1)} FPS | ${(status.apu_watts ?? 0).toFixed(1)} W | ${(status.temp_c ?? 0).toFixed(0)} °C | ${(status.battery_pct ?? -1) >= 0
+                        ? `${status.battery_pct}%${status.battery_charging ? "+" : ""}`
+                        : "AC"}`)),
+                  ((status.gpu_mhz ?? 0) > 0 || (status.cpu_mhz ?? 0) > 0) && (React.createElement(ui.PanelSectionRow, null,
+                      React.createElement("div", { style: { fontSize: "11px", opacity: 0.75 } }, `GPU ${status.gpu_mhz ?? 0} MHz · CPU ${status.cpu_mhz ?? 0} MHz`))))),
+              React.createElement(DevTelemetryDrawer, { telemetryMode: status.telemetry_mode ?? 0, onChangeMode: (nextMode) => setStatus((s) => ({ ...s, telemetry_mode: nextMode })) })))));
   };
 
   // SPDX-License-Identifier: MIT

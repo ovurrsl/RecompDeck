@@ -8,6 +8,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifdef __linux__
+#include <dirent.h>
+#endif
 
 static uint64_t dock_fnv1a_64(const char *s, size_t len) {
     uint64_t h = 14695981039346656037ULL;
@@ -142,6 +145,8 @@ void dock_state_init(DockState *state) {
     memset(state->limiter_last_text, 0, sizeof(state->limiter_last_text));
     state->last_present_ns = 0u;
     state->limiter_poll_counter = 0u;
+    dock_telemetry_init(&state->telemetry);
+    state->telemetry_last_poll_ns = 0ULL;
 }
 
 void dock_update_display_and_controller(
@@ -426,4 +431,231 @@ void dock_on_frame_presented(DockState *state, uint64_t now_ns) {
         state->limiter_poll_counter = 0u;
         (void)dock_poll_gamescope_limiter(state);
     }
+}
+
+void dock_telemetry_init(SteamOSTelemetry *telemetry) {
+    if (!telemetry) return;
+    telemetry->apu_watts = 0.0f;
+    telemetry->temp_c = 0.0f;
+    telemetry->battery_pct = -1;
+    telemetry->battery_charging = false;
+    telemetry->gpu_mhz = 0u;
+    telemetry->cpu_mhz = 0u;
+}
+
+#ifdef __linux__
+static bool dock_join_path(char *out, size_t out_cap, const char *dir, const char *leaf) {
+    if (!out || out_cap == 0u || !dir || !leaf) return false;
+    int written = snprintf(out, out_cap, "%s/%s", dir, leaf);
+    return written > 0 && (size_t)written < out_cap;
+}
+
+static bool dock_read_u64_file(const char *path, uint64_t *out_val) {
+    if (!path || !out_val) return false;
+    char buf[64];
+    if (!dock_read_trimmed_file(path, buf, sizeof(buf))) return false;
+    errno = 0;
+    char *endptr = NULL;
+    unsigned long long parsed = strtoull(buf, &endptr, 10);
+    if (errno != 0 || endptr == buf || *endptr != '\0') return false;
+    *out_val = (uint64_t)parsed;
+    return true;
+}
+
+static bool dock_parse_pp_dpm_sclk_mhz(const char *path, uint32_t *out_mhz) {
+    if (!path || !out_mhz) return false;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    char line[128];
+    bool found = false;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (strchr(line, '*') == NULL) continue;
+        const char *colon = strchr(line, ':');
+        if (!colon) continue;
+        const char *p = colon + 1;
+        while (*p && isspace((unsigned char)*p)) p++;
+        char *endptr = NULL;
+        unsigned long val = strtoul(p, &endptr, 10);
+        if (endptr != p) {
+            *out_mhz = (uint32_t)val;
+            found = true;
+            break;
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
+static void dock_poll_hwmon_root(const char *hwmon_root, SteamOSTelemetry *out) {
+    if (!hwmon_root || !hwmon_root[0] || !out) return;
+    DIR *dir = opendir(hwmon_root);
+    if (!dir) return;
+
+    float k10_temp = 0.0f;
+    float amdgpu_temp = 0.0f;
+    float acpi_temp = 0.0f;
+    bool has_k10_temp = false;
+    bool has_amdgpu_temp = false;
+    bool has_acpi_temp = false;
+
+    struct dirent *ent = NULL;
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char hwmon_dir[512];
+        char name_path[576];
+        char name_buf[64];
+        if (!dock_join_path(hwmon_dir, sizeof(hwmon_dir), hwmon_root, ent->d_name)) continue;
+        if (!dock_join_path(name_path, sizeof(name_path), hwmon_dir, "name")) continue;
+        if (!dock_read_trimmed_file(name_path, name_buf, sizeof(name_buf))) continue;
+
+        if (strcmp(name_buf, "amdgpu") == 0) {
+            char pwr_path[576];
+            char freq_path[576];
+            char temp_path[576];
+            uint64_t val = 0ULL;
+            if (dock_join_path(pwr_path, sizeof(pwr_path), hwmon_dir, "power1_average") &&
+                dock_read_u64_file(pwr_path, &val)) {
+                out->apu_watts = (float)val / 1000000.0f;
+            }
+            if (dock_join_path(freq_path, sizeof(freq_path), hwmon_dir, "freq1_input") &&
+                dock_read_u64_file(freq_path, &val)) {
+                out->gpu_mhz = (uint32_t)(val / 1000000ULL);
+            }
+            if (dock_join_path(temp_path, sizeof(temp_path), hwmon_dir, "temp1_input") &&
+                dock_read_u64_file(temp_path, &val)) {
+                amdgpu_temp = (float)val / 1000.0f;
+                has_amdgpu_temp = true;
+            }
+        } else if (strcmp(name_buf, "k10temp") == 0) {
+            char temp_path[576];
+            uint64_t val = 0ULL;
+            if (dock_join_path(temp_path, sizeof(temp_path), hwmon_dir, "temp1_input") &&
+                dock_read_u64_file(temp_path, &val)) {
+                k10_temp = (float)val / 1000.0f;
+                has_k10_temp = true;
+            }
+        } else if (strcmp(name_buf, "acpitz") == 0) {
+            char temp_path[576];
+            uint64_t val = 0ULL;
+            if (dock_join_path(temp_path, sizeof(temp_path), hwmon_dir, "temp1_input") &&
+                dock_read_u64_file(temp_path, &val)) {
+                acpi_temp = (float)val / 1000.0f;
+                has_acpi_temp = true;
+            }
+        }
+    }
+    closedir(dir);
+
+    if (has_k10_temp) {
+        out->temp_c = k10_temp;
+    } else if (has_amdgpu_temp) {
+        out->temp_c = amdgpu_temp;
+    } else if (has_acpi_temp) {
+        out->temp_c = acpi_temp;
+    }
+}
+
+static void dock_poll_battery_root(const char *power_supply_root, SteamOSTelemetry *out) {
+    if (!power_supply_root || !power_supply_root[0] || !out) return;
+    DIR *dir = opendir(power_supply_root);
+    if (!dir) return;
+
+    struct dirent *ent = NULL;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strncmp(ent->d_name, "BAT", 3) != 0) continue;
+        char bat_dir[512];
+        char cap_path[576];
+        char status_path[576];
+        uint64_t cap = 0ULL;
+        if (!dock_join_path(bat_dir, sizeof(bat_dir), power_supply_root, ent->d_name)) continue;
+        if (dock_join_path(cap_path, sizeof(cap_path), bat_dir, "capacity") &&
+            dock_read_u64_file(cap_path, &cap)) {
+            if (cap > 100ULL) cap = 100ULL;
+            out->battery_pct = (int)cap;
+        }
+        char status_buf[64];
+        if (dock_join_path(status_path, sizeof(status_path), bat_dir, "status") &&
+            dock_read_trimmed_file(status_path, status_buf, sizeof(status_buf))) {
+            out->battery_charging = dock_ascii_iequals(status_buf, "Charging");
+        }
+        if (out->battery_pct >= 0) break;
+    }
+    closedir(dir);
+}
+
+static void dock_poll_drm_sclk(const char *drm_sclk_path, uint32_t *out_gpu_mhz) {
+    if (!drm_sclk_path || !drm_sclk_path[0] || !out_gpu_mhz) return;
+    if (dock_parse_pp_dpm_sclk_mhz(drm_sclk_path, out_gpu_mhz)) return;
+    DIR *dir = opendir(drm_sclk_path);
+    if (!dir) return;
+    struct dirent *ent = NULL;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strncmp(ent->d_name, "card", 4) != 0) continue;
+        if (strchr(ent->d_name, '-') != NULL) continue;
+        char sclk_path[576];
+        int written = snprintf(
+            sclk_path, sizeof(sclk_path), "%s/%s/device/pp_dpm_sclk",
+            drm_sclk_path, ent->d_name
+        );
+        if (written > 0 && (size_t)written < sizeof(sclk_path) &&
+            dock_parse_pp_dpm_sclk_mhz(sclk_path, out_gpu_mhz)) {
+            break;
+        }
+    }
+    closedir(dir);
+}
+#endif
+
+bool dock_poll_steamos_telemetry_from_roots(
+    DockState *state,
+    uint64_t now_ns,
+    const char *hwmon_root,
+    const char *power_supply_root,
+    const char *cpu_cur_freq_path,
+    const char *drm_sclk_path
+) {
+    if (!state) return false;
+    if (state->telemetry_last_poll_ns != 0ULL &&
+        now_ns >= state->telemetry_last_poll_ns &&
+        (now_ns - state->telemetry_last_poll_ns) < 1000000000ULL) {
+        return false;
+    }
+    state->telemetry_last_poll_ns = (now_ns == 0ULL) ? 1ULL : now_ns;
+
+    SteamOSTelemetry next;
+    dock_telemetry_init(&next);
+
+#ifdef __linux__
+    dock_poll_hwmon_root(hwmon_root, &next);
+    dock_poll_battery_root(power_supply_root, &next);
+    if (cpu_cur_freq_path && cpu_cur_freq_path[0]) {
+        uint64_t khz = 0ULL;
+        if (dock_read_u64_file(cpu_cur_freq_path, &khz)) {
+            next.cpu_mhz = (uint32_t)(khz / 1000ULL);
+        }
+    }
+    if (next.gpu_mhz == 0u) {
+        dock_poll_drm_sclk(drm_sclk_path, &next.gpu_mhz);
+    }
+    state->telemetry = next;
+    return true;
+#else
+    (void)hwmon_root;
+    (void)power_supply_root;
+    (void)cpu_cur_freq_path;
+    (void)drm_sclk_path;
+    state->telemetry = next;
+    return false;
+#endif
+}
+
+bool dock_poll_steamos_telemetry(DockState *state, uint64_t now_ns) {
+    return dock_poll_steamos_telemetry_from_roots(
+        state,
+        now_ns,
+        "/sys/class/hwmon",
+        "/sys/class/power_supply",
+        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+        "/sys/class/drm"
+    );
 }

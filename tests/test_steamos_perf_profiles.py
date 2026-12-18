@@ -784,6 +784,155 @@ int main(void) {
         ):
             self.assertIn(sym, main_c)
 
+    def test_c_steamos_live_telemetry_and_ui_wiring(self) -> None:
+        c_src = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "dock_monitor.h"
+
+int main(int argc, char **argv) {
+    DockState st;
+    dock_state_init(&st);
+    assert(st.telemetry.battery_pct == -1);
+    assert(st.telemetry.apu_watts == 0.0f);
+    assert(st.telemetry.temp_c == 0.0f);
+    assert(st.telemetry.gpu_mhz == 0u);
+    assert(st.telemetry.cpu_mhz == 0u);
+    assert(!st.telemetry.battery_charging);
+
+#ifdef __linux__
+    assert(argc >= 6);
+    const char *hwmon_root = argv[1];
+    const char *ps_root = argv[2];
+    const char *cpu_freq_path = argv[3];
+    const char *drm_root = argv[4];
+    const char *empty_root = argv[5];
+
+    assert(dock_poll_steamos_telemetry_from_roots(
+        &st, 1000000000ULL, hwmon_root, ps_root, cpu_freq_path, drm_root));
+    assert(fabsf(st.telemetry.apu_watts - 12.45f) < 0.05f);
+    assert(fabsf(st.telemetry.temp_c - 64.5f) < 0.1f);
+    assert(st.telemetry.battery_pct == 87);
+    assert(st.telemetry.battery_charging);
+    assert(st.telemetry.gpu_mhz == 1100u);
+    assert(st.telemetry.cpu_mhz == 2800u);
+
+    /* Update CPU frequency on disk; +0.5s call must be rate-limited */
+    FILE *fp = fopen(cpu_freq_path, "wb");
+    assert(fp != NULL);
+    fputs("3500000\n", fp);
+    fclose(fp);
+    assert(!dock_poll_steamos_telemetry_from_roots(
+        &st, 1500000000ULL, hwmon_root, ps_root, cpu_freq_path, drm_root));
+    assert(st.telemetry.cpu_mhz == 2800u);
+
+    /* +1.0s call refreshes telemetry */
+    assert(dock_poll_steamos_telemetry_from_roots(
+        &st, 2000000000ULL, hwmon_root, ps_root, cpu_freq_path, drm_root));
+    assert(st.telemetry.cpu_mhz == 3500u);
+
+    /* Missing sysfs roots / drm pp_dpm_sclk fallback */
+    assert(dock_poll_steamos_telemetry_from_roots(
+        &st, 3000000000ULL, empty_root, empty_root, "", drm_root));
+    assert(st.telemetry.battery_pct == -1);
+    assert(st.telemetry.apu_watts == 0.0f);
+    assert(st.telemetry.gpu_mhz == 1200u);
+    assert(st.telemetry.cpu_mhz == 0u);
+#else
+    (void)argc;
+    (void)argv;
+    assert(!dock_poll_steamos_telemetry_from_roots(
+        &st, 1000000000ULL, "", "", "", ""));
+    assert(st.telemetry.battery_pct == -1);
+    assert(st.telemetry.apu_watts == 0.0f);
+    assert(!dock_poll_steamos_telemetry_from_roots(
+        &st, 1500000000ULL, "", "", "", ""));
+#endif
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hwmon_root = tmp_path / "hwmon"
+            k10_dir = hwmon_root / "hwmon5"
+            amd_dir = hwmon_root / "hwmon6"
+            k10_dir.mkdir(parents=True)
+            amd_dir.mkdir(parents=True)
+            (k10_dir / "name").write_text("k10temp\n", encoding="utf-8")
+            (k10_dir / "temp1_input").write_text("64500\n", encoding="utf-8")
+            (amd_dir / "name").write_text("amdgpu\n", encoding="utf-8")
+            (amd_dir / "power1_average").write_text("12450000\n", encoding="utf-8")
+            (amd_dir / "freq1_input").write_text("1100000000\n", encoding="utf-8")
+            (amd_dir / "temp1_input").write_text("61000\n", encoding="utf-8")
+
+            ps_root = tmp_path / "power_supply"
+            bat_dir = ps_root / "BAT1"
+            bat_dir.mkdir(parents=True)
+            (bat_dir / "capacity").write_text("87\n", encoding="utf-8")
+            (bat_dir / "status").write_text("Charging\n", encoding="utf-8")
+
+            cpu_freq = tmp_path / "scaling_cur_freq"
+            cpu_freq.write_text("2800000\n", encoding="utf-8")
+
+            drm_root = tmp_path / "drm"
+            sclk_dir = drm_root / "card0" / "device"
+            sclk_dir.mkdir(parents=True)
+            (sclk_dir / "pp_dpm_sclk").write_text("0: 400Mhz \n1: 1200Mhz *\n", encoding="utf-8")
+
+            empty_root = tmp_path / "empty"
+            empty_root.mkdir()
+
+            c_path = tmp_path / "test_steamos_telemetry.c"
+            exe = tmp_path / ("test_steamos_telemetry.exe" if sys.platform == "win32" else "test_steamos_telemetry")
+            c_path.write_text(c_src, encoding="utf-8")
+            cmd = [
+                *self._cc,
+                "-std=c99",
+                "-O2",
+                f"-I{REPO_ROOT / 'native_runner' / 'deck_hw'}",
+                str(c_path),
+                str(REPO_ROOT / "native_runner" / "deck_hw" / "dock_monitor.c"),
+                "-o",
+                str(exe),
+            ]
+            if sys.platform != "win32":
+                cmd.append("-lm")
+            subprocess.check_call(cmd)
+            res = subprocess.run(
+                [str(exe), str(hwmon_root), str(ps_root), str(cpu_freq), str(drm_root), str(empty_root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+
+        main_c = (REPO_ROOT / "native_runner" / "src" / "main.c").read_text(encoding="utf-8")
+        main_py = (REPO_ROOT / "main.py").read_text(encoding="utf-8")
+        drawer_tsx = (REPO_ROOT / "src" / "SimpleGameDrawer.tsx").read_text(encoding="utf-8")
+        telemetry_keys = (
+            "apu_watts",
+            "temp_c",
+            "battery_pct",
+            "battery_charging",
+            "gpu_mhz",
+            "cpu_mhz",
+        )
+        self.assertIn("dock_poll_steamos_telemetry", main_c)
+        for key in telemetry_keys:
+            self.assertIn(key, main_c)
+            self.assertIn(key, main_py)
+            self.assertIn(key, drawer_tsx)
+        self.assertIn("Performance Telemetry", drawer_tsx)
+
+        dist_js = REPO_ROOT / "dist" / "index.js"
+        if dist_js.is_file():
+            dist_text = dist_js.read_text(encoding="utf-8")
+            self.assertIn("Performance Telemetry", dist_text)
+            for key in telemetry_keys:
+                self.assertIn(key, dist_text)
+
     def test_decky_plugin_launch_spec_horizon_manifest_and_steamos_env(self) -> None:
         if str(REPO_ROOT) not in sys.path:
             sys.path.insert(0, str(REPO_ROOT))
