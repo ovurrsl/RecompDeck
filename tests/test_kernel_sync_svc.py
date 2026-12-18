@@ -511,11 +511,11 @@ int main(void) {
         if (vol != 1.0f) return 32;
     }
 
-    /* 6. HID SHM map self-copy fix + single style bit on slot 0 */
+    /* 6. HID SHM map self-copy fix + single Handheld npad[8] active (npad[0] disconnected) */
     uint64_t hid_va = 0x15000000ULL;
     memset(r, 0, sizeof(r)); r[0] = HLE_HANDLE_HID_SHM; r[1] = hid_va; r[2] = HLE_HID_SHMEM_SIZE; r[3] = 1ULL;
     if (hle_svc_dispatch(HLE_SVC_MAP_SHARED_MEMORY, r) != 0ULL) return 33;
-    if (get_u32(arena + hid_va + 0x9A00u) != 1u) return 34;
+    if (get_u32(arena + hid_va + 0x9A00u) != 0u) return 34;
     if (get_u32(arena + hid_va + 0x9A00u + 8u * 0x5000u) != 2u) return 35;
     memset(r, 0, sizeof(r)); r[0] = HLE_HANDLE_HID_SHM; r[1] = hid_va; r[2] = HLE_HID_SHMEM_SIZE;
     if (hle_svc_dispatch(HLE_SVC_UNMAP_SHARED_MEMORY, r) != 0ULL) return 36;
@@ -927,14 +927,16 @@ static int check_all_npad_lifos(
 ) {
     uint8_t *npad0 = hid_base + 0x9A00u;
     uint8_t *npad8 = hid_base + 0x9A00u + 8u * 0x5000u;
-    if (check_lifo_get_npad_states(npad0 + 0x028u, expected_total, expected_buttons,
-                                   expected_lx, expected_ly, expected_rx, expected_ry,
-                                   check_latest_payload) != 0) {
+    uint32_t style0 = 0u;
+    uint32_t style8 = 0u;
+    memcpy(&style0, npad0 + 0x000u, 4);
+    memcpy(&style8, npad8 + 0x000u, 4);
+    if (style0 != 0u || style8 != 2u) {
         return -10;
     }
-    if (check_lifo_get_npad_states(npad0 + 0x6C8u, expected_total, expected_buttons,
-                                   expected_lx, expected_ly, expected_rx, expected_ry,
-                                   check_latest_payload) != 0) {
+    uint64_t fullkey_count = __atomic_load_n((uint64_t *)(npad0 + 0x028u + 0x18u), __ATOMIC_ACQUIRE);
+    uint64_t joydual_count = __atomic_load_n((uint64_t *)(npad0 + 0x6C8u + 0x18u), __ATOMIC_ACQUIRE);
+    if (fullkey_count != 0ULL || joydual_count != 0ULL) {
         return -11;
     }
     if (check_lifo_get_npad_states(npad8 + 0x378u, expected_total, expected_buttons,
