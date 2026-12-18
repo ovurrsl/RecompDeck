@@ -468,6 +468,29 @@ struct BatchStaticTexEntry {
     uint64_t tex_bytes = 0ULL;
 };
 
+struct TexL1Entry {
+    uint32_t tic_idx = 0u;
+    uint32_t tsc_idx = 0u;
+    uint64_t gen = 0ULL;
+    const CachedTexture *tex = nullptr;
+    uint64_t tex_va = 0ULL;
+    uint8_t is_rt = 0u;
+    uint8_t valid = 0u;
+};
+
+struct TexCbufResolved {
+    uint64_t addr = 0ULL;
+    uint32_t size = 0u;
+    uint64_t dma_gen = 0ULL;
+    const uint8_t *host_ptr = nullptr;
+    bool valid = false;
+};
+
+struct ResolvedTexEntry {
+    VkSampler sampler = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+};
+
 struct BatchShaderHashEntry {
     uint64_t avail = 0ULL;
     uint64_t head_hash = 0ULL;
@@ -649,8 +672,15 @@ struct EdenVkMaxwellGpu {
     std::vector<VkDescriptorImageInfo> scratch_img_infos;
     std::vector<VkBufferView> scratch_buf_views;
     std::vector<VkWriteDescriptorSet> scratch_writes;
+    std::vector<ResolvedTexEntry> scratch_resolved_texs;
 
     /* Per-batch deduplication & fast-path caches */
+    static constexpr uint32_t kTexL1Size = 4096u;
+    static constexpr uint32_t kTexL1Mask = kTexL1Size - 1u;
+    std::array<TexL1Entry, kTexL1Size> tex_l1_cache{};
+    uint64_t tex_static_gen = 1ULL;
+    uint64_t tex_rt_gen = 1ULL;
+    std::array<std::array<TexCbufResolved, 18>, 5> tex_cbuf_cache{};
     std::unordered_map<uint64_t, BatchVbEntry> batch_vb_cache;
     BatchPageMask batch_vb_page_mask{};
     std::unordered_map<BatchIbKey, BatchIbEntry, BatchIbKeyHash> batch_ib_cache;
@@ -1032,6 +1062,13 @@ struct EdenVkMaxwellGpu {
         uint64_t first_3d_present = 0ULL;
         uint32_t frame_draws = 0;
         uint32_t frame_flushes = 0u;
+        uint32_t frame_tex_l1_hits = 0u;
+        uint32_t frame_tex_l2_hits = 0u;
+        uint32_t frame_tex_misses = 0u;
+        uint32_t frame_tex_rt_misses = 0u;
+        uint32_t frame_tex_inval_pool = 0u;
+        uint32_t frame_tex_inval_i2m = 0u;
+        uint32_t frame_tex_inval_rt = 0u;
         uint32_t frame_pipes_before = 0;
         uint64_t frame_ns_pipe = 0;
         uint64_t frame_ns_vb = 0;
@@ -2470,6 +2507,8 @@ void DestroyAllCachedRenderTargets(EdenVkMaxwellGpu *gpu) {
     gpu->batch_static_tex_page_mask.Reset();
     gpu->batch_static_tex_max_tic_idx = 0u;
     gpu->batch_static_tex_max_tsc_idx = 0u;
+    gpu->tex_static_gen++;
+    gpu->tex_rt_gen++;
 }
 
 void DestroyRenderTarget(EdenVkMaxwellGpu *gpu) {
@@ -2930,6 +2969,9 @@ bool TransitionRtLayoutInline(
                          0u, 0u, nullptr, 0u, nullptr,
                          barrier_cnt, barriers.data());
     rt.color_layout = target_layout;
+    if (target_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        gpu->tex_rt_gen++;
+    }
     EraseBatchWrittenAddr(gpu, rt.key.addr);
     for (uint32_t i = 0; i < cnt; i++) {
         if (cts[i]) {
@@ -2998,6 +3040,9 @@ bool TransitionColorTargetLayout(
         return false;
     }
     ct.layout = target_layout;
+    if (target_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        gpu->tex_rt_gen++;
+    }
     return true;
 }
 
@@ -3043,6 +3088,9 @@ bool TransitionColorTargetLayoutInline(
     vkCmdPipelineBarrier(gpu->draw_cmd_buf, src_stage, dst_stage,
                          0u, 0u, nullptr, 0u, nullptr, 1u, &b);
     ct.layout = target_layout;
+    if (target_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        gpu->tex_rt_gen++;
+    }
     EraseBatchWrittenAddr(gpu, ct.key.addr);
     return true;
 }
@@ -3092,6 +3140,9 @@ bool TransitionRtDepthLayoutInline(
     vkCmdPipelineBarrier(gpu->draw_cmd_buf, src_stage, dst_stage,
                          0u, 0u, nullptr, 0u, nullptr, 1u, &b);
     rt.depth_layout = target_layout;
+    if (target_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        gpu->tex_rt_gen++;
+    }
     EraseBatchWrittenAddr(gpu, rt.depth_addr);
     return true;
 }
@@ -3143,6 +3194,9 @@ bool TransitionDepthTargetLayoutInline(
     vkCmdPipelineBarrier(gpu->draw_cmd_buf, src_stage, dst_stage,
                          0u, 0u, nullptr, 0u, nullptr, 1u, &b);
     dt.layout = target_layout;
+    if (target_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        gpu->tex_rt_gen++;
+    }
     EraseBatchWrittenAddr(gpu, dt.key.addr);
     return true;
 }
@@ -3412,6 +3466,31 @@ bool RangesOverlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen) noexcep
     return (a < b_end) && (b < a_end);
 }
 
+inline uint32_t ComputeTexL1Index(uint32_t tic_idx, uint32_t tsc_idx) noexcept {
+    return (tic_idx ^ (tsc_idx * 0x9E3779B1u)) & EdenVkMaxwellGpu::kTexL1Mask;
+}
+
+inline void StoreTexL1Cache(
+    EdenVkMaxwellGpu *gpu,
+    uint32_t tic_idx,
+    uint32_t tsc_idx,
+    const CachedTexture *tex,
+    uint64_t tex_va,
+    bool is_rt
+) noexcept {
+    if (!gpu || !tex) {
+        return;
+    }
+    TexL1Entry &slot = gpu->tex_l1_cache[ComputeTexL1Index(tic_idx, tsc_idx)];
+    slot.tic_idx = tic_idx;
+    slot.tsc_idx = tsc_idx;
+    slot.gen = is_rt ? gpu->tex_rt_gen : gpu->tex_static_gen;
+    slot.tex = tex;
+    slot.tex_va = tex_va;
+    slot.is_rt = is_rt ? 1u : 0u;
+    slot.valid = 1u;
+}
+
 void ClearBatchStaticTexCache(EdenVkMaxwellGpu *gpu) noexcept {
     if (!gpu) {
         return;
@@ -3420,6 +3499,7 @@ void ClearBatchStaticTexCache(EdenVkMaxwellGpu *gpu) noexcept {
     gpu->batch_static_tex_page_mask.Reset();
     gpu->batch_static_tex_max_tic_idx = 0u;
     gpu->batch_static_tex_max_tsc_idx = 0u;
+    gpu->tex_static_gen++;
 }
 
 void ClearBatchShaderHashCache(EdenVkMaxwellGpu *gpu) noexcept {
@@ -3472,9 +3552,10 @@ void InsertBatchStaticTexCache(
     if (tsc_idx > gpu->batch_static_tex_max_tsc_idx) {
         gpu->batch_static_tex_max_tsc_idx = tsc_idx;
     }
+    StoreTexL1Cache(gpu, tic_idx, tsc_idx, tex, tex_va, false);
 }
 
-void InvalidateAllBatchCaches(EdenVkMaxwellGpu *gpu) noexcept {
+void InvalidateBatchRingCaches(EdenVkMaxwellGpu *gpu) noexcept {
     if (!gpu) {
         return;
     }
@@ -3485,10 +3566,18 @@ void InvalidateAllBatchCaches(EdenVkMaxwellGpu *gpu) noexcept {
     gpu->batch_ubo_cache.clear();
     gpu->batch_ubo_by_page.clear();
     gpu->batch_ubo_page_mask.Reset();
-    ClearBatchStaticTexCache(gpu);
     ClearBatchShaderHashCache(gpu);
     gpu->cb_inline_dirty = true;
     gpu->cb_inline_dirty_end = 0ULL;
+}
+
+void InvalidateAllBatchCaches(EdenVkMaxwellGpu *gpu) noexcept {
+    if (!gpu) {
+        return;
+    }
+    InvalidateBatchRingCaches(gpu);
+    ClearBatchStaticTexCache(gpu);
+    gpu->tex_rt_gen++;
 }
 
 void InvalidateBatchCachesForRange(EdenVkMaxwellGpu *gpu, uint64_t start_va, uint64_t len) {
@@ -3565,6 +3654,22 @@ void InvalidateBatchCachesForRange(EdenVkMaxwellGpu *gpu, uint64_t start_va, uin
             gpu->batch_ubo_page_mask.Reset();
         }
     }
+    const uint64_t active_tic_span =
+        (gpu->tic_limit != 0u)
+            ? (static_cast<uint64_t>(gpu->tic_limit) + 1ULL) * 32ULL
+            : (static_cast<uint64_t>(gpu->batch_static_tex_max_tic_idx) + 1ULL) * 32ULL;
+    const uint64_t active_tsc_span =
+        (gpu->tsc_limit != 0u)
+            ? (static_cast<uint64_t>(gpu->tsc_limit) + 1ULL) * 32ULL
+            : (static_cast<uint64_t>(gpu->batch_static_tex_max_tsc_idx) + 1ULL) * 32ULL;
+    const bool active_tic_overlap =
+        (gpu->tic_addr != 0ULL) && RangesOverlap(gpu->tic_addr, active_tic_span, start_va, len);
+    const bool active_tsc_overlap =
+        (gpu->tsc_addr != 0ULL) && RangesOverlap(gpu->tsc_addr, active_tsc_span, start_va, len);
+    if (active_tic_overlap || active_tsc_overlap) {
+        gpu->tex_rt_gen++;
+        if (GpuTraceEnabled()) gpu->trace.frame_tex_inval_i2m++;
+    }
     if (!gpu->batch_static_tex_cache.empty()) {
         const uint64_t tic_span =
             (gpu->batch_static_tex_tic_limit != 0u)
@@ -3582,6 +3687,7 @@ void InvalidateBatchCachesForRange(EdenVkMaxwellGpu *gpu, uint64_t start_va, uin
             RangesOverlap(gpu->batch_static_tex_tsc_base, tsc_span, start_va, len);
         const bool data_overlap = gpu->batch_static_tex_page_mask.Overlaps(start_va, len);
         if (tic_overlap || tsc_overlap || data_overlap) {
+            bool erased_any = false;
             for (auto it = gpu->batch_static_tex_cache.begin(); it != gpu->batch_static_tex_cache.end();) {
                 const uint32_t tic_idx = static_cast<uint32_t>(it->first >> 32);
                 const uint32_t tsc_idx = static_cast<uint32_t>(it->first & 0xFFFFFFFFULL);
@@ -3597,12 +3703,17 @@ void InvalidateBatchCachesForRange(EdenVkMaxwellGpu *gpu, uint64_t start_va, uin
                                   32ULL, start_va, len);
                 if (hit_data || hit_tic || hit_tsc) {
                     it = gpu->batch_static_tex_cache.erase(it);
+                    erased_any = true;
                 } else {
                     ++it;
                 }
             }
             if (gpu->batch_static_tex_cache.empty()) {
                 ClearBatchStaticTexCache(gpu);
+                if (GpuTraceEnabled()) gpu->trace.frame_tex_inval_i2m++;
+            } else if (erased_any) {
+                gpu->tex_static_gen++;
+                if (GpuTraceEnabled()) gpu->trace.frame_tex_inval_i2m++;
             }
         }
     }
@@ -3913,6 +4024,7 @@ CachedDepthTarget *EnsureSharedDepthTarget(
     (void)ins_ok;
     register_depth_aliases();
     ClearBatchStaticTexCache(gpu);
+    gpu->tex_rt_gen++;
     return &ins->second;
 }
 
@@ -4043,6 +4155,7 @@ CachedColorTarget *EnsureSharedColorTarget(
         if (victim != gpu->color_cache.end()) {
             vkDeviceWaitIdle(dev);
             MarkAllBatchSlotsIdle(gpu);
+            gpu->tex_rt_gen++;
             const ColorCacheKey victim_key = victim->first;
             for (auto rt_it = gpu->rt_cache.begin(); rt_it != gpu->rt_cache.end();) {
                 bool uses_victim = false;
@@ -4124,6 +4237,7 @@ CachedColorTarget *EnsureSharedColorTarget(
     (void)ins_ok;
     register_color_aliases();
     ClearBatchStaticTexCache(gpu);
+    gpu->tex_rt_gen++;
     return &ins->second;
 }
 
@@ -4188,10 +4302,16 @@ bool EnsureRenderTarget(
     const RtCacheKey key{key_addr, shared_depth_addr, width, height, key_fmt, mrt_count, mrt_fmt_hash};
     const VkDeviceSize need_bytes = static_cast<VkDeviceSize>(width) * height * 4ULL;
 
-    auto sync_active = [&](CachedRenderTarget &rt) {
+    auto sync_active = [&](CachedRenderTarget &rt, bool bump_rt_gen) {
         rt.last_use_seq = ++gpu->rt_use_seq;
+        const bool switched = !gpu->has_active_rt || !(gpu->active_rt_key == key) ||
+                              !(gpu->active_depth_key == rt.shared_depth_key);
         gpu->active_rt_key = key;
         gpu->has_active_rt = true;
+        if (switched || bump_rt_gen) {
+            gpu->tex_rt_gen++;
+            if (GpuTraceEnabled()) gpu->trace.frame_tex_inval_rt++;
+        }
         gpu->color_images = rt.color_images;
         gpu->color_allocs = rt.color_allocs;
         gpu->color_views = rt.color_views;
@@ -4276,11 +4396,12 @@ bool EnsureRenderTarget(
         }
         auto it = gpu->rt_cache.find(key);
         if (it != gpu->rt_cache.end() && rt_color_attachments_match(it->second)) {
-            if (sync_rt_addrs(it->second)) {
+            const bool addrs_changed = sync_rt_addrs(it->second);
+            if (addrs_changed) {
                 EraseRtCacheAlias(gpu, key);
                 RegisterRtCacheAlias(gpu, it->second);
             }
-            sync_active(it->second);
+            sync_active(it->second, addrs_changed);
             return true;
         }
     }
@@ -4295,11 +4416,12 @@ bool EnsureRenderTarget(
     auto existing = gpu->rt_cache.find(key);
     if (existing != gpu->rt_cache.end()) {
         if (rt_color_attachments_match(existing->second)) {
-            if (sync_rt_addrs(existing->second)) {
+            const bool addrs_changed = sync_rt_addrs(existing->second);
+            if (addrs_changed) {
                 EraseRtCacheAlias(gpu, key);
             }
             RegisterRtCacheAlias(gpu, existing->second);
-            sync_active(existing->second);
+            sync_active(existing->second, addrs_changed);
             return true;
         }
         if (!FlushPendingDraws(gpu)) {
@@ -4343,6 +4465,7 @@ bool EnsureRenderTarget(
         if (victim != gpu->rt_cache.end()) {
             vkDeviceWaitIdle(dev);
             MarkAllBatchSlotsIdle(gpu);
+            gpu->tex_rt_gen++;
             const RtCacheKey victim_key = victim->first;
             const bool victim_depth_only = IsDepthOnlyCachedRt(victim->second);
             EraseRtCacheAlias(gpu, victim_key);
@@ -4519,8 +4642,9 @@ bool EnsureRenderTarget(
     auto [ins, ins_ok] = gpu->rt_cache.emplace(key, std::move(rt));
     (void)ins_ok;
     RegisterRtCacheAlias(gpu, ins->second);
-    sync_active(ins->second);
+    sync_active(ins->second, true);
     ClearBatchStaticTexCache(gpu);
+    gpu->tex_rt_gen++;
     return true;
 }
 
@@ -4968,18 +5092,33 @@ const CachedTexture *GetOrUploadTextureWithPool(
             gpu->batch_static_tex_tsc_limit != tsc_limit ||
             gpu->batch_static_tex_dma_gen != gpu->dma_generation) {
             ClearBatchStaticTexCache(gpu);
+            gpu->tex_rt_gen++;
+            if (GpuTraceEnabled()) gpu->trace.frame_tex_inval_pool++;
             gpu->batch_static_tex_tic_base = tic_base;
             gpu->batch_static_tex_tic_limit = tic_limit;
             gpu->batch_static_tex_tsc_base = tsc_base;
             gpu->batch_static_tex_tsc_limit = tsc_limit;
             gpu->batch_static_tex_dma_gen = gpu->dma_generation;
         }
+        const TexL1Entry &l1 = gpu->tex_l1_cache[ComputeTexL1Index(tic_idx, tsc_idx)];
+        if (l1.valid && l1.tic_idx == tic_idx && l1.tsc_idx == tsc_idx) {
+            const uint64_t expected_gen = l1.is_rt ? gpu->tex_rt_gen : gpu->tex_static_gen;
+            if (l1.gen == expected_gen) {
+                if (GpuTraceEnabled()) gpu->trace.frame_tex_l1_hits++;
+                if (out_tex_va) *out_tex_va = l1.tex_va;
+                if (out_rt_hit) *out_rt_hit = static_cast<int>(l1.is_rt);
+                return l1.tex;
+            }
+        }
         const uint64_t bkey = (static_cast<uint64_t>(tic_idx) << 32) | static_cast<uint64_t>(tsc_idx);
         if (auto bit = gpu->batch_static_tex_cache.find(bkey); bit != gpu->batch_static_tex_cache.end()) {
+            if (GpuTraceEnabled()) gpu->trace.frame_tex_l2_hits++;
+            StoreTexL1Cache(gpu, tic_idx, tsc_idx, bit->second.tex, bit->second.tex_va, false);
             if (out_tex_va) *out_tex_va = bit->second.tex_va;
             if (out_rt_hit) *out_rt_hit = 0;
             return bit->second.tex;
         }
+        if (GpuTraceEnabled()) gpu->trace.frame_tex_misses++;
     }
     const uint64_t tic_off = static_cast<uint64_t>(tic_idx) * 32ULL;
     if (tic_base > UINT64_MAX - tic_off) {
@@ -5653,6 +5792,10 @@ const CachedTexture *GetOrUploadTextureWithPool(
                 if (const CachedTexture *proxy = get_or_create_rt_proxy(
                         dt->swizzled_proxies, dt->image, dt->key.width, dt->key.height,
                         dt->key.vk_format, true, -1, dt->last_use_seq)) {
+                    if (!is_compute) {
+                        if (GpuTraceEnabled()) gpu->trace.frame_tex_rt_misses++;
+                        StoreTexL1Cache(gpu, tic_idx, tsc_idx, proxy, tex_va, true);
+                    }
                     return proxy;
                 }
             }
@@ -5684,6 +5827,10 @@ const CachedTexture *GetOrUploadTextureWithPool(
                 if (const CachedTexture *proxy = get_or_create_rt_proxy(
                         ct->swizzled_proxies, ct->image, ct->key.width, ct->key.height,
                         ct->key.vk_format, false, 0, ct->last_use_seq)) {
+                    if (!is_compute) {
+                        if (GpuTraceEnabled()) gpu->trace.frame_tex_rt_misses++;
+                        StoreTexL1Cache(gpu, tic_idx, tsc_idx, proxy, tex_va, true);
+                    }
                     return proxy;
                 }
             }
@@ -5718,6 +5865,10 @@ const CachedTexture *GetOrUploadTextureWithPool(
                 if (const CachedTexture *proxy = get_or_create_rt_proxy(
                         rt->swizzled_proxies, rt->color_images[att_idx], rt->key.width, rt->key.height,
                         rt->color_vk_formats[att_idx], false, att_idx, rt->last_use_seq)) {
+                    if (!is_compute) {
+                        if (GpuTraceEnabled()) gpu->trace.frame_tex_rt_misses++;
+                        StoreTexL1Cache(gpu, tic_idx, tsc_idx, proxy, tex_va, true);
+                    }
                     return proxy;
                 }
             }
@@ -7214,7 +7365,7 @@ bool FlushPendingDraws(EdenVkMaxwellGpu *gpu) {
         gpu->ib_cursor = 0u;
         gpu->ubo_cursor = kUboSlotSize;
         gpu->ssbo_cursor = kSsboSlotSize;
-        InvalidateAllBatchCaches(gpu);
+        InvalidateBatchRingCaches(gpu);
         return false;
     }
     VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
@@ -7305,7 +7456,7 @@ bool FlushPendingDraws(EdenVkMaxwellGpu *gpu) {
     gpu->ib_cursor = 0u;
     gpu->ubo_cursor = kUboSlotSize;
     gpu->ssbo_cursor = kSsboSlotSize;
-    InvalidateAllBatchCaches(gpu);
+    InvalidateBatchRingCaches(gpu);
     return sub_ok;
 }
 
@@ -7440,10 +7591,6 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
 
     VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
 
-    struct ResolvedTexEntry {
-        VkSampler sampler = VK_NULL_HANDLE;
-        VkImageView view = VK_NULL_HANDLE;
-    };
     struct ActiveBufSlice {
         uint64_t src_va = 0ULL;
         uint64_t copy_sz = 0ULL;
@@ -7467,7 +7614,8 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     std::array<uint64_t, kMaxVertexStreams> stream_raw_sizes{};
     std::array<uint64_t, kMaxVertexStreams> stream_copy_sizes{};
     uint32_t active_streams = 0u;
-    std::vector<ResolvedTexEntry> resolved_texs;
+    auto &resolved_texs = gpu->scratch_resolved_texs;
+    resolved_texs.clear();
 
     std::array<VkBuffer, kMaxVertexStreams> bound_vbs{};
     std::array<VkDeviceSize, kMaxVertexStreams> bound_vb_offsets{};
@@ -7893,10 +8041,24 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                         if (cb.enabled && cb.addr != 0u && cb.size > 0u) {
                             const uint64_t resolve_sz = std::min<uint64_t>(cb.size, kUboSlotSize);
                             entry.size = static_cast<uint32_t>(resolve_sz);
-                            uint64_t guest_va = 0ULL;
-                            if (ResolveGpuVa(gpu, cb.addr, resolve_sz, guest_va)) {
-                                entry.host_ptr = gpu->guest_base + guest_va;
-                                entry.contiguous_ok = true;
+                            TexCbufResolved &cached_cb = gpu->tex_cbuf_cache[st][ci];
+                            if (cached_cb.valid &&
+                                cached_cb.addr == cb.addr &&
+                                cached_cb.size == entry.size &&
+                                cached_cb.dma_gen == gpu->dma_generation) {
+                                entry.host_ptr = cached_cb.host_ptr;
+                                entry.contiguous_ok = (entry.host_ptr != nullptr);
+                            } else {
+                                uint64_t guest_va = 0ULL;
+                                if (ResolveGpuVa(gpu, cb.addr, resolve_sz, guest_va)) {
+                                    entry.host_ptr = gpu->guest_base + guest_va;
+                                    entry.contiguous_ok = true;
+                                }
+                                cached_cb.addr = cb.addr;
+                                cached_cb.size = entry.size;
+                                cached_cb.dma_gen = gpu->dma_generation;
+                                cached_cb.host_ptr = entry.host_ptr;
+                                cached_cb.valid = entry.contiguous_ok;
                             }
                         }
                     }
@@ -8139,7 +8301,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
         if (gpu->batch_open && !FlushPendingDraws(gpu)) {
             return -1;
         }
-        InvalidateAllBatchCaches(gpu);
+        InvalidateBatchRingCaches(gpu);
         if (!EnsureHostVisibleBuffer(gpu, gpu->ib_buf, gpu->ib_alloc, gpu->ib_info, gpu->ib_cap,
                                      VK_BUFFER_USAGE_INDEX_BUFFER_BIT, raw_need_ib)) {
             if (GpuTraceEnabled()) {
@@ -8152,7 +8314,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
         if (gpu->batch_open && !FlushPendingDraws(gpu)) {
             return -1;
         }
-        InvalidateAllBatchCaches(gpu);
+        InvalidateBatchRingCaches(gpu);
         if (!EnsureHostVisibleBuffer(gpu, gpu->vb_buf, gpu->vb_alloc, gpu->vb_info, gpu->vb_cap,
                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, raw_need_vb)) {
             if (GpuTraceEnabled()) {
@@ -8165,7 +8327,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
         if (gpu->batch_open && !FlushPendingDraws(gpu)) {
             return -1;
         }
-        InvalidateAllBatchCaches(gpu);
+        InvalidateBatchRingCaches(gpu);
         if (!EnsureHostVisibleBuffer(gpu, gpu->ubo_buf, gpu->ubo_alloc, gpu->ubo_info, gpu->ubo_cap,
                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, kUboSlotSize + raw_need_ubo)) {
             if (GpuTraceEnabled()) {
@@ -8682,6 +8844,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
             std::find(gpu->batch_written_rt_addrs.begin(),
                       gpu->batch_written_rt_addrs.end(), a) == gpu->batch_written_rt_addrs.end()) {
             gpu->batch_written_rt_addrs.push_back(a);
+            gpu->tex_rt_gen++;
         }
     };
     if (!depth_only) {
@@ -8933,12 +9096,16 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
 
     /* Step 9: Mark RT initialized/layouts and clear pending flags (do NOT flush per draw!) */
     if (active_rt_it != gpu->rt_cache.end()) {
+        bool newly_initialized = !active_rt_it->second.initialized;
         active_rt_it->second.initialized = true;
         active_rt_it->second.color_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         const uint32_t rt_mrt = std::clamp(active_rt_it->second.key.mrt_count, 1u, kMaxMrtCount);
         for (uint32_t i = 0u; i < rt_mrt; i++) {
             if (!active_rt_it->second.owns_color[i]) {
                 if (CachedColorTarget *ct = FindCachedColorByKey(gpu, active_rt_it->second.color_keys[i])) {
+                    if (!ct->initialized) {
+                        newly_initialized = true;
+                    }
                     ct->initialized = true;
                     ct->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                     ct->last_use_seq = ++gpu->rt_use_seq;
@@ -8946,11 +9113,18 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
             }
         }
         if (active_dt) {
+            if (!active_dt->initialized) {
+                newly_initialized = true;
+            }
             active_dt->initialized = true;
             active_dt->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             active_dt->last_use_seq = ++gpu->rt_use_seq;
         } else {
             active_rt_it->second.depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        }
+        if (newly_initialized) {
+            ClearBatchStaticTexCache(gpu);
+            gpu->tex_rt_gen++;
         }
         active_rt_it->second.last_use_seq = ++gpu->rt_use_seq;
         /* Step 10: Post-tonemap sample trace only on exact matching pass */
@@ -10557,6 +10731,7 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
             gpu->cbufs[st][slot].enabled = (value & 1u) != 0u;
             gpu->cbufs[st][slot].addr = gpu->cb_selector_addr;
             gpu->cbufs[st][slot].size = gpu->cb_selector_size;
+            gpu->tex_cbuf_cache[st][slot].valid = false;
         }
         return 0;
     }
@@ -11479,8 +11654,12 @@ void ExecuteFermi2DBlit(EdenVkMaxwellGpu *gpu) {
             }
             (void)TransitionRtLayout(gpu, *dst_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            if (!dst_rt->initialized) {
+                ClearBatchStaticTexCache(gpu);
+            }
             dst_rt->initialized = true;
             dst_rt->last_use_seq = ++gpu->rt_use_seq;
+            gpu->tex_rt_gen++;
             if (!dst_rt->owns_color[0]) {
                 if (CachedColorTarget *ct0 = FindCachedColorByKey(gpu, dst_rt->color_keys[0])) {
                     ct0->initialized = true;
@@ -11638,8 +11817,12 @@ void ExecuteFermi2DBlit(EdenVkMaxwellGpu *gpu) {
                 }
                 (void)TransitionRtLayout(gpu, *dst_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                if (!dst_rt->initialized) {
+                    ClearBatchStaticTexCache(gpu);
+                }
                 dst_rt->initialized = true;
                 dst_rt->last_use_seq = ++gpu->rt_use_seq;
+                gpu->tex_rt_gen++;
                 if (!dst_rt->owns_color[0]) {
                     if (CachedColorTarget *ct0 = FindCachedColorByKey(gpu, dst_rt->color_keys[0])) {
                         ct0->initialized = true;
@@ -12305,6 +12488,7 @@ void ExecuteComputeDispatch(EdenVkMaxwellGpu *gpu) {
             const bool saved_active_depth = gpu->has_active_depth;
             gpu->has_active_rt = false;
             gpu->has_active_depth = false;
+            gpu->tex_rt_gen++;
 
             bool tex_ok = true;
             for (size_t ti = 0u; ti < pipe->tex_slots.size(); ti++) {
@@ -12344,6 +12528,7 @@ void ExecuteComputeDispatch(EdenVkMaxwellGpu *gpu) {
 
             gpu->has_active_rt = saved_active_rt;
             gpu->has_active_depth = saved_active_depth;
+            gpu->tex_rt_gen++;
             if (!tex_ok) break;
 
             if (gpu->batch_open && !FlushPendingDraws(gpu)) {
@@ -13502,6 +13687,8 @@ extern "C" int edenvk_maxwell_gpu_submit(EdenVkMaxwellGpu *gpu, const void *cmd_
     if (!gpu || !cmd_buf || cmd_size == 0 || (cmd_size & 3u) != 0) {
         return -1;
     }
+    ClearBatchStaticTexCache(gpu);
+    gpu->tex_rt_gen++;
     const size_t word_count = cmd_size / sizeof(uint32_t);
     if (GpuTraceEnabled()) {
         gpu->trace.submit_pb_calls++;
@@ -13530,6 +13717,8 @@ extern "C" int edenvk_maxwell_gpu_submit_gpfifo(
     if (!gpu || !entries) {
         return -1;
     }
+    ClearBatchStaticTexCache(gpu);
+    gpu->tex_rt_gen++;
     if (GpuTraceEnabled()) {
         gpu->trace.submit_gpfifo_calls++;
         gpu->trace.gpfifo_entries_total += entry_count;
@@ -13701,7 +13890,8 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
                     std::fprintf(
                         stderr,
                         "[GPU_TRACE] frame3d_perf#%llu pres=%llu draws=%u flushes=%u pipes_new=%u "
-                        "ms_tot=%.1f ms_pipe=%.1f ms_vb=%.1f ms_ubo=%.1f ms_tex=%.1f ms_sub=%.1f\n",
+                        "ms_tot=%.1f ms_pipe=%.1f ms_vb=%.1f ms_ubo=%.1f ms_tex=%.1f ms_sub=%.1f "
+                        "tex_l1=%u tex_l2=%u tex_miss=%u(rt=%u) inv=(pool=%u,i2m=%u,rt=%u)\n",
                         static_cast<unsigned long long>(f3d),
                         static_cast<unsigned long long>(gpu->trace.present_calls),
                         gpu->trace.frame_draws,
@@ -13712,13 +13902,27 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
                         static_cast<double>(gpu->trace.frame_ns_vb) / 1e6,
                         static_cast<double>(gpu->trace.frame_ns_ubo) / 1e6,
                         static_cast<double>(gpu->trace.frame_ns_tex) / 1e6,
-                        static_cast<double>(gpu->trace.frame_ns_sub) / 1e6
+                        static_cast<double>(gpu->trace.frame_ns_sub) / 1e6,
+                        gpu->trace.frame_tex_l1_hits,
+                        gpu->trace.frame_tex_l2_hits,
+                        gpu->trace.frame_tex_misses,
+                        gpu->trace.frame_tex_rt_misses,
+                        gpu->trace.frame_tex_inval_pool,
+                        gpu->trace.frame_tex_inval_i2m,
+                        gpu->trace.frame_tex_inval_rt
                     );
                     std::fflush(stderr);
                 }
             }
             gpu->trace.frame_draws = 0u;
             gpu->trace.frame_flushes = 0u;
+            gpu->trace.frame_tex_l1_hits = 0u;
+            gpu->trace.frame_tex_l2_hits = 0u;
+            gpu->trace.frame_tex_misses = 0u;
+            gpu->trace.frame_tex_rt_misses = 0u;
+            gpu->trace.frame_tex_inval_pool = 0u;
+            gpu->trace.frame_tex_inval_i2m = 0u;
+            gpu->trace.frame_tex_inval_rt = 0u;
             gpu->trace.frame_ns_pipe = 0ULL;
             gpu->trace.frame_ns_vb = 0ULL;
             gpu->trace.frame_ns_ubo = 0ULL;
@@ -13749,6 +13953,7 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
                 gpu->has_active_rt = true;
                 gpu->has_active_depth = (rt->shared_depth_key.addr != 0ULL);
                 gpu->active_depth_key = rt->shared_depth_key;
+                gpu->tex_rt_gen++;
                 gpu->color_images = rt->color_images;
                 gpu->color_allocs = rt->color_allocs;
                 gpu->color_views = rt->color_views;
