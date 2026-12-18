@@ -48,6 +48,13 @@ int edenvk_maxwell_gpu_present_buffer(
     uint32_t stride,
     uint32_t format
 );
+void edenvk_maxwell_gpu_set_present_crop(
+    EdenVkMaxwellGpu *gpu,
+    int32_t left,
+    int32_t top,
+    int32_t right,
+    int32_t bottom
+);
 
 /* Self-test: translates Maxwell VertexB + Fragment shaders to SPIR-V and executes
    a real indexed/array triangle draw pass on AMD RADV Vulkan with RGBA8 readback. */
