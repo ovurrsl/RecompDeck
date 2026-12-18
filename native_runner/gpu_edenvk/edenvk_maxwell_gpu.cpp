@@ -9395,6 +9395,15 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     return 0;
 }
 
+bool ShouldSkipHeadlessReadback() noexcept {
+    const char *headless = std::getenv("RECOMPDECK_HEADLESS");
+    if (!headless || headless[0] != '1' || headless[1] != '\0') {
+        return false;
+    }
+    const char *rb = std::getenv("RECOMPDECK_HEADLESS_READBACK");
+    return !(rb && rb[0] == '1' && rb[1] == '\0');
+}
+
 int ReadbackRenderTargetToGuest(EdenVkMaxwellGpu *gpu) {
     if (!gpu) {
         return -1;
@@ -9463,10 +9472,8 @@ int ReadbackRenderTargetToGuest(EdenVkMaxwellGpu *gpu) {
 
     const size_t rt_bytes = static_cast<size_t>(gpu->target_w) * gpu->target_h * 4u;
     vmaInvalidateAllocation(gpu->allocator, gpu->staging_alloc, 0, VK_WHOLE_SIZE);
-    gpu->last_frame_rgba.resize(rt_bytes);
-    std::memcpy(gpu->last_frame_rgba.data(), gpu->staging_info.pMappedData, rt_bytes);
     if (gpu->rt_addr != 0) {
-        (void)WriteToGpuVa(gpu, gpu->rt_addr, gpu->last_frame_rgba.data(), rt_bytes);
+        (void)WriteToGpuVa(gpu, gpu->rt_addr, gpu->staging_info.pMappedData, rt_bytes);
     }
     return 0;
 }
@@ -13955,7 +13962,7 @@ extern "C" int edenvk_maxwell_gpu_submit(EdenVkMaxwellGpu *gpu, const void *cmd_
     if (!FlushPendingDraws(gpu)) {
         return -1;
     }
-    if (gpu->vk_ctx && gpu->vk_ctx->vk_swapchain == nullptr &&
+    if (!ShouldSkipHeadlessReadback() && gpu->vk_ctx && gpu->vk_ctx->vk_swapchain == nullptr &&
         gpu->target_initialized && gpu->rt_addr != 0) {
         return ReadbackRenderTargetToGuest(gpu);
     }
@@ -14038,7 +14045,7 @@ extern "C" int edenvk_maxwell_gpu_submit_gpfifo(
     if (!FlushPendingDraws(gpu)) {
         return -1;
     }
-    if (gpu->vk_ctx && gpu->vk_ctx->vk_swapchain == nullptr &&
+    if (!ShouldSkipHeadlessReadback() && gpu->vk_ctx && gpu->vk_ctx->vk_swapchain == nullptr &&
         gpu->target_initialized && gpu->rt_addr != 0) {
         if (ReadbackRenderTargetToGuest(gpu) != 0) {
             return -1;
@@ -14204,6 +14211,16 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
         CachedRenderTarget *rt = FindCachedRtByGpuVa(gpu, buf_gpu_va);
         if (rt && rt->initialized) {
             if (gpu->vk_ctx->vk_swapchain == nullptr) {
+                if (ShouldSkipHeadlessReadback()) {
+                    if (gpu->batch_open && !FlushPendingDraws(gpu)) {
+                        return finish_present("rt_va_hit", -1);
+                    }
+                    rt->last_use_seq = ++gpu->rt_use_seq;
+                    if (GpuTraceEnabled()) {
+                        gpu->trace.present_rt_va_hit++;
+                    }
+                    return finish_present("rt_va_hit", 0);
+                }
                 gpu->active_rt_key = rt->key;
                 gpu->has_active_rt = true;
                 gpu->active_rt_ptr = rt;
@@ -14254,6 +14271,12 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
         if (gpu->target_initialized && gpu->rt_addr != 0) {
             if (GpuTraceEnabled()) {
                 gpu->trace.present_active_rt_hit++;
+            }
+            if (ShouldSkipHeadlessReadback()) {
+                if (gpu->batch_open && !FlushPendingDraws(gpu)) {
+                    return finish_present("active_rt_hit", -1);
+                }
+                return finish_present("active_rt_hit", 0);
             }
             return finish_present("active_rt_hit", ReadbackRenderTargetToGuest(gpu));
         }

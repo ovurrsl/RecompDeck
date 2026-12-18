@@ -5516,6 +5516,28 @@ int main() {
         self.assertIn("if (gpu->rt_state_clean && gpu->has_active_rt && gpu->active_rt_ptr", ensure_rt_fn)
         self.assertIn("if (!switched && !bump_rt_gen)", ensure_rt_fn)
 
+    def test_memcpy_elim_source_invariants(self) -> None:
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        self.assertIn("bool ShouldSkipHeadlessReadback() noexcept", mgpu_cpp)
+        self.assertIn("RECOMPDECK_HEADLESS", mgpu_cpp)
+        self.assertIn("RECOMPDECK_HEADLESS_READBACK", mgpu_cpp)
+
+        rb_s = mgpu_cpp.index("int ReadbackRenderTargetToGuest(EdenVkMaxwellGpu *gpu) {")
+        rb_e = mgpu_cpp.index("bool IsSupportedRtReadbackFormat(", rb_s)
+        rb_fn = mgpu_cpp[rb_s:rb_e]
+        self.assertIn("WriteToGpuVa(gpu, gpu->rt_addr, gpu->staging_info.pMappedData, rt_bytes)", rb_fn)
+        self.assertNotIn("gpu->last_frame_rgba.resize(rt_bytes)", rb_fn)
+
+        for entry_sym in (
+            'extern "C" int edenvk_maxwell_gpu_submit(',
+            'extern "C" int edenvk_maxwell_gpu_submit_gpfifo(',
+            'extern "C" int edenvk_maxwell_gpu_present_buffer(',
+        ):
+            fn_s = mgpu_cpp.index(entry_sym)
+            fn_e = mgpu_cpp.index("\nextern \"C\"", fn_s + 20) if "\nextern \"C\"" in mgpu_cpp[fn_s + 20:] else len(mgpu_cpp)
+            fn_body = mgpu_cpp[fn_s:fn_e]
+            self.assertIn("ShouldSkipHeadlessReadback()", fn_body)
+
 
 if __name__ == "__main__":
     unittest.main()
