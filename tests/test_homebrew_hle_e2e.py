@@ -660,11 +660,12 @@ int _start(void) {
         return 1;
     }
 
-    /* Verify timed condvar wait returns 0xEA01 while re-acquiring the mutex. */
+    /* Verify timed condvar wait returns 0xEA01 with mutex left unlocked; userland re-acquires. */
     mtx_lock(&STATE->mtx, main_tid);
     u64 to_res = svc_wait_cv(&STATE->mtx, &STATE->cv, main_tid, 5000000LL);
     if (to_res != 0xEA01ULL) return 2;
-    if ((__atomic_load_n((u32 *)&STATE->mtx, __ATOMIC_SEQ_CST) & ~0x40000000u) != main_tid) return 3;
+    if (__atomic_load_n((u32 *)&STATE->mtx, __ATOMIC_SEQ_CST) != 0u) return 3;
+    mtx_lock(&STATE->mtx, main_tid);
 
     if (svc_start_thread(prod_h) != 0) return 4;
     while (!STATE->ready) {
