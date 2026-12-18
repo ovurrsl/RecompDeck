@@ -194,9 +194,20 @@ def decode_a64_instruction(
         # Never add <time.h> to the lifter preamble — its prototype would
         # clash with this block-scope declaration (C99 incompatible decl).
         if sreg in (0x5F01, 0x5F02):  # CNTPCT_EL0 / CNTVCT_EL0 (~19.2 MHz, monotonic)
-            return ("{ extern int clock_gettime(int, void *); "
-                    "struct { long tv_sec; long tv_nsec; } _cts; clock_gettime(1, (void *)&_cts); "
-                    f"x[{rt}] = (uint64_t)_cts.tv_sec * 19200000ULL + (uint64_t)_cts.tv_nsec * 192ULL / 10000ULL; }}")
+            return (
+                "\n#ifdef _WIN32\n"
+                "  { extern int QueryPerformanceCounter(long long *); "
+                "extern int QueryPerformanceFrequency(long long *); "
+                "long long _qpc = 0, _qpf = 1; "
+                "QueryPerformanceFrequency(&_qpf); QueryPerformanceCounter(&_qpc); "
+                "uint64_t _uq = (uint64_t)_qpc, _uf = (_qpf > 0) ? (uint64_t)_qpf : 1ULL; "
+                f"x[{rt}] = (_uq / _uf) * 19200000ULL + ((_uq % _uf) * 19200000ULL) / _uf; }}\n"
+                "#else\n"
+                "  { extern int clock_gettime(int, void *); "
+                "struct { long tv_sec; long tv_nsec; } _cts; clock_gettime(1, (void *)&_cts); "
+                f"x[{rt}] = (uint64_t)_cts.tv_sec * 19200000ULL + (uint64_t)_cts.tv_nsec * 192ULL / 10000ULL; }}\n"
+                "#endif"
+            )
         if sreg == 0x5A10:  # NZCV
             return (f"x[{rt}] = ((uint64_t)(fl_n != 0) << 31) | ((uint64_t)(fl_z != 0) << 30) "
                     f"| ((uint64_t)(fl_c != 0) << 29) | ((uint64_t)(fl_v != 0) << 28);")
@@ -3801,6 +3812,7 @@ def lift_arm64_text_to_c(
         + "extern __thread recomp_vreg_t recomp_v[32];\n"
         + "extern __thread uint64_t recomp_tpidr_el0;\n"
         + f"uint64_t recomp_fn_{entry_pc:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);\n"
+        "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
         "int recomp_module_entry(const RecompHostAPI_v1 *api) {\n"
         "  if (!api || api->abi_version != RECOMP_HOST_ABI_VERSION_1 || !api->guest_base) return -1;\n"
         "  uint64_t init_x[32] = {0};\n"
@@ -3816,6 +3828,7 @@ def lift_arm64_text_to_c(
         + "\ntypedef uint64_t (*recomp_fn_t)(const RecompHostAPI_v1 *, uint64_t *, uint64_t);\n"
         "typedef struct { uint64_t pc; recomp_fn_t fn; } recomp_dispatch_ent;\n"
         f"static const recomp_dispatch_ent recomp_dispatch_table[] = {{\n{entries}\n}};\n"
+        "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
         "recomp_fn_t recomp_lookup_fn(uint64_t pc) {\n"
         "  unsigned lo = 0, hi = (unsigned)(sizeof(recomp_dispatch_table) / sizeof(recomp_dispatch_table[0]));\n"
         "  while (lo < hi) { unsigned mid = (lo + hi) / 2;\n"

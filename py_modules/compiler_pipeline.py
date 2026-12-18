@@ -83,17 +83,29 @@ def hash_chunk_source(chunk_path: Path) -> str:
     return hashlib.sha256(chunk_path.read_bytes()).hexdigest()
 
 
-def resolve_compiler(zig_bin: Optional[Path] = None) -> List[str]:
-    """Prefer portable zig cc targeting x86_64-linux-gnu.2.35 -mcpu=znver2; fallback to gcc."""
-    if zig_bin and zig_bin.is_file():
-        return [str(zig_bin), "cc", "-target", "x86_64-linux-gnu.2.35", "-mcpu=znver2"]
-    which_zig = shutil.which("zig")
-    if which_zig:
-        return [which_zig, "cc", "-target", "x86_64-linux-gnu.2.35", "-mcpu=znver2"]
+def resolve_compiler(zig_bin: Optional[Path] = None, target: Optional[str] = None) -> List[str]:
+    """Prefer portable zig cc targeting x86_64-linux-gnu.2.35 -mcpu=znver2; fallback to gcc.
+
+    When ``target`` targets Windows (e.g. ``x86_64-windows-gnu``), emit
+    ``[zig, "cc", "-target", target, "-mcpu=x86_64_v3"]``.
+    """
+    zig: Optional[str] = str(zig_bin) if (zig_bin and zig_bin.is_file()) else shutil.which("zig")
+    if target is not None and "windows" in target.lower():
+        if zig is None and os.name == "nt":
+            local_app = os.environ.get("LOCALAPPDATA", "")
+            if local_app:
+                portable = Path(local_app) / "RecompDeck-tools" / "zig" / "zig.exe"
+                if portable.is_file():
+                    zig = str(portable)
+        return [zig or (str(zig_bin) if zig_bin else "zig"), "cc", "-target", target, "-mcpu=x86_64_v3"]
+    if zig:
+        return [zig, "cc", "-target", target or "x86_64-linux-gnu.2.35", "-mcpu=znver2"]
     return [shutil.which("gcc") or "gcc", "-march=znver2"]
 
 
 def wrap_systemd_inhibit(cmd: List[str]) -> List[str]:
+    if os.name == "nt":
+        return cmd
     if shutil.which("systemd-inhibit"):
         import subprocess
         probe = subprocess.run(
@@ -316,6 +328,121 @@ def audit_undefined_symbols(so_path: Path) -> List[str]:
     return bad
 
 
+_FORBIDDEN_PE_IMPORT_PREFIXES = ("vk", "SDL_", "pa_", "snd_")
+_FORBIDDEN_PE_DLL_PREFIXES = ("vulkan", "sdl", "pulse", "libpulse", "openal", "asound")
+
+
+def _parse_pe_imports(dll_path: Path) -> List[Tuple[str, str]]:
+    """Pure-Python PE32/PE32+ import directory parser returning ``(dll_name, symbol)`` pairs."""
+    data = dll_path.read_bytes()
+    if len(data) < 64 or data[:2] != b"MZ":
+        raise RuntimeError(f"PE import audit requires PE32/PE32+ image: {dll_path.name}")
+    (e_lfanew,) = struct.unpack_from("<I", data, 0x3C)
+    if e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        raise RuntimeError(f"PE import audit requires valid PE signature: {dll_path.name}")
+
+    num_sections = struct.unpack_from("<H", data, e_lfanew + 6)[0]
+    size_opt = struct.unpack_from("<H", data, e_lfanew + 20)[0]
+    opt_off = e_lfanew + 24
+    if size_opt < 2 or opt_off + size_opt > len(data):
+        raise RuntimeError(f"Invalid PE optional header in {dll_path.name}")
+
+    (magic,) = struct.unpack_from("<H", data, opt_off)
+    if magic == 0x20B:  # PE32+
+        is_pe32_plus = True
+        nrva_off, dd_off = 108, 112
+    elif magic == 0x10B:  # PE32
+        is_pe32_plus = False
+        nrva_off, dd_off = 92, 96
+    else:
+        raise RuntimeError(f"Unsupported PE optional magic 0x{magic:04x} in {dll_path.name}")
+
+    size_of_headers = struct.unpack_from("<I", data, opt_off + 60)[0] if size_opt >= 64 else 0
+    num_rva = struct.unpack_from("<I", data, opt_off + nrva_off)[0] if size_opt >= nrva_off + 4 else 0
+    if num_rva < 2 or size_opt < dd_off + 16:
+        return []
+
+    imp_rva, imp_size = struct.unpack_from("<II", data, opt_off + dd_off + 8)
+    if imp_rva == 0 or imp_size == 0:
+        return []
+
+    sec_off = opt_off + size_opt
+    sections: List[Tuple[int, int, int]] = []
+    for i in range(num_sections):
+        hdr_off = sec_off + i * 40
+        if hdr_off + 40 > len(data):
+            break
+        _vsz, va, rsize, rptr = struct.unpack_from("<4I", data, hdr_off + 8)
+        sections.append((va, rsize, rptr))
+
+    def rva_to_off(rva: int) -> Optional[int]:
+        for va, rsize, rptr in sections:
+            if va <= rva < va + rsize:
+                off = rptr + (rva - va)
+                return off if off < len(data) else None
+        if 0 <= rva < size_of_headers and rva < len(data):
+            return rva
+        return None
+
+    def read_cstr(off: Optional[int]) -> str:
+        if off is None or off < 0 or off >= len(data):
+            return ""
+        end = data.find(b"\x00", off)
+        if end < 0:
+            end = len(data)
+        return data[off:end].decode("ascii", "replace")
+
+    imports: List[Tuple[str, str]] = []
+    dir_off = rva_to_off(imp_rva)
+    if dir_off is None:
+        return imports
+
+    step = 8 if is_pe32_plus else 4
+    thunk_fmt = "<Q" if is_pe32_plus else "<I"
+    ordinal_bit = (1 << 63) if is_pe32_plus else (1 << 31)
+
+    pos = dir_off
+    while pos + 20 <= len(data):
+        oft, ts, fwd, name_rva, ft = struct.unpack_from("<5I", data, pos)
+        if oft == 0 and ts == 0 and fwd == 0 and name_rva == 0 and ft == 0:
+            break
+        dll_name = read_cstr(rva_to_off(name_rva))
+        thunk_rva = oft if oft != 0 else ft
+        toff = rva_to_off(thunk_rva)
+        while toff is not None and toff + step <= len(data):
+            (val,) = struct.unpack_from(thunk_fmt, data, toff)
+            if val == 0:
+                break
+            if val & ordinal_bit:
+                imports.append((dll_name, f"#{val & 0xFFFF}"))
+            else:
+                hint_off = rva_to_off(val & 0x7FFFFFFF)
+                if hint_off is not None and hint_off + 2 < len(data):
+                    sym_name = read_cstr(hint_off + 2)
+                    if sym_name:
+                        imports.append((dll_name, sym_name))
+            toff += step
+        pos += 20
+    return imports
+
+
+def _audit_pe_imports(dll_path: Path) -> List[str]:
+    """Reject Windows PE DLLs importing Vulkan/SDL/audio backend symbols."""
+    bad: List[str] = []
+    seen: set[str] = set()
+    for dll_name, sym_name in _parse_pe_imports(dll_path):
+        if sym_name.startswith(_FORBIDDEN_PE_IMPORT_PREFIXES):
+            if sym_name not in seen:
+                seen.add(sym_name)
+                bad.append(sym_name)
+        elif dll_name.lower().startswith(_FORBIDDEN_PE_DLL_PREFIXES):
+            label = f"{dll_name}!{sym_name}"
+            if label not in seen:
+                seen.add(label)
+                bad.append(label)
+    return bad
+
+
 
 async def compile_chunks_to_shared_lib(
     chunk_files: Sequence[Path],
@@ -333,14 +460,18 @@ async def compile_chunks_to_shared_lib(
     allow_lto: bool = False,
     allow_multiple_definition: bool = False,
 ) -> Path:
-    """Compile uncached .c chunks in parallel (6 threads) and link into a single libgame.so."""
+    """Compile uncached .c chunks in parallel and link into a single shared library (.so or .dll)."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     output_so.parent.mkdir(parents=True, exist_ok=True)
-    cc_cmd = resolve_compiler(zig_bin)
+    is_win_dll = output_so.suffix.lower() == ".dll"
+    cc_cmd = resolve_compiler(zig_bin, target="x86_64-windows-gnu" if is_win_dll else None)
     is_zig = len(cc_cmd) >= 2 and cc_cmd[1] == "cc"
     pk = dict(proc_kwargs or {})
-    pk["start_new_session"] = True  # own process group: pid == pgid, killpg freezes whole tree
-    use_lto = allow_lto and is_zig and lto_allowed(len(chunk_files))
+    if os.name != "nt":
+        pk["start_new_session"] = True  # own process group: pid == pgid, killpg freezes whole tree
+    else:
+        pk.pop("start_new_session", None)
+    use_lto = allow_lto and is_zig and not is_win_dll and lto_allowed(len(chunk_files))
 
     sem = asyncio.Semaphore(max_workers)
     big_sem = asyncio.Semaphore(BIG_CHUNK_WORKERS)
@@ -362,18 +493,20 @@ async def compile_chunks_to_shared_lib(
         # UBSan. ARM64 guest code legally uses unaligned STUR/LDR; the
         # checker aborts those. -O3 (ReleaseFast) does not instrument.
         # Separate object name so the old sanitized -O0 cache is not reused.
-        obj_tag = "_nosan" if opt_level == "-O0" else ""
+        obj_tag = ("_win" if is_win_dll else "") + ("_nosan" if opt_level == "-O0" else "")
         obj_path = cache_dir / f"{chunk_c.stem}_{digest[:16]}{obj_tag}.o"
         was_cached = obj_path.is_file()
         if not was_cached:
+            if is_win_dll:
+                target_flags = ["-fvisibility=hidden", "-Wa,-mbig-obj"]
+            else:
+                target_flags = ["-fno-plt", "-fno-semantic-interposition", "-fPIC"]
             cmd = [
                 *cc_cmd,
                 "-c",
                 opt_level,
                 "-fno-sanitize=undefined",
-                "-fno-plt",
-                "-fno-semantic-interposition",
-                "-fPIC",
+                *target_flags,
                 *(["-flto=thin"] if use_lto else []),
                 f"-I{include_dir}",
                 str(chunk_c),
@@ -426,20 +559,25 @@ async def compile_chunks_to_shared_lib(
     obj_files = await asyncio.gather(*(_compile_one(c) for c in chunk_files))
 
     if output_so.is_file():
-        prev_so = output_so.with_name("libgame.prev.so")
+        prev_so = output_so.with_name(
+            f"{output_so.stem}.prev{output_so.suffix}" if is_win_dll else "libgame.prev.so"
+        )
         shutil.copy2(output_so, prev_so)
 
+    pre_link_flags = [] if is_win_dll else ["-Wl,-Bsymbolic"]
+    lto_link_flags = ["-flto=thin", "-Wl,--thinlto-jobs=4"] if use_lto else []
+    libs_link_flags = ["-lkernel32", "-lm"] if is_win_dll else ["-lm"]
     link_cmd = [
         *cc_cmd,
         "-shared",
-        "-Wl,-Bsymbolic",
+        *pre_link_flags,
         # Multi-module merges carry one identical TLS definition piece
         # (recomp_xaddr/recomp_xval/recomp_v) per module; the linker keeps
         # the first, which is correct because they are byte-identical.
         *(["-Wl,--allow-multiple-definition"] if allow_multiple_definition else []),
-        *(["-flto=thin", "-Wl,--thinlto-jobs=4"] if use_lto else []),
+        *lto_link_flags,
         *(str(o) for o in obj_files),
-        "-lm",
+        *libs_link_flags,
         "-o",
         str(output_so),
     ]
@@ -460,9 +598,10 @@ async def compile_chunks_to_shared_lib(
         raise RuntimeError(f"Link failed for {output_so}: {link_err.decode('utf-8', 'replace')}")
     log.info("[link] %s linked (%d bytes)", output_so.name, output_so.stat().st_size)
 
-    bad = audit_undefined_symbols(output_so)
+    bad = _audit_pe_imports(output_so) if is_win_dll else audit_undefined_symbols(output_so)
     if bad:
-        raise RuntimeError(f"ABI symbol lock: forbidden undefined symbols in {output_so.name}: {bad}")
+        kind = "PE imports" if is_win_dll else "undefined symbols"
+        raise RuntimeError(f"ABI symbol lock: forbidden {kind} in {output_so.name}: {bad}")
     log.info("[audit] ABI symbol lock passed for %s", output_so.name)
 
     emit_recomp_pcs_table(pc_map_entries, output_so.with_suffix(".recomp_pcs"))
@@ -645,6 +784,7 @@ def _build_union_dispatcher(pcs: Sequence[int]) -> str:
         + "static const recomp_dispatch_ent recomp_dispatch_table[] = {\n"
         + entries
         + "};\n"
+        + "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
         + "recomp_fn_t recomp_lookup_fn(uint64_t pc) {\n"
         + "  unsigned lo = 0, hi = (unsigned)(sizeof(recomp_dispatch_table) / sizeof(recomp_dispatch_table[0]));\n"
         + "  while (lo < hi) { unsigned mid = (lo + hi) / 2;\n"
@@ -712,6 +852,7 @@ async def build_title_package_to_libgame(
     proc_kwargs: Optional[dict] = None,
     text_base: Optional[int] = None,
     extra_starts_extra: Sequence[int] = (),
+    max_workers: int = MAX_COMPILE_WORKERS,
 ) -> Tuple[Path, "VirtualRomFsOverlay"]:
     """
     Full zero-unpacking NSP/XCI -> ARM64 lifter -> 2,000-fn chunks -> single libgame.so pipeline.
@@ -746,6 +887,7 @@ async def build_title_package_to_libgame(
         include_dir=include_dir,
         zig_bin=zig_bin,
         keep_obj_cache=keep_obj_cache,
+        max_workers=max_workers,
         on_progress=on_progress,
         pc_map_entries=lifted.pc_map_entries,
         on_process_start=on_process_start,
@@ -767,6 +909,7 @@ async def build_multi_module_to_libgame(
     on_process_start: Optional[Callable[[int], None]] = None,
     on_process_end: Optional[Callable[[int], None]] = None,
     proc_kwargs: Optional[dict] = None,
+    max_workers: int = MAX_COMPILE_WORKERS,
 ) -> Tuple[Path, "VirtualRomFsOverlay"]:
     """Lift several NSO modules (main + sdk + subsdkN at distinct guest
     bases) and link them into ONE libgame.so with a union dispatcher, so
@@ -806,6 +949,7 @@ async def build_multi_module_to_libgame(
         include_dir=include_dir,
         zig_bin=zig_bin,
         keep_obj_cache=keep_obj_cache,
+        max_workers=max_workers,
         on_progress=on_progress,
         pc_map_entries=pc_map_entries,
         on_process_start=on_process_start,
