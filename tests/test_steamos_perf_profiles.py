@@ -1248,6 +1248,69 @@ int main(int argc, char **argv) {
         self.assertIn("RECOMPDECK_FORCE_DOCKED", dock_c)
         self.assertIn("dock_update_display_and_controller", dock_c)
 
+    def test_decky_launch_safety_ownership_and_signal_errno(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        import main as main_module
+
+        plugin = main_module.Plugin()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "data"
+            games_dir = data_root / "games"
+            saves_dir = data_root / "saves"
+            runner_bin = root / "deck-recomp-runner"
+            runner_bin.write_bytes(b"ELF")
+
+            tid = "01007EF00011E000"
+            gdir = games_dir / tid
+            gdir.mkdir(parents=True)
+            opt2_so = gdir / "libgame_multi_opt2.so"
+            opt_so = gdir / "libgame_multi_opt.so"
+            multi_so = gdir / "libgame_multi.so"
+            opt2_so.write_bytes(b"OPT2")
+            opt_so.write_bytes(b"OPT1")
+            multi_so.write_bytes(b"BASE")
+            patch_romfs = gdir / "patch_romfs"
+            patch_romfs.mkdir()
+            dlc_dir = gdir / "dlc"
+            dlc_dir.mkdir()
+
+            chowned = []
+            resumed = []
+            with (
+                patch.object(main_module, "DATA_ROOT", data_root),
+                patch.object(main_module, "GAMES_DIR", games_dir),
+                patch.object(main_module, "SAVES_DIR", saves_dir),
+                patch.object(main_module, "RUNNER_BIN", runner_bin),
+                patch.object(main_module, "chown_deck", lambda p, recursive=False: chowned.append(Path(p))),
+                patch.object(plugin, "_resume_builds", lambda: resumed.append(True)),
+                patch.object(asyncio, "create_subprocess_exec", side_effect=PermissionError("no exec")),
+            ):
+                state = asyncio.run(plugin.get_studio_state())
+                self.assertEqual([g["title_id"] for g in state["games"]], [tid])
+
+                args, env = plugin._build_launch_spec(tid)
+                self.assertEqual(args[4], str(opt2_so))
+                self.assertEqual(env["RECOMPDECK_PATCH_ROMFS_DIR"], str(patch_romfs))
+                self.assertEqual(env["RECOMPDECK_DLC_DIR"], str(dlc_dir))
+
+                opt2_so.unlink()
+                args_opt, _ = plugin._build_launch_spec(tid)
+                self.assertEqual(args_opt[4], str(opt_so))
+
+                ok = asyncio.run(plugin.launch_game(tid))
+                self.assertFalse(ok)
+                self.assertFalse(plugin._game_running)
+                self.assertIsNone(plugin._current_title_id)
+                self.assertEqual(resumed, [True])
+                self.assertIn(data_root, chowned)
+
+        main_c = (REPO_ROOT / "native_runner" / "src" / "main.c").read_text(encoding="utf-8")
+        self.assertIn("int saved_errno = errno;", main_c)
+        self.assertIn("errno = saved_errno;", main_c)
+        self.assertIn("g_signal_stop_efd = ipc_ctx.stop_efd;", main_c)
+
 
 if __name__ == "__main__":
     unittest.main()
