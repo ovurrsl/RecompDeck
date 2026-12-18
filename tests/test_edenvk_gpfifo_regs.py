@@ -5421,6 +5421,27 @@ int main() {
             out = subprocess.check_output([str(bin_path)], text=True)
             self.assertIn("PROBE55_UBO_BY_PAGE_AND_VB_BOUNDS_OK", out)
 
+    def test_ring_submit_source_invariants(self) -> None:
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        for sym in (
+            "kBatchRingSize = 4u",
+            "struct BatchRingSlot",
+            "WaitForBatchSlot",
+            "WaitForAllBatchSlots",
+            "SaveBatchSlot",
+            "LoadBatchSlot",
+        ):
+            self.assertIn(sym, mgpu_cpp)
+
+        flush_s = mgpu_cpp.index("bool FlushPendingDraws(EdenVkMaxwellGpu *gpu) {")
+        flush_e = mgpu_cpp.index("uint32_t ResolveLogicalRtWidth(", flush_s)
+        flush_fn = mgpu_cpp[flush_s:flush_e]
+        # FlushPendingDraws submits cur_slot asynchronously and only waits on next_idx if in_flight
+        self.assertIn("cur_slot.fence", flush_fn)
+        self.assertIn("cur_slot.in_flight = true", flush_fn)
+        self.assertIn("WaitForBatchSlot(gpu, next_idx)", flush_fn)
+        self.assertNotIn("vkWaitForFences", flush_fn)
+
 
 if __name__ == "__main__":
     unittest.main()
