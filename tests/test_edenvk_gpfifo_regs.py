@@ -104,10 +104,47 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "depth_target_enable",
             "compute_code_addr",
             "comp_dbg#",
+            "IsTracked3dTraceFrame",
+            "frame3d_perf#",
+            "first_3d_present",
+            "ubo_prev_sz",
+            "ssbo_prev_sz",
+            "frame_ns_pipe",
+            "frame_ns_vb",
+            "frame_ns_ubo",
+            "frame_ns_tex",
+            "frame_ns_sub",
         ):
             self.assertIn(req_sym, mgpu_cpp)
 
         self.assertNotIn("IgnoreAndFetch / store only", mgpu_cpp)
+
+        # Verify zero-WC-read IB scan, scoped flushes, incremental UBO/SSBO zeroing, and geometric growth
+        ensure_s = mgpu_cpp.index("bool EnsureHostVisibleBuffer(")
+        ensure_e = mgpu_cpp.index("VkPrimitiveTopology MapMaxwellTopology(", ensure_s)
+        ensure_fn = mgpu_cpp[ensure_s:ensure_e]
+        self.assertIn("cap * 2ULL", ensure_fn)
+        self.assertIn("65536ULL", ensure_fn)
+        self.assertLess(ensure_fn.index("cap * 2ULL"), ensure_fn.index("cap = 0;"))
+        self.assertIn("ssbo_prev_sz.fill(0u)", ensure_fn)
+
+        rp_s = mgpu_cpp.index("int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {")
+        rp_e = mgpu_cpp.index("int ReadbackRenderTargetToGuest(", rp_s)
+        rp_fn = mgpu_cpp[rp_s:rp_e]
+        self.assertNotIn("static_cast<const uint16_t *>(gpu->ib_info.pMappedData)", rp_fn)
+        self.assertNotIn("static_cast<const uint32_t *>(gpu->ib_info.pMappedData)", rp_fn)
+        self.assertIn("ResolveGpuVa(gpu, slice_src_va, slice_bytes, guest_va)", rp_fn)
+        self.assertIn("gpu->guest_base + guest_va", rp_fn)
+        self.assertNotIn("VK_WHOLE_SIZE", rp_fn)
+        self.assertIn("gpu->ubo_prev_sz[s]", rp_fn)
+        self.assertIn("gpu->ssbo_prev_sz[slice_idx]", rp_fn)
+        self.assertIn("std::min<VkDeviceSize>(written_bytes, gpu->ib_cap)", rp_fn)
+        self.assertIn("std::min<VkDeviceSize>(total_vb_bytes, gpu->vb_cap)", rp_fn)
+
+        create_s = mgpu_cpp.index('extern "C" EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(')
+        create_e = mgpu_cpp.index('extern "C" void edenvk_maxwell_gpu_destroy(', create_s)
+        create_fn = mgpu_cpp[create_s:create_e]
+        self.assertIn("gpu->ubo_prev_sz.fill(0u)", create_fn)
 
     @staticmethod
     def _find_msvc_vcvars() -> Path | None:
@@ -2780,6 +2817,96 @@ int main() {
             subprocess.check_call(cmd)
             out = subprocess.check_output([str(bin_path)], text=True)
             self.assertIn("COMPUTE_QMD_UPLOAD_PRESERVES_TEX_CACHE_OK", out)
+
+    def test_wc_opt_and_3d_trace_host_cpp(self) -> None:
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        s = mgpu_cpp.index("bool IsTracked3dTraceFrame(const EdenVkMaxwellGpu *gpu, uint64_t frame_num) noexcept {")
+        e = mgpu_cpp.index("bool IsCreamTraceCollectFrame(", s)
+        tracked_fn = mgpu_cpp[s:e]
+
+        cpp_src = (
+            r"""
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+struct EdenVkMaxwellGpu {
+    struct {
+        uint64_t first_3d_present = 0ULL;
+    } trace{};
+};
+"""
+            + tracked_fn
+            + r"""
+int main() {
+    EdenVkMaxwellGpu gpu{};
+    if (!IsTracked3dTraceFrame(&gpu, 1680ULL) ||
+        !IsTracked3dTraceFrame(&gpu, 1920ULL) ||
+        !IsTracked3dTraceFrame(&gpu, 2100ULL) ||
+        IsTracked3dTraceFrame(&gpu, 100ULL)) {
+        return 1;
+    }
+    gpu.trace.first_3d_present = 420ULL;
+    if (!IsTracked3dTraceFrame(&gpu, 422ULL) ||
+        !IsTracked3dTraceFrame(&gpu, 435ULL) ||
+        !IsTracked3dTraceFrame(&gpu, 480ULL) ||
+        !IsTracked3dTraceFrame(&gpu, 540ULL) ||
+        IsTracked3dTraceFrame(&gpu, 421ULL)) {
+        return 2;
+    }
+
+    auto next_cap = [](uint64_t cap, uint64_t need) -> uint64_t {
+        return std::max<uint64_t>(need, std::max<uint64_t>(cap * 2ULL, 65536ULL));
+    };
+    if (next_cap(0ULL, 1024ULL) != 65536ULL ||
+        next_cap(65536ULL, 70000ULL) != 131072ULL ||
+        next_cap(65536ULL, 500000ULL) != 500000ULL) {
+        return 3;
+    }
+
+    std::vector<uint8_t> slot(256u, 0u);
+    uint32_t prev_sz = 0u;
+    auto write_slot = [&](uint32_t len, uint8_t fill) {
+        if (len > 0u) std::memset(slot.data(), fill, len);
+        if (len < prev_sz) std::memset(slot.data() + len, 0, prev_sz - len);
+        prev_sz = len;
+    };
+    write_slot(64u, 0xAAu);
+    write_slot(16u, 0xBBu);
+    for (size_t i = 0; i < 16u; i++) if (slot[i] != 0xBBu) return 4;
+    for (size_t i = 16u; i < 256u; i++) if (slot[i] != 0u) return 5;
+
+    std::printf("WC_OPT_AND_3D_TRACE_OK\n");
+    return 0;
+}
+"""
+        )
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cpp_path = tdp / "wc_opt_trace_test.cpp"
+            cpp_path.write_text(cpp_src, encoding="utf-8")
+            if sys.platform == "win32":
+                vcvars = self._find_msvc_vcvars()
+                if not vcvars:
+                    self.skipTest("MSVC vcvars64.bat not found")
+                exe_path = tdp / "wc_opt_trace_test.exe"
+                build_cmd = (
+                    f'"{vcvars}" >nul && cl /nologo /std:c++20 /utf-8 /EHsc /W4 '
+                    f'"{cpp_path}" /Fe:"{exe_path}"'
+                )
+                subprocess.check_call(build_cmd, shell=True, cwd=td)
+                out = subprocess.check_output([str(exe_path)], text=True)
+            else:
+                cxx = shutil.which("g++") or shutil.which("c++")
+                if not cxx:
+                    self.skipTest("No C++ compiler available")
+                bin_path = tdp / "wc_opt_trace_test"
+                subprocess.check_call([cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", str(cpp_path), "-o", str(bin_path)])
+                out = subprocess.check_output([str(bin_path)], text=True)
+            self.assertIn("WC_OPT_AND_3D_TRACE_OK", out)
 
 
 if __name__ == "__main__":
