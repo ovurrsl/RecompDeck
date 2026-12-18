@@ -746,9 +746,11 @@ int main(void) {
         )
 
         harness_full_audio = r"""
+#define _POSIX_C_SOURCE 199309L
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include "deck_audio_out.h"
 #include "lra_haptics.h"
 
@@ -773,6 +775,11 @@ int main(void) {
     deck_audio_out_set_event_cb(test_cb, &cb_frames);
     if (!deck_audio_out_init(48000u, 2u)) return 4;
     if (deck_audio_out_submit_channels(src6, 2u, 6u) != 2u) return 5;
+    struct timespec ur_ts = {0, 20000000L}; /* 20 ms */
+    for (int step = 0; step < 10 && deck_audio_out_underrun_events() == 0ULL; step++) {
+        nanosleep(&ur_ts, NULL);
+    }
+    if (deck_audio_out_underrun_events() == 0ULL || deck_audio_out_underrun_frames() == 0ULL) return 9;
     if (deck_audio_out_selftest() != 0) return 6;
     deck_audio_out_set_event_cb(NULL, NULL);
     if (cb_frames < 960ULL) return 8;
@@ -817,8 +824,9 @@ int main(void) {
                 str(RUNNER_DIR / "third_party" / "miniaudio" / "miniaudio_impl.c"),
                 "-ldl", "-lm", "-o", str(b2),
             ])
-            out2 = subprocess.check_output([str(b2)], text=True).strip()
-            self.assertIn("DECK_AUDIO_FULL_OK", out2)
+            p2 = subprocess.run([str(b2)], capture_output=True, text=True, check=True)
+            self.assertIn("DECK_AUDIO_FULL_OK", p2.stdout.strip())
+            self.assertIn("[deck-audio] shutdown summary: underrun_events=", p2.stderr)
 
 
 if __name__ == "__main__":
