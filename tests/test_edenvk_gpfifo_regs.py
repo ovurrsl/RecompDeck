@@ -251,6 +251,7 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             f'/I"{RUNNER_DIR / "third_party" / "eden_common"}" '
             f'/I"{RUNNER_DIR / "third_party" / "fmt"}" '
             f'/I"{RUNNER_DIR / "third_party" / "boost"}" '
+            f'/I"{RUNNER_DIR / "third_party" / "xbyak"}" '
             f'"{GPU_DIR / "edenvk_maxwell_gpu.cpp"}"'
         )
         res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
@@ -5729,6 +5730,204 @@ int main(int argc, char **argv) {
             subprocess.check_call(cmd)
             out = subprocess.check_output([str(bin_path), str(cache_dir)], text=True)
             self.assertIn("PERSISTENT_VK_PIPELINE_CACHE_OK", out)
+
+    def test_mme_macro_jit_source_invariants(self) -> None:
+        makefile = (RUNNER_DIR / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("-isystem third_party/xbyak", makefile)
+        self.assertTrue((RUNNER_DIR / "third_party" / "xbyak" / "xbyak" / "xbyak.h").is_file())
+
+        mgpu_cpp = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        for sym in (
+            "#include <xbyak/xbyak.h>",
+            "struct MmeCoalescedDraw",
+            "MmeFlushCoalesced(",
+            "MmeSendMethod(",
+            "class MmeJitProgram",
+            "struct MmeJitCache",
+            "TryExecuteMmeMacroJit(",
+            "gpu->mme_epoch++;",
+            "RECOMPDECK_MME_JIT",
+        ):
+            self.assertIn(sym, mgpu_cpp)
+
+    def test_mme_macro_jit_vs_interpreter_on_gpu(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("Linux x86-64 MME JIT test")
+        cxx = shutil.which("g++") or shutil.which("c++")
+        if not cxx:
+            self.skipTest("No C++ compiler available")
+        obj_dir = RUNNER_DIR / "build_obj"
+        if not obj_dir.exists():
+            self.skipTest(f"{obj_dir} not built yet")
+        objs = [str(p) for p in sorted(obj_dir.rglob("*.o")) if p.name != "main.o"]
+        if not objs:
+            self.skipTest(f"No object files in {obj_dir}")
+
+        cpp_src = r"""
+#include "edenvk_maxwell_gpu.h"
+#include "gpu_edenvk.h"
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+constexpr uint32_t EncInsn(
+    uint32_t op, uint32_t res_op, bool is_exit, uint32_t dst,
+    uint32_t src0, uint32_t src1, uint32_t extra_bits
+) {
+    return (op & 7u) | ((res_op & 7u) << 4) | (is_exit ? (1u << 7) : 0u) |
+           ((dst & 7u) << 8) | ((src0 & 7u) << 11) | ((src1 & 7u) << 14) |
+           (extra_bits << 17);
+}
+constexpr uint32_t EncImm18(
+    uint32_t op, uint32_t res_op, bool is_exit, uint32_t dst,
+    uint32_t src0, int32_t imm18
+) {
+    return (op & 7u) | ((res_op & 7u) << 4) | (is_exit ? (1u << 7) : 0u) |
+           ((dst & 7u) << 8) | ((src0 & 7u) << 11) |
+           ((static_cast<uint32_t>(imm18) & 0x3FFFFu) << 14);
+}
+constexpr uint32_t EncBranch(uint32_t src0, bool not_zero, bool no_delay, bool is_exit, int32_t rel) {
+    return 7u | (not_zero ? (1u << 4) : 0u) | (no_delay ? (1u << 5) : 0u) |
+           (is_exit ? (1u << 7) : 0u) | ((src0 & 7u) << 11) |
+           ((static_cast<uint32_t>(rel) & 0x3FFFFu) << 14);
+}
+constexpr uint32_t EncBit(
+    uint32_t op, uint32_t res_op, bool is_exit, uint32_t dst,
+    uint32_t src0, uint32_t src1, uint32_t src_bit, uint32_t size, uint32_t dst_bit
+) {
+    return EncInsn(op, res_op, is_exit, dst, src0, src1,
+                   (src_bit & 0x1Fu) | ((size & 0x1Fu) << 5) | ((dst_bit & 0x1Fu) << 10));
+}
+uint32_t PbInc(uint32_t m, uint32_t c) {
+    return (1u << 29) | ((c & 0x1FFFu) << 16) | (m & 0x1FFFu);
+}
+uint32_t PbImm(uint32_t m, uint32_t v) {
+    return (4u << 29) | ((v & 0x1FFFu) << 16) | (m & 0x1FFFu);
+}
+uint32_t PbNonInc(uint32_t m, uint32_t c) {
+    return (3u << 29) | ((c & 0x1FFFu) << 16) | (m & 0x1FFFu);
+}
+} // namespace
+
+int main() {
+    EdenVkContext vctx{};
+    if (edenvk_init_device(&vctx) != 0) return 10;
+    constexpr size_t kArenaSize = 0x100000u;
+    std::vector<uint8_t> arena(kArenaSize, 0u);
+    EdenVkMaxwellGpu *gpu = edenvk_maxwell_gpu_create(&vctx, arena.data(), kArenaSize, nullptr);
+    if (!gpu) { edenvk_destroy_device(&vctx); return 11; }
+
+    // Macro 0 at PC 0: tests ALU ops, AddImmediate (1, 2, -3), Merge, ExtractBoth, ExtractDst, Read, res_op 0..7, exit delay slot
+    const std::vector<uint32_t> m0 = {
+        EncInsn(0u, 0u, false, 2u, 0u, 0u, 0u),                      // IgnoreAndFetch -> r2 = arg1
+        EncInsn(0u, 0u, false, 3u, 0u, 0u, 0u),                      // IgnoreAndFetch -> r3 = arg2
+        EncImm18(1u, 2u, false, 4u, 0u, (1 << 12) | 0x08E4),         // r4 = mthd(0x08E4, inc=1), SetMethod
+        EncImm18(1u, 5u, false, 5u, 0u, 0x08E4),                     // FetchAndSetMethod: r5 = arg3, method=0x08E4 (inc=0)
+        EncInsn(0u, 4u, false, 6u, 1u, 2u, 0u),                      // Add r1+r2 -> r6 & send
+        EncInsn(0u, 4u, false, 6u, 1u, 2u, 1u),                      // AddWithCarry (a+b+1)
+        EncInsn(0u, 4u, false, 6u, 1u, 2u, 2u),                      // Sub
+        EncInsn(0u, 4u, false, 6u, 1u, 2u, 3u),                      // SubWithBorrow (a-b-1)
+        EncInsn(0u, 4u, false, 6u, 1u, 2u, 8u),                      // Xor
+        EncInsn(0u, 4u, false, 6u, 1u, 2u, 9u),                      // Or
+        EncInsn(0u, 4u, false, 6u, 1u, 2u, 10u),                     // And
+        EncInsn(0u, 4u, false, 6u, 1u, 2u, 11u),                     // AndNot
+        EncInsn(0u, 4u, false, 6u, 1u, 2u, 12u),                     // Nand
+        EncImm18(1u, 4u, false, 6u, 5u, 1),                          // AddImmediate +1
+        EncImm18(1u, 4u, false, 6u, 5u, 2),                          // AddImmediate +2 (regression guard!)
+        EncImm18(1u, 4u, false, 6u, 5u, -3),                         // AddImmediate -3
+        EncBit(2u, 4u, false, 6u, 1u, 2u, 4u, 8u, 12u),              // Merge
+        EncImm18(1u, 1u, false, 7u, 0u, 4),                          // r7 = 4
+        EncBit(3u, 4u, false, 6u, 7u, 2u, 0u, 12u, 8u),              // ExtractShiftLeftBoth
+        EncBit(4u, 4u, false, 6u, 7u, 2u, 4u, 8u, 0u),               // ExtractShiftLeftDst
+        EncImm18(5u, 4u, false, 6u, 0u, 0x0487),                     // Read mme_shadow_regs[0x0487]
+        EncImm18(1u, 7u, false, 6u, 0u, (0x02u << 12) | 0x08E4),     // MoveAndSetMethodSend (sends 0x02 to 0x08E4, method->0x08E6)
+        EncImm18(1u, 6u, false, 6u, 0u, 0x08E4),                     // MoveAndSetMethodFetchAndSend (resets method=0x08E4, inc=0, sends arg4)
+        EncImm18(1u, 3u, true, 6u, 1u, 99),                          // FetchAndSend (r1+99), r6=arg5, IS_EXIT!
+        EncInsn(0u, 4u, false, 0u, 6u, 3u, 0u),                      // Exit delay slot: send r6+r3, dst=0 ignored
+    };
+
+    // Macro 1 at PC 64: tests backward loop, delay slot, no_delay skip, untaken exit branch
+    const std::vector<uint32_t> m1 = {
+        EncImm18(1u, 5u, false, 2u, 0u, 0x08E4),                     // PC64: SetMethod 0x08E4, r2 = arg1 (loop count = 4)
+        EncInsn(0u, 4u, false, 0u, 2u, 0u, 0u),                      // PC65: send r2
+        EncImm18(1u, 1u, false, 2u, 2u, -1),                         // PC66: r2--
+        EncBranch(2u, true, false, false, -2),                       // PC67: if (r2 != 0) delay(PC68) -> PC65
+        EncImm18(1u, 4u, false, 0u, 0u, 0x777),                      // PC68 (delay slot): send 0x777
+        EncBranch(1u, true, true, false, 2),                         // PC69: if (r1 != 0) NO_DELAY -> PC71
+        EncImm18(1u, 4u, false, 0u, 0u, 0xBAD),                      // PC70: skipped by no_delay
+        EncBranch(0u, true, false, true, 3),                         // PC71: untaken branch with is_exit -> exec PC72 then exit
+        EncImm18(1u, 4u, false, 0u, 0u, 0x555),                      // PC72: exit delay slot
+        EncImm18(1u, 4u, false, 0u, 0u, 0xBAD2),                     // PC73: must never run
+    };
+
+    std::vector<uint32_t> pb;
+    auto push = [&](uint32_t w) { pb.push_back(w); };
+    // Set mme_shadow_regs[0x0487] = 0xCAFEBABE
+    push(PbInc(0x0487u, 1u)); push(0xCAFEBABEu);
+    // Point CB_ADDR = 0x50000, CB_POS = 0
+    push(PbInc(0x08E0u, 4u)); push(4096u); push(0u); push(0x50000u); push(0u);
+    // Upload m0 at PC 0 (macro 0)
+    push(PbImm(0x0045u, 0u));
+    push(PbNonInc(0x0046u, static_cast<uint32_t>(m0.size())));
+    for (uint32_t w : m0) push(w);
+    push(PbImm(0x0047u, 0u)); push(PbImm(0x0048u, 0u));
+    // Upload m1 at PC 64 (macro 1)
+    push(PbImm(0x0045u, 64u));
+    push(PbNonInc(0x0046u, static_cast<uint32_t>(m1.size())));
+    for (uint32_t w : m1) push(w);
+    push(PbImm(0x0047u, 1u)); push(PbImm(0x0048u, 64u));
+
+    // Call macro 0 twice + macro 1 + re-alias macro 2 -> PC 0 (epoch invalidation test)
+    for (int run = 0; run < 2; run++) {
+        push(PbInc(0x0E00u, 6u));
+        push(0x12345678u); push(0x9ABCDEF0u); push(0x00000042u);
+        push(100u); push(0x11112222u); push(0x33334444u);
+    }
+    push(PbInc(0x0E02u, 2u));
+    push(1u); push(4u);
+    push(PbImm(0x0047u, 2u)); push(PbImm(0x0048u, 0u));
+    push(PbInc(0x0E04u, 6u));
+    push(0x10203040u); push(0x01020304u); push(0x00000010u);
+    push(77u); push(0x0000AAAAu); push(0x00005555u);
+
+    const int rc = edenvk_maxwell_gpu_submit(gpu, pb.data(), pb.size() * sizeof(uint32_t));
+    edenvk_maxwell_gpu_destroy(gpu);
+    edenvk_destroy_device(&vctx);
+    if (rc != 0) return 12;
+
+    const uint32_t *out_w = reinterpret_cast<const uint32_t *>(arena.data() + 0x50000u);
+    for (size_t i = 0; i < 80u; i++) {
+        std::printf("%08X%c", out_w[i], (i + 1u == 80u) ? '\n' : ' ');
+    }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cpp_path = tdp / "mme_jit_test.cpp"
+            bin_path = tdp / "mme_jit_test"
+            cpp_path.write_text(cpp_src, encoding="utf-8")
+            cmd = [
+                cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                "-DFMT_HEADER_ONLY", "-DVK_NO_PROTOTYPES",
+                f"-I{RUNNER_DIR / 'include'}", f"-I{GPU_DIR}",
+                f"-isystem{RUNNER_DIR / 'third_party'}",
+                str(cpp_path), *objs, "-ldl", "-lm", "-o", str(bin_path),
+            ]
+            subprocess.check_call(cmd)
+            env0 = os.environ.copy()
+            env0["RECOMPDECK_MME_JIT"] = "0"
+            out_interp = subprocess.check_output([str(bin_path)], env=env0, text=True).strip()
+            env1 = os.environ.copy()
+            env1["RECOMPDECK_MME_JIT"] = "1"
+            out_jit = subprocess.check_output([str(bin_path)], env=env1, text=True).strip()
+            self.assertEqual(out_jit, out_interp)
+            words = out_jit.split()
+            self.assertEqual(len(words), 80)
+            self.assertGreater(sum(1 for w in words if w != "00000000"), 60)
 
 
 if __name__ == "__main__":
