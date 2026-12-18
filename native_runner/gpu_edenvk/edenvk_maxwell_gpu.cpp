@@ -7372,6 +7372,56 @@ void TracePostTonemapRtSample(EdenVkMaxwellGpu *gpu, CachedRenderTarget &rt, uin
     LogRtSampleFromStaging(px, w, h, pres, gpu->rt_addr, rt.key.format, vk_fmt, "rt_tonemap");
     std::fflush(stderr);
     WriteStagingPpmIfEnabled("rt_tonemap_", pres, px, w, h, vk_fmt);
+
+    static uint32_t gbuf_hdr_dumps = 0u;
+    if (pres >= 3900ULL && gbuf_hdr_dumps < 2u) {
+        gbuf_hdr_dumps++;
+        struct DiagTarget {
+            uint64_t va;
+            const char *label;
+            const char *ppm_prefix;
+        };
+        static constexpr DiagTarget kDiagTargets[] = {
+            {0x5125d0000ULL, "rt_gbuf", "rt_gbuf_"},
+            {0x511a60000ULL, "rt_hdr", "rt_hdr_"},
+        };
+        for (const DiagTarget &target : kDiagTargets) {
+            int att_idx = 0;
+            CachedRenderTarget *drt = FindCachedRtAttachmentByGpuVa(gpu, target.va, att_idx, 1280u, 720u);
+            if (!drt) {
+                drt = FindCachedRtAttachmentByGpuVa(gpu, target.va, att_idx);
+            }
+            if (!drt || att_idx < 0 || static_cast<uint32_t>(att_idx) >= kMaxMrtCount ||
+                !drt->initialized || drt->key.width == 0u || drt->key.height == 0u ||
+                drt->key.width > 4096u || drt->key.height > 4096u ||
+                drt->color_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                continue;
+            }
+            VkImage dimg = drt->color_images[att_idx];
+            if (dimg == VK_NULL_HANDLE) {
+                continue;
+            }
+            const VkFormat dv_fmt = drt->color_vk_formats[att_idx];
+            if (!IsSupportedRtReadbackFormat(dv_fmt)) {
+                continue;
+            }
+            const VkImageLayout prev_layout = drt->color_layout;
+            if (!TransitionRtLayout(gpu, *drt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT)) {
+                continue;
+            }
+            const uint64_t dbpp = RtReadbackBytesPerPixel(dv_fmt);
+            const VkDeviceSize dneed = static_cast<VkDeviceSize>(drt->key.width) * drt->key.height * dbpp;
+            if (CopyImageToStagingAndWait(gpu, dimg, drt->key.width, drt->key.height, dneed)) {
+                const uint8_t *dpx = static_cast<const uint8_t *>(gpu->staging_info.pMappedData);
+                LogRtSampleFromStaging(dpx, drt->key.width, drt->key.height, pres, target.va,
+                                       drt->key.format, dv_fmt, target.label);
+                std::fflush(stderr);
+                WriteStagingPpmIfEnabled(target.ppm_prefix, pres, dpx, drt->key.width, drt->key.height, dv_fmt);
+            }
+            RestoreRtLayout(gpu, *drt, prev_layout);
+        }
+    }
 }
 
 void TraceReadbackRtPixels(
@@ -10563,7 +10613,12 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
                 RecordCreamEvent(gpu, 3u, 0u, 0u, 0u, 0u,
                                  gpu->compute_qmd_addr, gpu->compute_code_addr);
             }
-            ExecuteComputeDispatch(gpu);
+            {
+                const char *comp_env = std::getenv("RECOMPDECK_ENABLE_COMPUTE");
+                if (comp_env && std::strcmp(comp_env, "1") == 0) {
+                    ExecuteComputeDispatch(gpu);
+                }
+            }
             return 0;
         case 0x00B2u:
         case 0x06C0u:

@@ -3226,7 +3226,9 @@ int main() {
                     "-o", str(bin_path),
                 ]
             subprocess.check_call(cmd)
-            out = subprocess.check_output([str(bin_path)], text=True)
+            env = dict(os.environ)
+            env["RECOMPDECK_ENABLE_COMPUTE"] = "1"
+            out = subprocess.check_output([str(bin_path)], text=True, env=env)
             self.assertIn("B1C0_COMPUTE_DISPATCH_SSBO_OK", out)
 
 
