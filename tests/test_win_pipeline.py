@@ -951,35 +951,37 @@ static void append_step(const RecompHostAPI_v1 *api, uint64_t step) {
 
 static uint64_t fn_nnos_init(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t sp) {
     (void)sp;
-    if (x[0] != 0ULL || x[1] != HLE_MAIN_THREAD) return 10ULL;
+    if (x[0] != HLE_MAIN_THREAD || x[1] != 0ULL) return 10ULL;
+    const volatile uint64_t *tls = (const volatile uint64_t *)(api->guest_base + 0x6FFE0000ULL);
+    if (tls[0x1F0 / 8] != 0x6FFE1000ULL || tls[0x1F8 / 8] != 0x6FFE0800ULL) return 15ULL;
     append_step(api, 1ULL);
     return 0ULL;
 }
 
 static uint64_t fn_sdk_ctor0(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t sp) {
     (void)sp;
-    if (x[0] != 0ULL || x[1] != HLE_MAIN_THREAD) return 11ULL;
+    if (x[0] != HLE_MAIN_THREAD || x[1] != 0ULL) return 11ULL;
     append_step(api, 2ULL);
     return 1234ULL;  /* void ctor scratch in x0 must not abort sequence */
 }
 
 static uint64_t fn_sdk_ctor1(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t sp) {
     (void)sp;
-    if (x[0] != 0ULL || x[1] != HLE_MAIN_THREAD) return 12ULL;
+    if (x[0] != HLE_MAIN_THREAD || x[1] != 0ULL) return 12ULL;
     append_step(api, 3ULL);
     return 0ULL;
 }
 
 static uint64_t fn_main_ctor0(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t sp) {
     (void)sp;
-    if (x[0] != 0ULL || x[1] != HLE_MAIN_THREAD) return 13ULL;
+    if (x[0] != HLE_MAIN_THREAD || x[1] != 0ULL) return 13ULL;
     append_step(api, 4ULL);
     return 0ULL;
 }
 
 static uint64_t fn_nn_main(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t sp) {
     (void)sp;
-    if (x[0] != 0ULL || x[1] != HLE_MAIN_THREAD) return 14ULL;
+    if (x[0] != HLE_MAIN_THREAD || x[1] != 0ULL) return 14ULL;
     const volatile uint64_t *log = (const volatile uint64_t *)(api->guest_base + LOG_VA);
     if (log[0] != 4ULL) return 20ULL;
     if (log[1] != 1ULL || log[2] != 2ULL || log[3] != 3ULL || log[4] != 4ULL) return 21ULL;

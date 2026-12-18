@@ -634,8 +634,8 @@ static int run_init_arrays(const RecompHostAPI_v1 *api, recomp_lookup_fn_t looku
             }
             uint64_t entry_regs[32];
             memset(entry_regs, 0, sizeof(entry_regs));
-            entry_regs[0] = 0ULL;
-            entry_regs[1] = HLE_HANDLE_MAIN_THREAD;
+            entry_regs[0] = HLE_HANDLE_MAIN_THREAD;
+            entry_regs[1] = 0ULL;
             (void)fn(api, entry_regs, sp);
             total++;
         }
@@ -660,35 +660,9 @@ static int run_guest_entry_sequence(const RecompHostAPI_v1 *api, void *handle, r
         return 1;
     }
 
-    size_t tok_count = 0;
-    bool has_va_or_init = false;
-    {
-        char *probe = strdup(entry_off_env);
-        if (!probe) {
-            free(seq);
-            return 1;
-        }
-        char *sp_probe = NULL;
-        for (char *t = strtok_r(probe, ",", &sp_probe); t != NULL; t = strtok_r(NULL, ",", &sp_probe)) {
-            char *trimmed = trim_ascii_ws(t);
-            if (*trimmed == '\0') {
-                continue;
-            }
-            tok_count++;
-            if (strcmp(trimmed, "init_arrays") == 0 || strncmp(trimmed, "va:", 3) == 0) {
-                has_va_or_init = true;
-            }
-        }
-        free(probe);
-    }
-    if (tok_count == 0) {
-        free(seq);
-        return entry(api);
-    }
-
-    bool single_plain_hex = (tok_count == 1 && !has_va_or_init);
     uint64_t sp = GUEST_STACK_BASE + HLE_GUEST_MAIN_STACK_SIZE - 0x1000;
     int rc = 0;
+    bool any_token = false;
     char *saveptr = NULL;
 
     for (char *raw_tok = strtok_r(seq, ",", &saveptr);
@@ -698,6 +672,7 @@ static int run_guest_entry_sequence(const RecompHostAPI_v1 *api, void *handle, r
         if (*tok == '\0') {
             continue;
         }
+        any_token = true;
 
         if (strcmp(tok, "init_arrays") == 0) {
             rc = run_init_arrays(api, lookup, sp);
@@ -739,12 +714,8 @@ static int run_guest_entry_sequence(const RecompHostAPI_v1 *api, void *handle, r
 
         uint64_t entry_regs[32];
         memset(entry_regs, 0, sizeof(entry_regs));
-        if (single_plain_hex) {
-            entry_regs[0] = HLE_HANDLE_MAIN_THREAD;
-        } else {
-            entry_regs[0] = 0ULL;
-            entry_regs[1] = HLE_HANDLE_MAIN_THREAD;
-        }
+        entry_regs[0] = HLE_HANDLE_MAIN_THREAD;
+        entry_regs[1] = 0ULL;
 
         if (is_va) {
             fprintf(stderr, "[deck-recomp-runner] entry override: calling guest fn at 0x%llX\n",
@@ -760,6 +731,9 @@ static int run_guest_entry_sequence(const RecompHostAPI_v1 *api, void *handle, r
     }
 
     free(seq);
+    if (!any_token && !g_should_exit) {
+        return entry(api);
+    }
     return rc;
 }
 
@@ -1095,7 +1069,10 @@ int main(int argc, char **argv) {
        The word at context+0x1B0 is the current thread id: nn::os compares
        it against mutex owner words (which start at 0), so a zero thread id
        makes every unlocked mutex look owned by this thread and SdkMutexType
-       ::Lock aborts.  Seed it with a non-zero id. */
+       ::Lock aborts.  Seed it with a non-zero id.
+       ThreadManagerImplByHorizon also loads TPIDR_EL0 from *(TPIDRRO_EL0 + 0x1F0),
+       so keep +0x1F0 inside the mapped 64 KB TLS window instead of 0. */
+    *(uint64_t *)(guest_base + GUEST_TLS_BASE + 0x1F0) = GUEST_TLS_BASE + 0x1000;
     *(uint64_t *)(guest_base + GUEST_TLS_BASE + 0x1F8) = GUEST_TLS_BASE + 0x800;
     *(uint32_t *)(guest_base + GUEST_TLS_BASE + 0x800 + 0x1B0) = 1;
 
