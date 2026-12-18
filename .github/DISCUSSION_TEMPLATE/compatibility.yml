@@ -1,0 +1,81 @@
+title: "[Compatibility] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share a compatibility report for RecompDeck on SteamOS / Linux.
+        Do not include decryption keys, firmware, game files, or links to them.
+
+  - type: input
+    id: game_name
+    attributes:
+      label: Game name
+      description: Title of the game being tested.
+    validations:
+      required: true
+
+  - type: input
+    id: game_version
+    attributes:
+      label: Game version
+      description: Game version or update number, if known.
+      placeholder: e.g. 1.0.0
+    validations:
+      required: false
+
+  - type: dropdown
+    id: device
+    attributes:
+      label: Device
+      description: Target SteamOS device used for testing.
+      options:
+        - Steam Deck LCD
+        - Steam Deck OLED
+        - Steam Machine (2026)
+    validations:
+      required: true
+
+  - type: input
+    id: steamos_version
+    attributes:
+      label: SteamOS version
+      placeholder: e.g. SteamOS 3.6
+    validations:
+      required: false
+
+  - type: input
+    id: recompdeck_version
+    attributes:
+      label: RecompDeck version
+      value: "0.0.1"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: status
+    attributes:
+      label: Status
+      description: Overall compatibility status observed.
+      options:
+        - Does not boot
+        - Reaches menu
+        - Playable
+        - Smooth
+    validations:
+      required: false
+
+  - type: textarea
+    id: notes_logs
+    attributes:
+      label: Notes / logs
+      description: Share observed behavior, configuration notes, or relevant log excerpts.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: Confirmation
+      options:
+        - label: I confirm that I have not shared any keys, firmware, or game files (or links to them).
+          required: true

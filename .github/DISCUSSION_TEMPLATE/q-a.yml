@@ -1,0 +1,35 @@
+title: "[Q&A] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ask a setup or usage question for RecompDeck on SteamOS / Linux.
+        Do not include decryption keys, firmware, game files, or links to them.
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: Describe your question clearly.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: device
+    attributes:
+      label: Device
+      description: Target SteamOS device you are using.
+      options:
+        - Steam Deck LCD
+        - Steam Deck OLED
+        - Steam Machine (2026)
+    validations:
+      required: false
+
+  - type: textarea
+    id: what_you_tried
+    attributes:
+      label: What you tried
+      description: List any steps, settings, or troubleshooting you have already tried.
+    validations:
+      required: false
