@@ -550,6 +550,24 @@ int main(void) {
     if (hle_ipc_handle_cmif(HLE_HANDLE_STUB_SVC, tls, sizeof(tls)) != 0) return 45;
     if (get_u32(tls + 12) != 0u || get_u64(tls + 24) != 0ULL) return 46;
 
+    /* 8. ectx:aw -> HLE_HANDLE_ECTX -> CreateContextRegistrar -> HLE_HANDLE_ECTX_REG */
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 0x11u); put_u32(tls + 4, 2u); memcpy(tls + 8, "ectx:aw\0", 8);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_SM, tls, sizeof(tls)) != 0) return 47;
+    if (get_u32(tls + 12) != HLE_HANDLE_ECTX) return 48;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_ECTX, tls, sizeof(tls)) != 0) return 49;
+    if (get_u32(tls + 12) != HLE_HANDLE_ECTX_REG || get_u64(tls + 24) != 0ULL) return 50;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_ECTX_REG, tls, sizeof(tls)) != 0) return 51;
+    if (get_u64(tls + 24) != 0ULL) return 52;
+
     munmap(arena, (size_t)arena_sz);
     printf("KERNEL_SYNC_SVC_OK\n");
     return 0;

@@ -488,6 +488,19 @@ int hle_svc_sys_dispatch(HleCmifCtx *ctx) {
         return 1;
     }
 
+    if (handle == HLE_HANDLE_ECTX) {
+        if (cmd_id == 0u) {
+            /* CreateContextRegistrar -> IContextRegistrar session */
+            *ctx->out_handle = HLE_HANDLE_ECTX_REG;
+        }
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_ECTX_REG) {
+        /* Context registration / update commands succeed silently */
+        return 1;
+    }
+
     if (handle == HLE_HANDLE_STUB_SVC) {
         return 1;
     }

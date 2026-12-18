@@ -314,7 +314,7 @@ class Plugin:
             for entry in sorted(GAMES_DIR.iterdir()):
                 if not entry.is_dir():
                     continue
-                has_so = (entry / "libgame.so").is_file()
+                has_so = (entry / "libgame.so").is_file() or (entry / "libgame_multi.so").is_file()
                 parked = (entry / "PARKED_ON_LAN").is_file()
                 if has_so or parked:
                     manifest_path = entry / "manifest.json"
@@ -436,7 +436,7 @@ class Plugin:
         return (GAMES_DIR / title_id / "libgame.so").is_file()
 
     async def run_auto_discovery_import(self, steam_id64: str = "default") -> Dict[str, Any]:
-        """1-click Zero-Setup EmuDeck / Yuzu / Ryujinx / Eden migration (blocked during gameplay)."""
+        """1-click local emulator migration (blocked during gameplay)."""
         if self._game_running:
             return {"status": "blocked_during_gameplay", "keys_imported": False, "roms_found": 0, "saves_copied": 0}
 
@@ -681,15 +681,58 @@ class Plugin:
             pass
         return clamped
 
-    async def launch_game(self, title_id: str) -> bool:
-        if not RUNNER_BIN.is_file():
-            return False
-        await self._stop_dropzone()
-        self._pause_builds()
-        # Runtime mods (<title>/mods/*.pchtxt|*.ips, Switch layout): parse in
-        # Python and hand the runner one absolute-address patch script.
-        patch_args: List[str] = []
-        mods_dir = GAMES_DIR / title_id / "mods"
+    def _build_launch_spec(self, title_id: str) -> tuple[List[str], Dict[str, str]]:
+        """Build runner CLI args and SteamOS environment for a compiled title."""
+        game_dir = GAMES_DIR / title_id
+        manifest: Dict[str, Any] = {}
+        manifest_path = game_dir / "segments_manifest.json"
+        if manifest_path.is_file():
+            try:
+                loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    manifest = loaded
+            except Exception:
+                manifest = {}
+
+        multi_so = game_dir / "libgame_multi.so"
+        single_so = game_dir / "libgame.so"
+        explicit_lib: Optional[Path] = None
+        if isinstance(manifest.get("lib_path"), str) and Path(manifest["lib_path"]).is_file():
+            explicit_lib = Path(manifest["lib_path"])
+        elif multi_so.is_file():
+            explicit_lib = multi_so
+
+        if explicit_lib is not None:
+            args: List[str] = [str(RUNNER_BIN), "--title-id", title_id, "--lib", str(explicit_lib)]
+        else:
+            args = [str(RUNNER_BIN), "--run", title_id]
+
+        patches_candidate = manifest.get("patches")
+        patches_path = Path(patches_candidate) if isinstance(patches_candidate, str) else (game_dir / "patches.bin")
+        if patches_path.is_file():
+            args.extend(["--patches", str(patches_path)])
+
+        for item in manifest.get("loads", []):
+            if isinstance(item, dict) and item.get("path") and item.get("va_hex"):
+                args.extend(["--load", f"{item['path']}@{item['va_hex']}"])
+
+        for item in manifest.get("init_arrays", []):
+            if isinstance(item, dict) and item.get("va_hex") and item.get("count"):
+                args.extend(["--init-array", f"{item['va_hex']}:{item['count']}"])
+
+        romfs_candidate = manifest.get("romfs_dir")
+        if isinstance(romfs_candidate, str) and Path(romfs_candidate).is_dir():
+            args.extend(["--romfs", romfs_candidate])
+        elif (game_dir / "romfs").is_dir():
+            args.extend(["--romfs", str(game_dir / "romfs")])
+
+        default_save = SAVES_DIR / "default" / title_id
+        save_dir = default_save if default_save.is_dir() else (SAVES_DIR / title_id)
+        args.extend(["--save-dir", str(save_dir)])
+
+        # Runtime mods (<title>/mods/*.pchtxt|*.ips): parse in Python and hand
+        # the runner one absolute-address patch script.
+        mods_dir = game_dir / "mods"
         if mods_dir.is_dir():
             try:
                 from py_modules.a64_lifter import GUEST_TEXT_BASE
@@ -697,18 +740,41 @@ class Plugin:
 
                 script_bytes, _mod_files = collect_title_patch_script(mods_dir, GUEST_TEXT_BASE)
                 if script_bytes:
-                    script_path = GAMES_DIR / title_id / "patch_script.bin"
+                    script_path = game_dir / "patch_script.bin"
                     script_path.write_bytes(script_bytes)
-                    patch_args = ["--patch-script", str(script_path)]
+                    args.extend(["--patch-script", str(script_path)])
             except Exception:
-                patch_args = []
+                pass
+
+        env = os.environ.copy()
+        env["RECOMPDECK_DATA_DIR"] = str(DATA_ROOT)
+        env["RECOMPDECK_SOCK_PATH"] = str(IPC_SOCK_PATH)
+        env["RECOMPDECK_BLACKBOX_PATH"] = str(BLACKBOX_SHM_PATH)
+        env["RECOMPDECK_SAVE_DIR"] = str(save_dir)
+        entry_offs = manifest.get("entry_offs")
+        if isinstance(entry_offs, str) and entry_offs.strip() and not env.get("RECOMPDECK_ENTRY_OFF"):
+            env["RECOMPDECK_ENTRY_OFF"] = entry_offs.strip()
+        runtime_dir = f"/run/user/{DECK_UID}"
+        if not env.get("XDG_RUNTIME_DIR") and Path(runtime_dir).is_dir():
+            env["XDG_RUNTIME_DIR"] = runtime_dir
+        if env.get("RECOMPDECK_HEADLESS") != "1" and not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
+            env["DISPLAY"] = ":0"
+        return args, env
+
+    async def launch_game(self, title_id: str) -> bool:
+        if not RUNNER_BIN.is_file():
+            return False
+        await self._stop_dropzone()
+        self._pause_builds()
+        args, env = self._build_launch_spec(title_id)
+        save_dir = Path(env["RECOMPDECK_SAVE_DIR"])
+        save_dir.mkdir(parents=True, exist_ok=True)
+        chown_deck(save_dir)
         self._game_running = True
         self._current_title_id = title_id
         proc = await asyncio.create_subprocess_exec(
-            str(RUNNER_BIN),
-            "--run",
-            title_id,
-            *patch_args,
+            *args,
+            env=env,
             **deck_proc_kwargs(),
         )
         asyncio.create_task(self._watch_game_exit(proc))

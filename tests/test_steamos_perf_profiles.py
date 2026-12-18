@@ -784,6 +784,85 @@ int main(void) {
         ):
             self.assertIn(sym, main_c)
 
+    def test_decky_plugin_launch_spec_horizon_manifest_and_steamos_env(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        import main as main_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_root = Path(tmp) / "data"
+            games_dir = data_root / "games"
+            saves_dir = data_root / "saves"
+            bin_dir = data_root / "bin"
+            bin_dir.mkdir(parents=True)
+            runner_bin = bin_dir / "deck-recomp-runner"
+            runner_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+            tid = "01007EF00011E000"
+            gdir = games_dir / tid
+            gdir.mkdir(parents=True)
+            multi_so = gdir / "libgame_multi.so"
+            multi_so.write_bytes(b"\x7fELF")
+            patches_bin = gdir / "patches.bin"
+            patches_bin.write_bytes(b"RDPA\x00\x00\x00\x00")
+            ro_bin = gdir / "rodata.bin"
+            ro_bin.write_bytes(b"\x00" * 16)
+            romfs_dir = gdir / "romfs"
+            romfs_dir.mkdir()
+            manifest = {
+                "title_id": tid,
+                "loads": [{"path": str(ro_bin), "va_hex": "0x7100100000"}],
+                "init_arrays": [{"module": "main", "va_hex": "0x7100200000", "count": 3}],
+                "entry_offs": "va:0x7200000100,init_arrays,va:0x7100000600",
+                "romfs_dir": str(romfs_dir),
+            }
+            (gdir / "segments_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            tid_single = "0100000000001000"
+            sdir = games_dir / tid_single
+            sdir.mkdir(parents=True)
+            (sdir / "libgame.so").write_bytes(b"\x7fELF")
+
+            plugin = main_module.Plugin()
+            sock_path = Path(tmp) / "deck-recomp.sock"
+            bb_path = Path(tmp) / "blackbox.bin"
+            with (
+                patch.object(main_module, "DATA_ROOT", data_root),
+                patch.object(main_module, "GAMES_DIR", games_dir),
+                patch.object(main_module, "SAVES_DIR", saves_dir),
+                patch.object(main_module, "RUNNER_BIN", runner_bin),
+                patch.object(main_module, "RUNNER_PREV_BIN", bin_dir / "deck-recomp-runner.prev"),
+                patch.object(main_module, "UPLOADS_DIR", data_root / "uploads"),
+                patch.object(main_module, "IPC_SOCK_PATH", str(sock_path)),
+                patch.object(main_module, "BLACKBOX_SHM_PATH", bb_path),
+                patch.dict(os.environ, {"RECOMPDECK_HEADLESS": "1"}, clear=False),
+            ):
+                state = asyncio.run(plugin.get_studio_state())
+                found_ids = {g["title_id"]: g["status"] for g in state["games"]}
+                self.assertEqual(found_ids[tid], "Ready")
+                self.assertEqual(found_ids[tid_single], "Ready")
+
+                args, env = plugin._build_launch_spec(tid)
+                self.assertEqual(args[:5], [str(runner_bin), "--title-id", tid, "--lib", str(multi_so)])
+                self.assertIn("--patches", args)
+                self.assertIn(str(patches_bin), args)
+                self.assertIn("--load", args)
+                self.assertIn(f"{ro_bin}@0x7100100000", args)
+                self.assertIn("--init-array", args)
+                self.assertIn("0x7100200000:3", args)
+                self.assertIn("--romfs", args)
+                self.assertIn(str(romfs_dir), args)
+                self.assertIn("--save-dir", args)
+                self.assertEqual(env["RECOMPDECK_ENTRY_OFF"], "va:0x7200000100,init_arrays,va:0x7100000600")
+                self.assertEqual(env["RECOMPDECK_DATA_DIR"], str(data_root))
+                self.assertEqual(env["RECOMPDECK_SOCK_PATH"], str(sock_path))
+                self.assertEqual(env["RECOMPDECK_BLACKBOX_PATH"], str(bb_path))
+
+                args_single, env_single = plugin._build_launch_spec(tid_single)
+                self.assertEqual(args_single[:3], [str(runner_bin), "--run", tid_single])
+                self.assertIn("--save-dir", args_single)
+                self.assertNotIn("RECOMPDECK_ENTRY_OFF", env_single)
+
 
 if __name__ == "__main__":
     unittest.main()
