@@ -1,14 +1,14 @@
 # RecompDeck (`v0.0.1-dev`)
 
-Native ARM64-to-x86_64 static recompilation engine & Decky Loader plugin for **SteamOS** (Steam Deck LCD, Steam Deck OLED, Steam Machine) and **Windows x64** (`-mcpu=znver2` / `-O3`, Vulkan + SDL3 + PipeWire/WASAPI, zero compatibility-layer translation overhead).
+Native ARM64-to-x86_64 static recompilation engine & Decky Loader plugin built **exclusively for SteamOS** — **Steam Deck (LCD)**, **Steam Deck (OLED)**, and **Steam Machine (2026)** (`-mcpu=znver2` / native `-O3`, RADV Vulkan + SDL3 + PipeWire, zero compatibility-layer translation overhead).
 
 > [!NOTE]
-> Active early development (`v0.0.1-dev`): focus is on full 3D rendering, live input, audio, and cross-platform stability across handheld LCD/OLED, Steam Machine, and Windows testbeds before polishing per-device graphics/FSR profiles.
+> Active early development (`v0.0.1-dev`): Windows support is **not** shipped; recompilation and production builds run directly on the target Valve hardware, with full integration for SteamOS / Gamescope Quick Access performance controls. Current focus is full 3D rendering, live input, and audio stability before finalizing per-device graphics/FSR profiles.
 
-## Target Platforms
-- **SteamOS / Steam Deck (LCD & OLED)**: Zen 2 native compilation (`x86_64-linux-gnu.2.35`, `-fno-plt -Wl,-Bsymbolic -flto=thin`), RADV Vulkan, Decky Loader Quick Access & Studio UI, live 800p/1080p Dock transitions, Dual-LRA haptics, PipeWire audio.
-- **SteamOS / Steam Machine (2026)**: High-resolution Vulkan swapchain & performance/quality profile scaling.
-- **Windows x64 (`x86_64-windows-gnu`)**: Zig-compiled native runner (`deck-recomp-runner.exe`), desktop Vulkan + SDL3 windowing, live WASAPI audio, and automated diagnostics/verification harness.
+## Target Devices (SteamOS Exclusive)
+- **Steam Deck LCD (60Hz / 800p)**: Zen 2 native compilation (`x86_64-linux-gnu.2.35`, `-fno-plt -Wl,-Bsymbolic -flto=thin`), RADV Vulkan, Decky Loader Quick Access & Studio UI, live 800p/1080p Dock transitions, Dual-LRA haptics, PipeWire audio, and Gamescope performance/TDP/FPS integration.
+- **Steam Deck OLED (90Hz / HDR)**: Tailored for 90Hz panel timing, OLED power envelope, and SteamOS Gamescope frame pacing & performance overlay controls.
+- **Steam Machine (2026)**: Designed for native SteamOS living-room deployment with high-resolution RADV Vulkan swapchain scaling and desktop-class quality/performance profiles.
 
 ## Architecture & Directory Layout
 - **Decky Dual-Mode UI & Orchestrator**:
