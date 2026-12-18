@@ -732,72 +732,78 @@ class TestWinLiveBoot(unittest.TestCase):
             self.assertEqual(saved_manifest["entry_offs"], "0x100000020,0x200000030,0x40")
             self.assertEqual(saved_manifest["init_arrays"], [])
 
-    def test_horizon_startup_sequence_init_arrays_and_reuse(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            exefs = root / "exefs"
-            romfs = root / "romfs"
-            exefs.mkdir()
-            romfs.mkdir()
+    def _prepare_horizon_test_manifest(
+        self,
+        root: Path,
+        sdk_init_pc: int,
+        subsdk0_init_pc: int,
+        main_init_pc: int,
+        check_reuse: bool = False,
+    ) -> tuple[dict[str, object], Path]:
+        exefs = root / "exefs"
+        romfs = root / "romfs"
+        exefs.mkdir()
+        romfs.mkdir()
 
-            stb_global_func = (1 << 4) | 2
-            stb_weak_func = (2 << 4) | 2
-            (exefs / "sdk").write_bytes(
-                _make_horizon_nso(
-                    init_pc=0x20,
-                    init_array_entries=(0x200, 0x220),
-                    exports=(
-                        ("_init_libc0", 0x40, stb_global_func, 1),
-                        ("nnosInitialize", 0x60, stb_global_func, 1),
-                        ("_init_libc1", 0x80, stb_global_func, 1),
-                        ("nninitInitializeSdkModule", 0xA0, stb_global_func, 1),
-                        ("nninitStartup", 0xC0, stb_weak_func, 1),
-                        ("_init_libc2", 0xE0, stb_global_func, 1),
-                    ),
-                )
+        stb_global_func = (1 << 4) | 2
+        stb_weak_func = (2 << 4) | 2
+        (exefs / "sdk").write_bytes(
+            _make_horizon_nso(
+                init_pc=sdk_init_pc,
+                init_array_entries=(0x200, 0x220),
+                exports=(
+                    ("_init_libc0", 0x40, stb_global_func, 1),
+                    ("nnosInitialize", 0x60, stb_global_func, 1),
+                    ("_init_libc1", 0x80, stb_global_func, 1),
+                    ("nninitInitializeSdkModule", 0xA0, stb_global_func, 1),
+                    ("nninitStartup", 0xC0, stb_weak_func, 1),
+                    ("_init_libc2", 0xE0, stb_global_func, 1),
+                ),
             )
-            (exefs / "subsdk0").write_bytes(
-                _make_horizon_nso(
-                    init_pc=0x30,
-                    init_array_entries=(0x240,),
-                )
+        )
+        (exefs / "subsdk0").write_bytes(
+            _make_horizon_nso(
+                init_pc=subsdk0_init_pc,
+                init_array_entries=(0x240,),
             )
-            (exefs / "main").write_bytes(
-                _make_horizon_nso(
-                    init_pc=0x50,
-                    init_array_entries=(0x260, 0x280, 0x2A0),
-                    exports=(
-                        ("nninitStartup", 0x100, stb_global_func, 1),
-                        ("nnMain", 0x140, stb_global_func, 1),
-                    ),
-                )
+        )
+        (exefs / "main").write_bytes(
+            _make_horizon_nso(
+                init_pc=main_init_pc,
+                init_array_entries=(0x260, 0x280, 0x2A0),
+                exports=(
+                    ("nninitStartup", 0x100, stb_global_func, 1),
+                    ("nnMain", 0x140, stb_global_func, 1),
+                ),
             )
+        )
 
-            work = root / "work"
-            work.mkdir()
-            fake_zig = root / "zig.exe"
-            fake_zig.write_bytes(b"")
+        work = root / "work"
+        work.mkdir()
+        fake_zig = root / "zig.exe"
+        fake_zig.write_bytes(b"")
 
-            async def _fake_build(**kwargs):
-                out_dll = kwargs["output_so"]
-                out_dll.write_bytes(b"MZ")
-                out_dll.with_suffix(".recomp_pcs").write_bytes(b"RPCS\x00\x00\x00\x00")
-                return out_dll, None
+        async def _fake_build(**kwargs):
+            out_dll = kwargs["output_so"]
+            out_dll.write_bytes(b"MZ")
+            out_dll.with_suffix(".recomp_pcs").write_bytes(b"RPCS\x00\x00\x00\x00")
+            return out_dll, None
 
-            with mock.patch.object(win_live_boot, "build_multi_module_to_libgame", side_effect=_fake_build) as m_build:
-                _dll1, _patches1, manifest1 = win_live_boot.prepare_and_build_modules(
-                    exefs_dir=exefs,
-                    romfs_dir=romfs,
-                    work_dir=work,
-                    cache_dir=root / "cache",
-                    title_id="01007EF00011E000",
-                    zig_bin=fake_zig,
-                    jobs=4,
-                    force_rebuild=False,
-                    keep_cache=True,
-                )
-                self.assertEqual(m_build.call_count, 1)
+        with mock.patch.object(win_live_boot, "build_multi_module_to_libgame", side_effect=_fake_build) as m_build:
+            _dll1, _patches1, manifest1 = win_live_boot.prepare_and_build_modules(
+                exefs_dir=exefs,
+                romfs_dir=romfs,
+                work_dir=work,
+                cache_dir=root / "cache",
+                title_id="01007EF00011E000",
+                zig_bin=fake_zig,
+                jobs=4,
+                force_rebuild=False,
+                keep_cache=True,
+            )
+            self.assertEqual(m_build.call_count, 1)
 
+            if check_reuse:
                 # Second invocation without NSO changes must reuse up-to-date libgame_multi.dll.
                 _dll2, _patches2, manifest2 = win_live_boot.prepare_and_build_modules(
                     exefs_dir=exefs,
@@ -811,15 +817,21 @@ class TestWinLiveBoot(unittest.TestCase):
                     keep_cache=True,
                 )
                 self.assertEqual(m_build.call_count, 1)
+                self.assertEqual(manifest2["init_arrays"], manifest1["init_arrays"])
 
-            expected_init_arrays = [
-                {"module": "sdk", "va_hex": "0x7200000C20", "count": 2},
-                {"module": "subsdk0", "va_hex": "0x7300000C20", "count": 1},
-                {"module": "main", "va_hex": "0x7100000C20", "count": 3},
-            ]
-            self.assertEqual(manifest1["init_arrays"], expected_init_arrays)
-            self.assertEqual(manifest2["init_arrays"], expected_init_arrays)
+        return manifest1, work
 
+    def test_horizon_startup_sequence_init_arrays_and_reuse(self):
+        with tempfile.TemporaryDirectory() as td:
+            manifest1, work = self._prepare_horizon_test_manifest(
+                Path(td),
+                sdk_init_pc=0x20,
+                subsdk0_init_pc=0x30,
+                main_init_pc=0x50,
+                check_reuse=True,
+            )
+
+            self.assertEqual(manifest1["init_arrays"], [])
             expected_entry_offs = ",".join(
                 [
                     "va:0x7200000040",  # _init_libc0
@@ -831,14 +843,44 @@ class TestWinLiveBoot(unittest.TestCase):
                     "va:0x7200000020",  # sdk DT_INIT
                     "va:0x7300000030",  # subsdk0 DT_INIT
                     "va:0x7100000050",  # main DT_INIT
-                    "init_arrays",
                     "va:0x7100000140",  # nnMain
                 ]
             )
             self.assertEqual(manifest1["entry_offs"], expected_entry_offs)
+            self.assertNotIn("init_arrays", manifest1["entry_offs"].split(","))
             saved = json.loads((work / "segments_manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["entry_offs"], expected_entry_offs)
-            self.assertEqual(saved["init_arrays"], expected_init_arrays)
+            self.assertEqual(saved["init_arrays"], [])
+
+    def test_horizon_startup_collects_init_arrays_when_init_pc_zero(self):
+        with tempfile.TemporaryDirectory() as td:
+            manifest, _work = self._prepare_horizon_test_manifest(
+                Path(td),
+                sdk_init_pc=0x20,
+                subsdk0_init_pc=0,
+                main_init_pc=0,
+            )
+
+            expected_init_arrays = [
+                {"module": "subsdk0", "va_hex": "0x7300000C20", "count": 1},
+                {"module": "main", "va_hex": "0x7100000C20", "count": 3},
+            ]
+            self.assertEqual(manifest["init_arrays"], expected_init_arrays)
+            expected_entry_offs = ",".join(
+                [
+                    "va:0x7200000040",  # _init_libc0
+                    "va:0x7200000060",  # nnosInitialize
+                    "va:0x7200000080",  # _init_libc1
+                    "va:0x72000000A0",  # nninitInitializeSdkModule
+                    "va:0x7100000100",  # nninitStartup
+                    "va:0x72000000E0",  # _init_libc2
+                    "va:0x7200000020",  # sdk DT_INIT (sdk omitted from init_arrays)
+                    "init_arrays",      # subsdk0 + main have init_pc == 0
+                    "va:0x7100000140",  # nnMain
+                ]
+            )
+            self.assertEqual(manifest["entry_offs"], expected_entry_offs)
+            self.assertIn("init_arrays", manifest["entry_offs"].split(","))
 
     def test_launcher_passes_init_array_cli_args_and_entry_offs(self):
         with tempfile.TemporaryDirectory() as td:

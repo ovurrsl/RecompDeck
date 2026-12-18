@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+import os
 import shutil
 import subprocess
 import sys
@@ -8,6 +9,24 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER_DIR = ROOT / "native_runner"
+NVDRV_UNIT_SRCS = [
+    str(RUNNER_DIR / "src" / "hle_kernel.c"),
+    str(RUNNER_DIR / "src" / "hle" / "hle_mem.c"),
+    str(RUNNER_DIR / "src" / "hle" / "hle_svc_nvdrv.c"),
+]
+
+
+def _find_windows_zig() -> Path | None:
+    env_zig = os.environ.get("RECOMPDECK_ZIG_BIN", "").strip()
+    if env_zig and Path(env_zig).is_file():
+        return Path(env_zig)
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        cand = Path(local_app) / "RecompDeck-tools" / "zig" / "zig.exe"
+        if cand.is_file():
+            return cand
+    which = shutil.which("zig")
+    return Path(which) if which else None
 HLE_SRCS = [
     str(RUNNER_DIR / "src" / "hle_kernel.c"),
     str(RUNNER_DIR / "src" / "hle" / "hle_mem.c"),
@@ -683,6 +702,257 @@ int main(void) {
             subprocess.check_call(cmd)
             out = subprocess.check_output([str(bin_file)], text=True).strip()
             self.assertIn("NVDRV_VI_HLE_UNIT_OK", out)
+
+    def test_nvdrv_map_buffer_ex_flags_0x100_unit(self):
+        if sys.platform == "win32":
+            zig = _find_windows_zig()
+            if not zig:
+                self.skipTest("zig.exe not available on Windows")
+        else:
+            cc = shutil.which("gcc") or shutil.which("cc")
+            if not cc:
+                self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+extern int hle_nvdrv_resolve_gpu_va(uint64_t gpu_va, uint64_t *out_cpu_va, uint64_t *out_avail_bytes);
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+int hle_svc_am_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_fs_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_sys_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_vi_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_media_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+void hle_svc_am_reset(void) {}
+void hle_fs_reset_state(void) {}
+void hle_vi_reset(void) {}
+
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+static uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; memcpy(&v, p, 8); return v; }
+
+static void encode_ab(uint8_t *d, uint64_t addr, uint64_t size) {
+    uint32_t d0 = (uint32_t)(size & 0xFFFFFFFFu);
+    uint32_t d1 = (uint32_t)(addr & 0xFFFFFFFFu);
+    uint32_t d2 = (uint32_t)((((addr >> 32) & 0xFu) << 28) |
+                             (((size >> 32) & 0xFu) << 24) |
+                             (((addr >> 36) & 0x3FFFFFu) << 2));
+    put_u32(d + 0, d0);
+    put_u32(d + 4, d1);
+    put_u32(d + 8, d2);
+}
+
+static int nv_open(uint8_t *in_p, uint64_t in_va, const char *path, uint32_t *out_fd) {
+    uint8_t tls[256];
+    memset(tls, 0, sizeof(tls));
+    size_t plen = strlen(path) + 1u;
+    memcpy(in_p, path, plen);
+    put_u32(tls + 0, 4u | (1u << 20));
+    put_u32(tls + 4, 8u);
+    encode_ab(tls + 8, in_va, plen);
+    put_u32(tls + 32, 0x49434653u);
+    put_u32(tls + 40, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0) return -1;
+    if (get_u32(tls + 36) != 0u) return -2;
+    *out_fd = get_u32(tls + 32);
+    return 0;
+}
+
+static uint32_t nv_ioctl1(uint32_t fd, uint32_t cmd, uint64_t in_va, size_t in_sz, uint64_t out_va, size_t out_sz) {
+    uint8_t tls[256];
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24));
+    put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, in_sz);
+    encode_ab(tls + 20, out_va, out_sz);
+    put_u32(tls + 32, 0x49434653u);
+    put_u32(tls + 40, 1u);
+    put_u32(tls + 48, fd);
+    put_u32(tls + 52, cmd);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0) return 0xFFFFFFFFu;
+    return get_u32(tls + 32);
+}
+
+static uint32_t map_buffer_ex(
+    uint32_t as_fd,
+    uint8_t *in_p,
+    uint64_t in_va,
+    uint8_t *out_p,
+    uint64_t out_va,
+    uint32_t flags,
+    uint32_t handle,
+    uint32_t page_sz,
+    uint64_t buf_off,
+    uint64_t map_sz,
+    uint64_t want
+) {
+    memset(in_p, 0, 64);
+    memset(out_p, 0, 64);
+    put_u32(in_p + 0, flags);
+    put_u32(in_p + 8, handle);
+    put_u32(in_p + 12, page_sz);
+    put_u64(in_p + 16, buf_off);
+    put_u64(in_p + 24, map_sz);
+    put_u64(in_p + 32, want);
+    return nv_ioctl1(as_fd, (3u << 30) | (40u << 16) | (0x41u << 8) | 0x06u, in_va, 40u, out_va, 40u);
+}
+
+int main(void) {
+    const uint64_t arena_sz = HLE_GUEST_STACK_BASE + 0x200000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+    if (mprotect(arena + HLE_GUEST_STACK_BASE, 0x100000ULL, PROT_READ | PROT_WRITE) != 0) return 2;
+
+    hle_kernel_init(arena, arena_sz);
+
+    uint64_t r[8] = {0};
+    r[0] = HLE_GUEST_STACK_BASE;
+    r[1] = 0x100000ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_PHYSICAL_MEMORY, r) != 0ULL) return 3;
+
+    uint64_t in_va  = HLE_GUEST_STACK_BASE + 0x1000ULL;
+    uint64_t out_va = HLE_GUEST_STACK_BASE + 0x2000ULL;
+    uint64_t buf_va = HLE_GUEST_STACK_BASE + 0x10000ULL;
+    uint8_t *in_p   = arena + in_va;
+    uint8_t *out_p  = arena + out_va;
+
+    uint32_t nvmap_fd = 0u, as_fd = 0u;
+    if (nv_open(in_p, in_va, "/dev/nvmap", &nvmap_fd) != 0) return 4;
+    if (nv_open(in_p, in_va, "/dev/nvhost-as-gpu", &as_fd) != 0) return 5;
+
+    const uint64_t va_lo = 0x200000000ULL;
+    const uint64_t va_hi = 0x3000000000ULL;
+    const uint64_t va_split = 0x800000000ULL;
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 8, 0x20000u);
+    put_u64(in_p + 16, va_lo);
+    put_u64(in_p + 24, va_hi);
+    put_u64(in_p + 32, va_split);
+    if (nv_ioctl1(as_fd, (3u << 30) | (40u << 16) | (0x41u << 8) | 0x09u, in_va, 40u, out_va, 40u) != 0u) return 6;
+
+    /* Create and allocate a 0x40000 nvmap object at buf_va */
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, 0x40000u);
+    if (nv_ioctl1(nvmap_fd, (3u << 30) | (8u << 16) | (0x01u << 8) | 0x01u, in_va, 8u, out_va, 8u) != 0u) return 7;
+    uint32_t nvm_h = get_u32(out_p + 4);
+    if (nvm_h == 0u) return 8;
+
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, nvm_h);
+    put_u32(in_p + 12, 0x1000u);
+    put_u64(in_p + 24, buf_va);
+    if (nv_ioctl1(nvmap_fd, (3u << 30) | (32u << 16) | (0x01u << 8) | 0x04u, in_va, 32u, out_va, 32u) != 0u) return 9;
+
+    /* 1. Dynamic MAP_BUFFER_EX with flags=0x100, want=0 (small page region) */
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      0x100u, nvm_h, 0x1000u, 0x2000ULL, 0x10000ULL, 0ULL) != 0u) return 10;
+    uint64_t dyn_va = get_u64(out_p + 32);
+    if (dyn_va < va_lo || dyn_va >= va_split) return 11;
+
+    uint64_t resolved_cpu = 0ULL, avail = 0ULL;
+    if (hle_nvdrv_resolve_gpu_va(dyn_va + 0x100ULL, &resolved_cpu, &avail) != 0) return 12;
+    if (resolved_cpu != buf_va + 0x2100ULL || avail != 0xFF00ULL) return 13;
+
+    /* 2. Dynamic MAP_BUFFER_EX with flags=0x100, want=0 (big page pool) */
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      0x100u, nvm_h, 0x20000u, 0ULL, 0x20000ULL, 0ULL) != 0u) return 14;
+    uint64_t big_va = get_u64(out_p + 32);
+    if (big_va < va_split || big_va >= va_hi) return 15;
+    if (hle_nvdrv_resolve_gpu_va(big_va + 0x400ULL, &resolved_cpu, &avail) != 0) return 16;
+    if (resolved_cpu != buf_va + 0x400ULL || avail != 0x1FC00ULL) return 17;
+
+    /* 3. FIXED_OFFSET (bit 0) + 0x100 with want=0 must still fail with HLE_NV_EVAL (11) */
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      0x101u, nvm_h, 0x1000u, 0ULL, 0x1000ULL, 0ULL) != 11u) return 18;
+    if (get_u64(out_p + 32) != 0ULL) return 19;
+
+    /* 4. In-place modify: flags=0x100, handle=0, want=existing_va (subrange & full range) */
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      0x100u, 0u, 0u, 0x1000ULL, 0x4000ULL, dyn_va + 0x1000ULL) != 0u) return 20;
+    if (get_u64(out_p + 32) != dyn_va + 0x1000ULL) return 21;
+
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      0x100u, 0u, 0u, 0ULL, 0ULL, big_va) != 0u) return 22;
+    if (get_u64(out_p + 32) != big_va) return 23;
+
+    /* Existing GPU->CPU VA mapping remains intact after in-place page-kind modify */
+    if (hle_nvdrv_resolve_gpu_va(dyn_va + 0x100ULL, &resolved_cpu, &avail) != 0) return 24;
+    if (resolved_cpu != buf_va + 0x2100ULL || avail != 0xFF00ULL) return 25;
+
+    /* 5. In-place modify out-of-bounds or want=0 must return HLE_NV_EVAL (11) and zero offset 32 */
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      0x100u, 0u, 0u, 0ULL, 0x1000ULL, va_lo - 0x1000ULL) != 11u ||
+        get_u64(out_p + 32) != 0ULL) return 26;
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      0x100u, 0u, 0u, 0ULL, 0x1000ULL, va_hi + 0x1000ULL) != 11u ||
+        get_u64(out_p + 32) != 0ULL) return 27;
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      0x100u, 0u, 0u, 0ULL, 0x2000ULL, va_hi - 0x1000ULL) != 11u ||
+        get_u64(out_p + 32) != 0ULL) return 28;
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      0x100u, 0u, 0u, 0ULL, 0x1000ULL, 0ULL) != 11u ||
+        get_u64(out_p + 32) != 0ULL) return 29;
+
+    /* 6. Overlap-replacing map with flags=0x100, handle!=0, want!=0 still updates GPU->CPU mapping */
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      0x100u, nvm_h, 0x1000u, 0x8000ULL, 0x4000ULL, dyn_va + 0x2000ULL) != 0u) return 30;
+    if (get_u64(out_p + 32) != dyn_va + 0x2000ULL) return 31;
+    if (hle_nvdrv_resolve_gpu_va(dyn_va + 0x2100ULL, &resolved_cpu, &avail) != 0) return 32;
+    if (resolved_cpu != buf_va + 0x8100ULL || avail != 0x3F00ULL) return 33;
+
+    munmap(arena, (size_t)arena_sz);
+    printf("NVDRV_MAP_BUFFER_EX_0X100_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_nv_map_ex.c"
+            c_file.write_text(harness, encoding="utf-8")
+            if sys.platform == "win32":
+                exe_file = tdp / "test_nv_map_ex.exe"
+                cmd = [
+                    str(zig), "cc", "-target", "x86_64-windows-gnu",
+                    "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *NVDRV_UNIT_SRCS,
+                    "-lws2_32", "-o", str(exe_file),
+                ]
+                subprocess.check_call(cmd)
+                out = subprocess.check_output([str(exe_file)], text=True).strip()
+            else:
+                bin_file = tdp / "test_nv_map_ex"
+                cmd = [
+                    cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *NVDRV_UNIT_SRCS,
+                    "-ldl", "-lm", "-o", str(bin_file),
+                ]
+                subprocess.check_call(cmd)
+                out = subprocess.check_output([str(bin_file)], text=True).strip()
+            self.assertIn("NVDRV_MAP_BUFFER_EX_0X100_OK", out)
 
 
 if __name__ == "__main__":

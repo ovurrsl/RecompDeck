@@ -811,6 +811,20 @@ static uint32_t nv_ioctl_as_gpu_locked(
         uint64_t buffer_offset = rd64(buf, sz, 16u);
         uint64_t map_sz_arg = rd64(buf, sz, 24u);
         uint64_t want = rd64(buf, sz, 32u);
+        uint64_t va_lo = f->va_start ? f->va_start : HLE_NV_DEFAULT_VA_START;
+        uint64_t va_hi = (f->va_limit > va_lo) ? f->va_limit : HLE_NV_DEFAULT_VA_LIMIT;
+
+        /* In-place page-kind modify on an existing mapping passes handle=0 and non-zero GPU VA. */
+        if ((flags & 0x100u) && handle == 0u && want != 0ULL) {
+            if (want < va_lo || want > va_hi || map_sz_arg > va_hi - want) {
+                wr64(buf, sz, 32u, 0ULL);
+                return HLE_NV_EVAL;
+            }
+            g_nv_active_as_fd = f->fd;
+            wr64(buf, sz, 32u, want);
+            return HLE_NV_OK;
+        }
+
         HleNvMapObj *m = nv_find_map_locked(handle);
         if (!m || buffer_offset > (uint64_t)m->size) {
             wr64(buf, sz, 32u, 0ULL);
@@ -824,11 +838,9 @@ static uint32_t nv_ioctl_as_gpu_locked(
         }
         uint64_t page = page_arg ? page_arg : (m->align ? m->align : 0x1000ULL);
         const HleNvAsRegion *rg = (page == regions[1].page) ? &regions[1] : &regions[0];
-        uint64_t va_lo = f->va_start ? f->va_start : HLE_NV_DEFAULT_VA_START;
-        uint64_t va_hi = (f->va_limit > va_lo) ? f->va_limit : HLE_NV_DEFAULT_VA_LIMIT;
         uint64_t va = 0ULL;
 
-        if ((flags & 1u) || (flags & 0x100u)) {
+        if ((flags & 1u) || ((flags & 0x100u) && want != 0ULL)) {
             if (want >= va_lo && want <= va_hi && size <= va_hi - want) {
                 if (flags & 0x100u) {
                     if (nv_clear_maps_overlapping_locked(fidx, want, size) == 0) {

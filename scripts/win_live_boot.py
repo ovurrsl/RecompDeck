@@ -229,12 +229,14 @@ def _collect_exported_symbols(
 def _collect_init_arrays(
     mod0_by_name: Dict[str, Tuple[int, object]],
 ) -> List[Dict[str, object]]:
-    """Collect DT_INIT_ARRAY descriptors in dependency order (sdk -> subsdk0 -> main)."""
+    """Collect DT_INIT_ARRAY descriptors only for modules without DT_INIT."""
     init_arrays: List[Dict[str, object]] = []
     for name in INIT_ORDER:
         if name not in mod0_by_name:
             continue
         base_va, mod0 = mod0_by_name[name]
+        if getattr(mod0, "init_pc", 0):
+            continue
         arr_off, arr_sz = mod0.init_array
         if arr_off > 0 and arr_sz >= 8:
             init_arrays.append(
