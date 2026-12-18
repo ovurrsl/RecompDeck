@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -378,6 +379,7 @@ struct EdenVkMaxwellGpu {
     VmaAllocation ssbo_alloc = VK_NULL_HANDLE;
     VmaAllocationInfo ssbo_info{};
     VkDeviceSize ssbo_cap = 0;
+    std::array<uint32_t, kMaxSsboSlots> ssbo_prev_sz{};
     VkBufferView fallback_texbuf_view = VK_NULL_HANDLE;
     VkImage fallback_storage_image = VK_NULL_HANDLE;
     VmaAllocation fallback_storage_alloc = VK_NULL_HANDLE;
@@ -405,6 +407,7 @@ struct EdenVkMaxwellGpu {
     VkBuffer ubo_buf = VK_NULL_HANDLE;
     VmaAllocation ubo_alloc = VK_NULL_HANDLE;
     VmaAllocationInfo ubo_info{};
+    std::array<uint32_t, 64> ubo_prev_sz{};
 
     /* Upload texture for software/VI GraphicBuffer presentation fallback */
     VkImage present_upload_img = VK_NULL_HANDLE;
@@ -742,6 +745,16 @@ struct EdenVkMaxwellGpu {
         uint32_t logged_comp_dbg = 0;
         uint32_t cream_draw_seq = 0;
         uint64_t cream_start_use_seq = 0;
+        uint64_t first_3d_present = 0ULL;
+        uint32_t frame_draws = 0;
+        uint32_t frame_pipes_before = 0;
+        uint64_t frame_ns_pipe = 0;
+        uint64_t frame_ns_vb = 0;
+        uint64_t frame_ns_ubo = 0;
+        uint64_t frame_ns_tex = 0;
+        uint64_t frame_ns_sub = 0;
+        std::chrono::steady_clock::time_point frame_start_tp{};
+        bool frame_start_valid = false;
         std::vector<CreamPassEntry> cream_passes;
         std::vector<CreamEventEntry> cream_events;
     } trace{};
@@ -920,12 +933,23 @@ void PrintGpuTraceSummary(const EdenVkMaxwellGpu *gpu, const char *reason) {
     std::fflush(stderr);
 }
 
+bool IsTracked3dTraceFrame(const EdenVkMaxwellGpu *gpu, uint64_t frame_num) noexcept {
+    if (frame_num == 1680ULL || frame_num == 1920ULL || frame_num == 2100ULL) {
+        return true;
+    }
+    if (!gpu || gpu->trace.first_3d_present == 0ULL) {
+        return false;
+    }
+    const uint64_t f0 = gpu->trace.first_3d_present;
+    return frame_num == f0 + 2ULL || frame_num == f0 + 15ULL ||
+           frame_num == f0 + 60ULL || frame_num == f0 + 120ULL;
+}
+
 bool IsCreamTraceCollectFrame(const EdenVkMaxwellGpu *gpu) noexcept {
     if (!gpu || !GpuTraceEnabled()) {
         return false;
     }
-    const uint64_t pres = gpu->trace.present_calls;
-    return pres == 1679ULL || pres == 1739ULL || pres == 1919ULL || pres == 2099ULL;
+    return IsTracked3dTraceFrame(gpu, gpu->trace.present_calls + 1ULL);
 }
 
 void RecordCreamPass(
@@ -1042,8 +1066,7 @@ void FlushCreamFrameTrace(EdenVkMaxwellGpu *gpu, uint64_t frame_num) {
     if (!gpu || !GpuTraceEnabled()) {
         return;
     }
-    if (frame_num != 1680ULL && frame_num != 1740ULL &&
-        frame_num != 1920ULL && frame_num != 2100ULL) {
+    if (!IsTracked3dTraceFrame(gpu, frame_num)) {
         return;
     }
     const size_t ev_cnt = std::min<size_t>(gpu->trace.cream_events.size(), 64u);
@@ -2763,6 +2786,9 @@ bool EnsureHostVisibleBuffer(
     if (buf && cap >= bytes_needed) {
         return true;
     }
+    const VkDeviceSize alloc_sz =
+        std::max<VkDeviceSize>(bytes_needed, std::max<VkDeviceSize>(cap * 2ULL, 65536ULL));
+    const bool is_ssbo_buf = (&buf == &gpu->ssbo_buf);
     if (buf && gpu->allocator) {
         vkDeviceWaitIdle(static_cast<VkDevice>(gpu->vk_ctx->device));
         vmaDestroyBuffer(gpu->allocator, buf, alloc);
@@ -2772,7 +2798,6 @@ bool EnsureHostVisibleBuffer(
         cap = 0;
     }
 
-    VkDeviceSize alloc_sz = std::max<VkDeviceSize>(bytes_needed, 4096ULL);
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = alloc_sz;
@@ -2789,6 +2814,11 @@ bool EnsureHostVisibleBuffer(
         return false;
     }
     cap = alloc_sz;
+    if (is_ssbo_buf) {
+        std::memset(info.pMappedData, 0, static_cast<size_t>(cap));
+        vmaFlushAllocation(gpu->allocator, alloc, 0, cap);
+        gpu->ssbo_prev_sz.fill(0u);
+    }
     return true;
 }
 
@@ -4570,6 +4600,15 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     if (GpuTraceEnabled()) {
         gpu->trace.rp_calls++;
     }
+    const bool perf_3d = GpuTraceEnabled() && (gpu->trace.first_3d_present != 0ULL);
+    using SteadyClock = std::chrono::steady_clock;
+    auto add_elapsed_ns = [](uint64_t &acc, SteadyClock::time_point start) noexcept {
+        const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            SteadyClock::now() - start).count();
+        if (dt > 0) {
+            acc += static_cast<uint64_t>(dt);
+        }
+    };
     const bool depth_only =
         (gpu->depth_addr != 0u) &&
         ((gpu->rt_control & 0xFu) == 0u || gpu->rt_format == 0u);
@@ -4709,6 +4748,10 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 break;
             }
 
+            SteadyClock::time_point tp_vb_start{};
+            if (perf_3d) {
+                tp_vb_start = SteadyClock::now();
+            }
             uint64_t max_vert_needed = 0;
             if (indexed) {
                 if (gpu->index_count == 0u) {
@@ -4761,6 +4804,8 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 }
                 const uint64_t slice_src_va = gpu->index_addr + first_byte_off;
                 bool ib_ok = (limit_bytes >= need_ib);
+                uint32_t max_idx = 0;
+                uint64_t written_bytes = 0ULL;
                 if (ib_ok) {
                     if (gpu->index_format == 0u) {
                         std::vector<uint8_t> ib_u8(gpu->index_count);
@@ -4772,17 +4817,52 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                         } else {
                             uint16_t *dst16 = static_cast<uint16_t *>(gpu->ib_info.pMappedData);
                             for (uint32_t k = 0; k < gpu->index_count; k++) {
-                                dst16[k] = ib_u8[k];
+                                const uint8_t v = ib_u8[k];
+                                dst16[k] = v;
+                                if (v > max_idx) {
+                                    max_idx = v;
+                                }
                             }
-                            vmaFlushAllocation(gpu->allocator, gpu->ib_alloc, 0, VK_WHOLE_SIZE);
+                            written_bytes = u16_bytes;
                         }
                     } else {
-                        if (!EnsureHostVisibleBuffer(gpu, gpu->ib_buf, gpu->ib_alloc, gpu->ib_info, gpu->ib_cap,
-                                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT, slice_bytes) ||
-                            !CopyFromGpuVa(gpu, slice_src_va, gpu->ib_info.pMappedData, slice_bytes)) {
+                        uint64_t guest_va = 0;
+                        std::vector<uint8_t> ib_scatter_tmp;
+                        const uint8_t *src_ptr = nullptr;
+                        if (ResolveGpuVa(gpu, slice_src_va, slice_bytes, guest_va)) {
+                            src_ptr = gpu->guest_base + guest_va;
+                        } else if (gpu->gmmu_fn) {
+                            ib_scatter_tmp.resize(static_cast<size_t>(slice_bytes));
+                            if (CopyFromGpuVa(gpu, slice_src_va, ib_scatter_tmp.data(), slice_bytes)) {
+                                src_ptr = ib_scatter_tmp.data();
+                            }
+                        }
+                        if (!src_ptr ||
+                            !EnsureHostVisibleBuffer(gpu, gpu->ib_buf, gpu->ib_alloc, gpu->ib_info, gpu->ib_cap,
+                                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT, slice_bytes)) {
                             ib_ok = false;
                         } else {
-                            vmaFlushAllocation(gpu->allocator, gpu->ib_alloc, 0, VK_WHOLE_SIZE);
+                            if (gpu->index_format == 1u) {
+                                for (uint32_t k = 0; k < gpu->index_count; k++) {
+                                    uint16_t idx_val = 0;
+                                    std::memcpy(&idx_val, src_ptr + static_cast<size_t>(k) * sizeof(uint16_t),
+                                                sizeof(uint16_t));
+                                    if (idx_val > max_idx) {
+                                        max_idx = idx_val;
+                                    }
+                                }
+                            } else {
+                                for (uint32_t k = 0; k < gpu->index_count; k++) {
+                                    uint32_t idx_val = 0;
+                                    std::memcpy(&idx_val, src_ptr + static_cast<size_t>(k) * sizeof(uint32_t),
+                                                sizeof(uint32_t));
+                                    if (idx_val > max_idx) {
+                                        max_idx = idx_val;
+                                    }
+                                }
+                            }
+                            std::memcpy(gpu->ib_info.pMappedData, src_ptr, static_cast<size_t>(slice_bytes));
+                            written_bytes = slice_bytes;
                         }
                     }
                 }
@@ -4794,20 +4874,9 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     do_draw = false;
                     break;
                 }
-
-                uint32_t max_idx = 0;
-                for (uint32_t k = 0; k < gpu->index_count; k++) {
-                    uint32_t idx_val = 0;
-                    if (vk_index_type == VK_INDEX_TYPE_UINT16) {
-                        const uint16_t *p16 = static_cast<const uint16_t *>(gpu->ib_info.pMappedData);
-                        idx_val = p16[k];
-                    } else {
-                        const uint32_t *p32 = static_cast<const uint32_t *>(gpu->ib_info.pMappedData);
-                        idx_val = p32[k];
-                    }
-                    if (idx_val > max_idx) {
-                        max_idx = idx_val;
-                    }
+                const VkDeviceSize ib_flush_bytes = std::min<VkDeviceSize>(written_bytes, gpu->ib_cap);
+                if (ib_flush_bytes > 0u) {
+                    vmaFlushAllocation(gpu->allocator, gpu->ib_alloc, 0, ib_flush_bytes);
                 }
                 const int64_t biased = static_cast<int64_t>(max_idx) + static_cast<int64_t>(gpu->vb_element_base);
                 max_vert_needed = static_cast<uint64_t>(std::max<int64_t>(0, biased)) + 1ULL;
@@ -4901,7 +4970,13 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     }
                 }
                 num_bound_vbs = active_streams;
-                vmaFlushAllocation(gpu->allocator, gpu->vb_alloc, 0, VK_WHOLE_SIZE);
+                const VkDeviceSize vb_flush_bytes = std::min<VkDeviceSize>(total_vb_bytes, gpu->vb_cap);
+                if (vb_flush_bytes > 0u) {
+                    vmaFlushAllocation(gpu->allocator, gpu->vb_alloc, 0, vb_flush_bytes);
+                }
+            }
+            if (perf_3d) {
+                add_elapsed_ns(gpu->trace.frame_ns_vb, tp_vb_start);
             }
 
             std::array<VkFormat, kMaxMrtCount> active_color_fmts{};
@@ -4909,10 +4984,17 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
             if (auto rt_it = gpu->rt_cache.find(gpu->active_rt_key); rt_it != gpu->rt_cache.end()) {
                 active_color_fmts = rt_it->second.color_vk_formats;
             }
+            SteadyClock::time_point tp_pipe_start{};
+            if (perf_3d) {
+                tp_pipe_start = SteadyClock::now();
+            }
             pipe = GetOrCompileGraphicsPipeline(
                 gpu, vs_va, fs_va, MapMaxwellTopology(gpu->draw_topology), mrt_count,
                 active_color_fmts.data()
             );
+            if (perf_3d) {
+                add_elapsed_ns(gpu->trace.frame_ns_pipe, tp_pipe_start);
+            }
             if (!pipe) {
                 if (GpuTraceEnabled()) {
                     gpu->trace.rp_skip_pipe_null++;
@@ -4928,6 +5010,10 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
             }
 
             if (pipe->desc_set) {
+                SteadyClock::time_point tp_ubo_start{};
+                if (perf_3d) {
+                    tp_ubo_start = SteadyClock::now();
+                }
                 std::vector<VkDescriptorBufferInfo> buf_infos;
                 std::vector<VkDescriptorImageInfo> img_infos;
                 std::vector<VkBufferView> buf_views;
@@ -4943,13 +5029,25 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 for (size_t s = 0; s < pipe->ubo_slots.size(); s++) {
                     const auto &slot = pipe->ubo_slots[s];
                     uint8_t *dst_slice = ubo_base + s * static_cast<size_t>(kUboSlotSize);
-                    std::memset(dst_slice, 0, static_cast<size_t>(kUboSlotSize));
+                    uint64_t copy_sz = 0ULL;
                     if (slot.stage_idx < gpu->cbufs.size() && slot.cbuf_slot < gpu->cbufs[slot.stage_idx].size()) {
                         const auto &cb = gpu->cbufs[slot.stage_idx][slot.cbuf_slot];
                         if (cb.enabled && cb.addr != 0 && cb.size > 0) {
-                            const uint64_t copy_sz = std::min<uint64_t>(cb.size, kUboSlotSize);
-                            (void)CopyFromGpuVa(gpu, cb.addr, dst_slice, copy_sz);
+                            copy_sz = std::min<uint64_t>(cb.size, kUboSlotSize);
+                            if (!CopyFromGpuVa(gpu, cb.addr, dst_slice, copy_sz)) {
+                                copy_sz = 0ULL;
+                            }
                         }
+                    }
+                    if (s < gpu->ubo_prev_sz.size()) {
+                        if (copy_sz < gpu->ubo_prev_sz[s]) {
+                            std::memset(dst_slice + copy_sz, 0,
+                                        static_cast<size_t>(gpu->ubo_prev_sz[s] - copy_sz));
+                        }
+                        gpu->ubo_prev_sz[s] = static_cast<uint32_t>(copy_sz);
+                    } else if (copy_sz < kUboSlotSize) {
+                        std::memset(dst_slice + copy_sz, 0,
+                                    static_cast<size_t>(kUboSlotSize - copy_sz));
                     }
                     buf_infos.push_back({gpu->ubo_buf, static_cast<VkDeviceSize>(s) * kUboSlotSize, kUboSlotSize});
                     VkWriteDescriptorSet w{};
@@ -4962,7 +5060,9 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     writes.push_back(w);
                 }
                 if (!pipe->ubo_slots.empty()) {
-                    vmaFlushAllocation(gpu->allocator, gpu->ubo_alloc, 0, VK_WHOLE_SIZE);
+                    const VkDeviceSize ubo_flush_bytes =
+                        static_cast<VkDeviceSize>(pipe->ubo_slots.size()) * kUboSlotSize;
+                    vmaFlushAllocation(gpu->allocator, gpu->ubo_alloc, 0, ubo_flush_bytes);
                 }
 
                 /* Bind SSBO slots */
@@ -4972,7 +5072,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                         const auto &slot = pipe->ssbo_slots[s];
                         const size_t slice_idx = s % kMaxSsboSlots;
                         uint8_t *dst_slice = ssbo_base + slice_idx * static_cast<size_t>(kSsboSlotSize);
-                        std::memset(dst_slice, 0, static_cast<size_t>(kSsboSlotSize));
+                        uint64_t copied_sz = 0ULL;
                         const uint64_t ssbo_va = ReadCbufU64(gpu, slot.stage_idx, slot.cbuf_index, slot.cbuf_offset);
                         const uint64_t next_qword = ReadCbufU64(gpu, slot.stage_idx, slot.cbuf_index, slot.cbuf_offset + 8u);
                         const uint32_t ssbo_sz_lo = static_cast<uint32_t>(next_qword & 0xFFFFFFFFULL);
@@ -4982,10 +5082,16 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                                                     : kSsboSlotSize;
                         if (ssbo_va != 0u) {
                             const uint64_t avail = ClampAvailableGpuBytes(gpu, ssbo_va, req_sz);
-                            if (avail > 0u) {
-                                (void)CopyFromGpuVa(gpu, ssbo_va, dst_slice, avail);
+                            if (avail > 0u && CopyFromGpuVa(gpu, ssbo_va, dst_slice, avail)) {
+                                copied_sz = avail;
                             }
                         }
+                        const uint32_t prev = gpu->ssbo_prev_sz[slice_idx];
+                        if (copied_sz < prev) {
+                            std::memset(dst_slice + copied_sz, 0,
+                                        static_cast<size_t>(prev - copied_sz));
+                        }
+                        gpu->ssbo_prev_sz[slice_idx] = static_cast<uint32_t>(copied_sz);
                         buf_infos.push_back({gpu->ssbo_buf, static_cast<VkDeviceSize>(slice_idx) * kSsboSlotSize, kSsboSlotSize});
                         VkWriteDescriptorSet w{};
                         w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -4996,7 +5102,13 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                         w.pBufferInfo = &buf_infos.back();
                         writes.push_back(w);
                     }
-                    vmaFlushAllocation(gpu->allocator, gpu->ssbo_alloc, 0, VK_WHOLE_SIZE);
+                    const VkDeviceSize ssbo_flush_bytes =
+                        std::min<VkDeviceSize>(static_cast<VkDeviceSize>(pipe->ssbo_slots.size()),
+                                               static_cast<VkDeviceSize>(kMaxSsboSlots)) *
+                        kSsboSlotSize;
+                    if (ssbo_flush_bytes > 0u) {
+                        vmaFlushAllocation(gpu->allocator, gpu->ssbo_alloc, 0, ssbo_flush_bytes);
+                    }
                 }
 
                 /* Bind TexBuf & ImgBuf fallback views */
@@ -5028,6 +5140,11 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 }
 
                 /* Resolve & upload all textures before recording the draw command buffer */
+                SteadyClock::time_point tp_tex_start{};
+                if (perf_3d) {
+                    add_elapsed_ns(gpu->trace.frame_ns_ubo, tp_ubo_start);
+                    tp_tex_start = SteadyClock::now();
+                }
                 bool tex_ok = true;
                 for (const auto &slot : pipe->tex_slots) {
                     const size_t first_img = img_infos.size();
@@ -5080,6 +5197,11 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     w.pImageInfo = &img_infos[first_img];
                     writes.push_back(w);
                 }
+                SteadyClock::time_point tp_writes_start{};
+                if (perf_3d) {
+                    add_elapsed_ns(gpu->trace.frame_ns_tex, tp_tex_start);
+                    tp_writes_start = SteadyClock::now();
+                }
                 if (!tex_ok) {
                     if (GpuTraceEnabled()) {
                         gpu->trace.rp_skip_tex++;
@@ -5106,6 +5228,9 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
 
                 if (!writes.empty()) {
                     vkUpdateDescriptorSets(dev, static_cast<uint32_t>(writes.size()), writes.data(), 0u, nullptr);
+                }
+                if (perf_3d) {
+                    add_elapsed_ns(gpu->trace.frame_ns_ubo, tp_writes_start);
                 }
             }
         } while (false);
@@ -5492,12 +5617,21 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
         return -1;
     }
 
+    SteadyClock::time_point tp_sub_start{};
+    if (perf_3d) {
+        tp_sub_start = SteadyClock::now();
+    }
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1u;
     si.pCommandBuffers = &gpu->cmd_buf;
-    if (vkQueueSubmit(queue, 1u, &si, gpu->fence) != VK_SUCCESS ||
-        vkWaitForFences(dev, 1u, &gpu->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+    const bool sub_ok =
+        (vkQueueSubmit(queue, 1u, &si, gpu->fence) == VK_SUCCESS) &&
+        (vkWaitForFences(dev, 1u, &gpu->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    if (perf_3d) {
+        add_elapsed_ns(gpu->trace.frame_ns_sub, tp_sub_start);
+    }
+    if (!sub_ok) {
         if (GpuTraceEnabled()) {
             gpu->trace.rp_submit_err++;
         }
@@ -5521,6 +5655,9 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
         gpu->draw_count++;
         if (GpuTraceEnabled()) {
             gpu->trace.rp_exec_draw++;
+            if (gpu->trace.first_3d_present != 0ULL) {
+                gpu->trace.frame_draws++;
+            }
             if (gpu->trace.logged_rp_exec_draw < 3u) {
                 gpu->trace.logged_rp_exec_draw++;
                 LogRenderPassDetail(gpu, "exec_draw", gpu->trace.logged_rp_exec_draw,
@@ -5977,8 +6114,7 @@ void TraceReadbackRtPixels(
         max_g,
         max_b
     );
-    if (present_num == 1680ULL || present_num == 1740ULL ||
-        present_num == 1920ULL || present_num == 2100ULL ||
+    if (IsTracked3dTraceFrame(gpu, present_num) ||
         src_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
         src_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
         src_format == VK_FORMAT_R16G16B16A16_SFLOAT) {
@@ -6018,8 +6154,7 @@ void TraceReadbackRtPixels(
 }
 
 void TraceLateFrameRtSamples(EdenVkMaxwellGpu *gpu, VkImage presented_img, uint64_t pres) {
-    if (!gpu || !GpuTraceEnabled() ||
-        (pres != 1680ULL && pres != 1740ULL && pres != 1920ULL && pres != 2100ULL)) {
+    if (!gpu || !GpuTraceEnabled() || !IsTracked3dTraceFrame(gpu, pres)) {
         return;
     }
     std::vector<VkImage> sampled;
@@ -7950,6 +8085,9 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
             gpu->compute_dispatch_count++;
             if (GpuTraceEnabled()) {
                 gpu->trace.compute_dispatches++;
+                if (gpu->trace.first_3d_present == 0ULL) {
+                    gpu->trace.first_3d_present = gpu->trace.present_calls;
+                }
                 if (gpu->trace.logged_comp_dbg < 24u) {
                     uint32_t qmd[64]{};
                     if (gpu->compute_qmd_addr != 0ULL) {
@@ -7967,10 +8105,33 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
                     const uint64_t cb0 =
                         (static_cast<uint64_t>(qmd[0x1E] & 0xFFu) << 32) | qmd[0x1D];
                     gpu->trace.logged_comp_dbg++;
+                    char cb_extra[128] = "";
+                    if (gpu->trace.logged_comp_dbg <= 3u) {
+                        size_t pos = 0u;
+                        for (uint32_t i = 1u; i <= 4u && pos + 2u < sizeof(cb_extra); i++) {
+                            if ((cbmask & (1u << i)) == 0u) {
+                                continue;
+                            }
+                            const uint64_t cb_i =
+                                (static_cast<uint64_t>(qmd[0x1Eu + 2u * i] & 0xFFu) << 32) |
+                                qmd[0x1Du + 2u * i];
+                            const int n = std::snprintf(
+                                cb_extra + pos,
+                                sizeof(cb_extra) - pos,
+                                " cb%u=0x%llx",
+                                i,
+                                static_cast<unsigned long long>(cb_i)
+                            );
+                            if (n <= 0 || static_cast<size_t>(n) >= sizeof(cb_extra) - pos) {
+                                break;
+                            }
+                            pos += static_cast<size_t>(n);
+                        }
+                    }
                     std::fprintf(
                         stderr,
                         "[GPU_TRACE] comp_dbg#%u pres=%llu qmd=0x%llx code=0x%llx+0x%x "
-                        "grid=(%ux%ux%u) blk=(%ux%ux%u) shmem=0x%x cbmask=0x%x cb0=0x%llx\n",
+                        "grid=(%ux%ux%u) blk=(%ux%ux%u) shmem=0x%x cbmask=0x%x cb0=0x%llx%s\n",
                         gpu->trace.logged_comp_dbg,
                         static_cast<unsigned long long>(gpu->trace.present_calls),
                         static_cast<unsigned long long>(gpu->compute_qmd_addr),
@@ -7984,7 +8145,8 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
                         bz,
                         sh,
                         cbmask,
-                        static_cast<unsigned long long>(cb0)
+                        static_cast<unsigned long long>(cb0),
+                        cb_extra
                     );
                     std::fflush(stderr);
                 }
@@ -8375,13 +8537,16 @@ extern "C" EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(
         return nullptr;
     }
 
-    VkDeviceSize ubo_cap_unused = 0;
-    if (!EnsureHostVisibleBuffer(gpu, gpu->ubo_buf, gpu->ubo_alloc, gpu->ubo_info, ubo_cap_unused,
+    VkDeviceSize ubo_cap = 0;
+    if (!EnsureHostVisibleBuffer(gpu, gpu->ubo_buf, gpu->ubo_alloc, gpu->ubo_info, ubo_cap,
                                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                                  static_cast<VkDeviceSize>(kMaxUboSlots) * kUboSlotSize)) {
         edenvk_maxwell_gpu_destroy(gpu);
         return nullptr;
     }
+    std::memset(gpu->ubo_info.pMappedData, 0, static_cast<size_t>(ubo_cap));
+    vmaFlushAllocation(gpu->allocator, gpu->ubo_alloc, 0, ubo_cap);
+    gpu->ubo_prev_sz.fill(0u);
 
     if (!EnsureHostVisibleBuffer(gpu, gpu->ssbo_buf, gpu->ssbo_alloc, gpu->ssbo_info, gpu->ssbo_cap,
                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -8615,23 +8780,18 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
     if (GpuTraceEnabled()) {
         gpu->trace.present_calls++;
         gpu->trace.last_present_buf_va = buf_gpu_va;
-        if (gpu->trace.present_calls == 1680ULL ||
-            gpu->trace.present_calls == 1740ULL ||
-            gpu->trace.present_calls == 1920ULL ||
-            gpu->trace.present_calls == 2100ULL) {
+        if (IsTracked3dTraceFrame(gpu, gpu->trace.present_calls)) {
             FlushCreamFrameTrace(gpu, gpu->trace.present_calls);
         }
     }
     const bool force_present_log =
-        (gpu->trace.present_calls == 1500ULL || gpu->trace.present_calls == 1680ULL ||
-         gpu->trace.present_calls == 1740ULL || gpu->trace.present_calls == 1800ULL ||
-         gpu->trace.present_calls == 1920ULL || gpu->trace.present_calls == 1950ULL ||
-         gpu->trace.present_calls == 2100ULL);
-    auto should_dump_rt_pixels = [](uint64_t pres) noexcept -> bool {
+        (gpu->trace.present_calls == 1500ULL || gpu->trace.present_calls == 1800ULL ||
+         gpu->trace.present_calls == 1950ULL || IsTracked3dTraceFrame(gpu, gpu->trace.present_calls));
+    auto should_dump_rt_pixels = [gpu](uint64_t pres) noexcept -> bool {
         return pres == 60ULL || pres == 300ULL || pres == 600ULL ||
                pres == 900ULL || pres == 1200ULL || pres == 1500ULL ||
-               pres == 1680ULL || pres == 1740ULL || pres == 1800ULL ||
-               pres == 1920ULL || pres == 1950ULL || pres == 2100ULL;
+               pres == 1800ULL || pres == 1950ULL ||
+               IsTracked3dTraceFrame(gpu, pres);
     };
     uint64_t dbg_buf_cpu = 0ULL;
     uint64_t dbg_rt_cpu = 0ULL;
@@ -8684,10 +8844,48 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
             if ((gpu->trace.present_calls % 60ULL) == 0ULL) {
                 PrintGpuTraceSummary(gpu, "present60");
             }
-            if (gpu->trace.present_calls == 1679ULL ||
-                gpu->trace.present_calls == 1739ULL ||
-                gpu->trace.present_calls == 1919ULL ||
-                gpu->trace.present_calls == 2099ULL) {
+            const auto now_tp = std::chrono::steady_clock::now();
+            if (gpu->trace.first_3d_present != 0ULL &&
+                gpu->trace.present_calls >= gpu->trace.first_3d_present) {
+                const uint64_t f3d = gpu->trace.present_calls - gpu->trace.first_3d_present;
+                if (f3d == 1ULL || f3d == 2ULL || f3d == 5ULL || f3d == 10ULL ||
+                    f3d == 15ULL || f3d == 20ULL || f3d == 40ULL || f3d == 60ULL ||
+                    f3d == 120ULL || f3d == 180ULL || f3d == 240ULL) {
+                    const double ms_tot = gpu->trace.frame_start_valid
+                        ? std::chrono::duration<double, std::milli>(now_tp - gpu->trace.frame_start_tp).count()
+                        : 0.0;
+                    const uint32_t cur_pipes = static_cast<uint32_t>(gpu->pipeline_cache.size());
+                    const uint32_t pipes_new = (cur_pipes >= gpu->trace.frame_pipes_before)
+                        ? (cur_pipes - gpu->trace.frame_pipes_before)
+                        : 0u;
+                    std::fprintf(
+                        stderr,
+                        "[GPU_TRACE] frame3d_perf#%llu pres=%llu draws=%u pipes_new=%u "
+                        "ms_tot=%.1f ms_pipe=%.1f ms_vb=%.1f ms_ubo=%.1f ms_tex=%.1f ms_sub=%.1f\n",
+                        static_cast<unsigned long long>(f3d),
+                        static_cast<unsigned long long>(gpu->trace.present_calls),
+                        gpu->trace.frame_draws,
+                        pipes_new,
+                        ms_tot,
+                        static_cast<double>(gpu->trace.frame_ns_pipe) / 1e6,
+                        static_cast<double>(gpu->trace.frame_ns_vb) / 1e6,
+                        static_cast<double>(gpu->trace.frame_ns_ubo) / 1e6,
+                        static_cast<double>(gpu->trace.frame_ns_tex) / 1e6,
+                        static_cast<double>(gpu->trace.frame_ns_sub) / 1e6
+                    );
+                    std::fflush(stderr);
+                }
+            }
+            gpu->trace.frame_draws = 0u;
+            gpu->trace.frame_ns_pipe = 0ULL;
+            gpu->trace.frame_ns_vb = 0ULL;
+            gpu->trace.frame_ns_ubo = 0ULL;
+            gpu->trace.frame_ns_tex = 0ULL;
+            gpu->trace.frame_ns_sub = 0ULL;
+            gpu->trace.frame_pipes_before = static_cast<uint32_t>(gpu->pipeline_cache.size());
+            gpu->trace.frame_start_tp = now_tp;
+            gpu->trace.frame_start_valid = true;
+            if (IsTracked3dTraceFrame(gpu, gpu->trace.present_calls + 1ULL)) {
                 gpu->trace.cream_start_use_seq = gpu->rt_use_seq;
             }
         }
