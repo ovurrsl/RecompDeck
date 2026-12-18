@@ -46,8 +46,7 @@ Opcode Decode(u64 insn) {
         return Opcode::name;
 #include "maxwell.inc"
 #undef INST
-    ASSERT_MSG(false, "Invalid insn {:#016x}", insn);
-    return Opcode::NOP;
+    throw Shader::InvalidArgument("Invalid insn {:#016x}", insn);
 }
 
 } // namespace Shader::Maxwell

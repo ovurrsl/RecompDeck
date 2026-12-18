@@ -691,6 +691,7 @@ struct EdenVkMaxwellGpu {
         uint32_t logged_rp_zero_dim = 0;
         uint32_t logged_rp_exec_draw = 0;
         uint32_t logged_pipe_fail = 0;
+        uint32_t logged_pipe_exc = 0;
         uint32_t logged_presents = 0;
         uint32_t logged_stage_writes = 0u;
         uint32_t logged_draw_dbg = 0;
@@ -1676,17 +1677,30 @@ public:
                        uint32_t stage_idx_in,
                        Shader::Stage stage_in,
                        const Shader::ProgramHeader &sph_in,
+                       uint64_t program_base_in,
+                       u32 start_address_in,
+                       u32 cached_base_in,
                        std::span<const u64> code_words)
-        : gpu_{gpu_in}, stage_idx_{stage_idx_in}, code_{code_words} {
+        : gpu_{gpu_in},
+          stage_idx_{stage_idx_in},
+          program_base_{program_base_in},
+          cached_base_{cached_base_in},
+          code_{code_words} {
         stage = stage_in;
         sph = sph_in;
-        start_address = 0;
-        is_proprietary_driver = false;
+        start_address = start_address_in;
+        is_proprietary_driver = (TextureBoundBuffer() == 2u);
     }
 
     [[nodiscard]] u64 ReadInstruction(u32 address) override {
-        const size_t idx = address / sizeof(u64);
-        return idx < code_.size() ? code_[idx] : 0ULL;
+        if (address >= cached_base_ && ((address - cached_base_) / sizeof(u64)) < code_.size()) {
+            return code_[(address - cached_base_) / sizeof(u64)];
+        }
+        u64 insn = 0ULL;
+        if (gpu_ && program_base_ <= UINT64_MAX - address) {
+            (void)CopyFromGpuVa(gpu_, program_base_ + address, &insn, sizeof(insn));
+        }
+        return insn;
     }
 
     [[nodiscard]] u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override {
@@ -1736,7 +1750,7 @@ public:
     }
 
     [[nodiscard]] u32 LocalMemorySize() const override {
-        return static_cast<u32>(sph.LocalMemorySize());
+        return static_cast<u32>(sph.LocalMemorySize()) + sph.common3.shader_local_memory_crs_size;
     }
 
     [[nodiscard]] u32 SharedMemorySize() const override {
@@ -1781,6 +1795,8 @@ private:
 
     const EdenVkMaxwellGpu *gpu_;
     uint32_t stage_idx_;
+    uint64_t program_base_;
+    u32 cached_base_;
     std::span<const u64> code_;
 };
 
@@ -4025,18 +4041,6 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
         return fail_pipe("unmapped_shader_va", 0, true);
     }
 
-    std::vector<uint8_t> vs_raw(static_cast<size_t>(vs_avail), 0u);
-    if (!CopyFromGpuVa(gpu, vs_va, vs_raw.data(), vs_avail)) {
-        return fail_pipe("CopyFromGpuVa(vs)", static_cast<int32_t>(vs_avail), false);
-    }
-    std::vector<uint8_t> fs_raw;
-    if (has_fs) {
-        fs_raw.resize(static_cast<size_t>(fs_avail), 0u);
-        if (!CopyFromGpuVa(gpu, fs_va, fs_raw.data(), fs_avail)) {
-            return fail_pipe("CopyFromGpuVa(fs)", static_cast<int32_t>(fs_avail), false);
-        }
-    }
-
     const bool y_negate = (gpu->window_origin_mode != 0u);
     const bool convert_depth_mode = !gpu->depth_mode_zero_to_one;
     const bool eff_depth_test = gpu->depth_test_enable && gpu->depth_target_enable;
@@ -4051,9 +4055,28 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
     }
 
     uint64_t key = 14695981039346656037ULL;
-    key = HashMix64(key, vs_raw.data(), std::min<size_t>(vs_raw.size(), 4096u));
-    if (has_fs) {
-        key = HashMix64(key, fs_raw.data(), std::min<size_t>(fs_raw.size(), 4096u));
+    const uint64_t va_words[2] = {vs_va, fs_va};
+    key = HashMix64(key, va_words, sizeof(va_words));
+    auto mix_shader_head = [&](uint64_t va, uint64_t avail, const char *fail_tag) -> bool {
+        const uint64_t hash_sz = std::min<uint64_t>(avail, 4096ULL);
+        uint64_t guest_va = 0ULL;
+        if (ResolveGpuVa(gpu, va, hash_sz, guest_va)) {
+            key = HashMix64(key, gpu->guest_base + guest_va, static_cast<size_t>(hash_sz));
+            return true;
+        }
+        uint8_t hash_tmp[4096];
+        if (!CopyFromGpuVa(gpu, va, hash_tmp, hash_sz)) {
+            (void)fail_pipe(fail_tag, static_cast<int32_t>(avail), false);
+            return false;
+        }
+        key = HashMix64(key, hash_tmp, static_cast<size_t>(hash_sz));
+        return true;
+    };
+    if (!mix_shader_head(vs_va, vs_avail, "CopyFromGpuVa(vs)")) {
+        return nullptr;
+    }
+    if (has_fs && !mix_shader_head(fs_va, fs_avail, "CopyFromGpuVa(fs)")) {
+        return nullptr;
     }
     const uint64_t sz_words[2] = {vs_avail, fs_avail};
     key = HashMix64(key, sz_words, sizeof(sz_words));
@@ -4110,11 +4133,54 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
         return &it->second;
     }
 
-    Shader::ProgramHeader vs_sph{};
-    std::memcpy(&vs_sph, vs_raw.data(), sizeof(vs_sph));
-    const size_t vs_word_count = (vs_raw.size() - sizeof(Shader::ProgramHeader)) / sizeof(u64);
-    std::vector<u64> vs_words(vs_word_count);
-    std::memcpy(vs_words.data(), vs_raw.data() + sizeof(Shader::ProgramHeader), vs_word_count * sizeof(u64));
+    std::vector<uint8_t> vs_raw(static_cast<size_t>(vs_avail), 0u);
+    if (!CopyFromGpuVa(gpu, vs_va, vs_raw.data(), vs_avail)) {
+        return fail_pipe("CopyFromGpuVa(vs)", static_cast<int32_t>(vs_avail), false);
+    }
+    std::vector<uint8_t> fs_raw;
+    if (has_fs) {
+        fs_raw.resize(static_cast<size_t>(fs_avail), 0u);
+        if (!CopyFromGpuVa(gpu, fs_va, fs_raw.data(), fs_avail)) {
+            return fail_pipe("CopyFromGpuVa(fs)", static_cast<int32_t>(fs_avail), false);
+        }
+    }
+
+    struct PreparedStageCode {
+        Shader::ProgramHeader sph{};
+        uint64_t program_base = 0ULL;
+        u32 start_addr = 0u;
+        u32 cached_base = 0u;
+        u32 cfg_offset = 0u;
+        std::vector<u64> words;
+    };
+    auto prepare_stage_code = [&](uint64_t va, const std::vector<uint8_t> &raw) -> PreparedStageCode {
+        PreparedStageCode out{};
+        std::memcpy(&out.sph, raw.data(), sizeof(out.sph));
+        const bool use_region =
+            (gpu->shader_region != 0ULL && va >= gpu->shader_region &&
+             (va - gpu->shader_region) <= 0xFFFFFF00ULL &&
+             (((va - gpu->shader_region) + sizeof(Shader::ProgramHeader)) % 32ULL) == 0ULL);
+        if (use_region) {
+            out.program_base = gpu->shader_region;
+            out.start_addr = static_cast<u32>(va - gpu->shader_region);
+            out.cached_base = out.start_addr;
+            out.cfg_offset = out.start_addr + static_cast<u32>(sizeof(Shader::ProgramHeader));
+            const size_t word_count = raw.size() / sizeof(u64);
+            out.words.resize(word_count);
+            std::memcpy(out.words.data(), raw.data(), word_count * sizeof(u64));
+        } else {
+            out.program_base = va + sizeof(Shader::ProgramHeader);
+            out.start_addr = 0u;
+            out.cached_base = 0u;
+            out.cfg_offset = 0u;
+            const size_t word_count = (raw.size() - sizeof(Shader::ProgramHeader)) / sizeof(u64);
+            out.words.resize(word_count);
+            std::memcpy(out.words.data(), raw.data() + sizeof(Shader::ProgramHeader),
+                        word_count * sizeof(u64));
+        }
+        return out;
+    };
+    const PreparedStageCode vs_prep = prepare_stage_code(vs_va, vs_raw);
 
     std::vector<uint32_t> vs_spirv;
     std::vector<uint32_t> fs_spirv;
@@ -4136,11 +4202,14 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
         host_info.min_ssbo_alignment = 16;
         host_info.ApplyDescriptorLimitPolicy();
 
-        MaxwellGraphicsEnv vs_env{gpu, 0u, Shader::Stage::VertexB, vs_sph, vs_words};
+        MaxwellGraphicsEnv vs_env{
+            gpu, 0u, Shader::Stage::VertexB, vs_prep.sph,
+            vs_prep.program_base, vs_prep.start_addr, vs_prep.cached_base, vs_prep.words
+        };
         Shader::ObjectPool<Shader::IR::Inst> vs_inst_pool;
         Shader::ObjectPool<Shader::IR::Block> vs_block_pool;
         Shader::ObjectPool<Shader::Maxwell::Flow::Block> vs_flow_pool;
-        Shader::Maxwell::Flow::CFG vs_cfg{vs_env, vs_flow_pool, vs_env.StartAddress()};
+        Shader::Maxwell::Flow::CFG vs_cfg{vs_env, vs_flow_pool, vs_prep.cfg_offset};
         Shader::IR::Program vs_program{
             Shader::Maxwell::TranslateProgram(vs_inst_pool, vs_block_pool, vs_env, vs_cfg, host_info)
         };
@@ -4158,17 +4227,16 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
         vs_spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, vs_rt, vs_program, shared_bindings);
 
         if (has_fs) {
-            Shader::ProgramHeader fs_sph{};
-            std::memcpy(&fs_sph, fs_raw.data(), sizeof(fs_sph));
-            const size_t fs_word_count = (fs_raw.size() - sizeof(Shader::ProgramHeader)) / sizeof(u64);
-            std::vector<u64> fs_words(fs_word_count);
-            std::memcpy(fs_words.data(), fs_raw.data() + sizeof(Shader::ProgramHeader), fs_word_count * sizeof(u64));
+            const PreparedStageCode fs_prep = prepare_stage_code(fs_va, fs_raw);
 
-            MaxwellGraphicsEnv fs_env{gpu, 4u, Shader::Stage::Fragment, fs_sph, fs_words};
+            MaxwellGraphicsEnv fs_env{
+                gpu, 4u, Shader::Stage::Fragment, fs_prep.sph,
+                fs_prep.program_base, fs_prep.start_addr, fs_prep.cached_base, fs_prep.words
+            };
             Shader::ObjectPool<Shader::IR::Inst> fs_inst_pool;
             Shader::ObjectPool<Shader::IR::Block> fs_block_pool;
             Shader::ObjectPool<Shader::Maxwell::Flow::Block> fs_flow_pool;
-            Shader::Maxwell::Flow::CFG fs_cfg{fs_env, fs_flow_pool, fs_env.StartAddress()};
+            Shader::Maxwell::Flow::CFG fs_cfg{fs_env, fs_flow_pool, fs_prep.cfg_offset};
             Shader::IR::Program fs_program{
                 Shader::Maxwell::TranslateProgram(fs_inst_pool, fs_block_pool, fs_env, fs_cfg, host_info)
             };
@@ -4190,6 +4258,17 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
             fs_spirv = BuildPassthroughFragmentSpirv();
         }
     } catch (const std::exception &ex) {
+        if (GpuTraceEnabled() && gpu->trace.logged_pipe_exc < 16u) {
+            gpu->trace.logged_pipe_exc++;
+            std::fprintf(
+                stderr,
+                "[GPU_TRACE] pipe_exc vs=0x%llx fs=0x%llx msg=%s\n",
+                static_cast<unsigned long long>(vs_va),
+                static_cast<unsigned long long>(fs_va),
+                ex.what()
+            );
+            std::fflush(stderr);
+        }
         std::fprintf(stderr, "[edenvk] Maxwell graphics shader recompile failed: %s\n", ex.what());
         return fail_pipe("TranslateOrEmitSPIRV_exception", -1, true);
     }
@@ -4547,6 +4626,8 @@ VkRect2D ComputeMaxwellScissorRect(
     }
     return sc;
 }
+
+void TracePostTonemapRtSample(EdenVkMaxwellGpu *gpu, CachedRenderTarget &rt, uint32_t w, uint32_t h);
 
 bool EvaluateRenderEnable(const EdenVkMaxwellGpu *gpu) noexcept {
     if (!gpu) {
@@ -5643,6 +5724,10 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
         active_rt_it->second.color_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         active_rt_it->second.depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         active_rt_it->second.last_use_seq = ++gpu->rt_use_seq;
+        if (GpuTraceEnabled() && IsCreamTraceCollectFrame(gpu) && do_draw &&
+            gpu->rt_addr == 0x5185c0000ULL && fs_va == 0x401996630ULL) {
+            TracePostTonemapRtSample(gpu, active_rt_it->second, target_w, target_h);
+        }
     }
     gpu->target_initialized = true;
     gpu->clear_color_pending = false;
@@ -5984,11 +6069,13 @@ void LogRtSampleFromStaging(
     uint64_t pres,
     uint64_t rt_va,
     uint32_t rt_fmt,
-    VkFormat vk_fmt
+    VkFormat vk_fmt,
+    const char *tag = "rt_sample"
 ) {
     if (!px || w == 0u || h == 0u) {
         return;
     }
+    const char *label = tag ? tag : "rt_sample";
     const uint64_t tl_idx = 0ULL;
     const uint64_t c_idx = static_cast<uint64_t>(h / 2u) * w + (w / 2u);
     const uint64_t br_idx = static_cast<uint64_t>(h - 1u) * w + (w - 1u);
@@ -6007,10 +6094,11 @@ void LogRtSampleFromStaging(
         vk_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
         std::fprintf(
             stderr,
-            "[GPU_TRACE] rt_sample#%llu rt=0x%llx fmt=0x%x vk=%d dim=%ux%u "
+            "[GPU_TRACE] %s#%llu rt=0x%llx fmt=0x%x vk=%d dim=%ux%u "
             "c=(%u,%u,%u,%u|f:%.3f,%.3f,%.3f,%.3f) "
             "tl=(%u,%u,%u,%u|f:%.3f,%.3f,%.3f) "
             "br=(%u,%u,%u,%u|f:%.3f,%.3f,%.3f)\n",
+            label,
             static_cast<unsigned long long>(pres),
             static_cast<unsigned long long>(rt_va),
             rt_fmt,
@@ -6027,8 +6115,9 @@ void LogRtSampleFromStaging(
     } else if (vk_fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
         std::fprintf(
             stderr,
-            "[GPU_TRACE] rt_sample#%llu rt=0x%llx fmt=0x%x vk=%d dim=%ux%u "
+            "[GPU_TRACE] %s#%llu rt=0x%llx fmt=0x%x vk=%d dim=%ux%u "
             "c=(%u,%u,%u,%u|10b:%u,%u,%u) tl=(%u,%u,%u,%u) br=(%u,%u,%u,%u)\n",
+            label,
             static_cast<unsigned long long>(pres),
             static_cast<unsigned long long>(rt_va),
             rt_fmt,
@@ -6041,8 +6130,9 @@ void LogRtSampleFromStaging(
     } else {
         std::fprintf(
             stderr,
-            "[GPU_TRACE] rt_sample#%llu rt=0x%llx fmt=0x%x vk=%d dim=%ux%u "
+            "[GPU_TRACE] %s#%llu rt=0x%llx fmt=0x%x vk=%d dim=%ux%u "
             "c=(%u,%u,%u,%u) tl=(%u,%u,%u,%u) br=(%u,%u,%u,%u)\n",
+            label,
             static_cast<unsigned long long>(pres),
             static_cast<unsigned long long>(rt_va),
             rt_fmt,
@@ -6053,6 +6143,74 @@ void LogRtSampleFromStaging(
             br_r, br_g, br_b, br_a
         );
     }
+}
+
+void WriteStagingPpmIfEnabled(
+    const char *prefix,
+    uint64_t frame_num,
+    const uint8_t *px,
+    uint32_t w,
+    uint32_t h,
+    VkFormat src_format
+) {
+    if (!prefix || !px || w == 0u || h == 0u) {
+        return;
+    }
+    const char *dump_dir = std::getenv("RECOMPDECK_GPU_DUMP_DIR");
+    if (dump_dir == nullptr || dump_dir[0] == '\0') {
+        return;
+    }
+    char path_buf[1024]{};
+    const int n = std::snprintf(
+        path_buf,
+        sizeof(path_buf),
+        "%s/%s%llu.ppm",
+        dump_dir,
+        prefix,
+        static_cast<unsigned long long>(frame_num)
+    );
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(path_buf)) {
+        return;
+    }
+    FILE *fp = std::fopen(path_buf, "wb");
+    if (!fp) {
+        return;
+    }
+    std::fprintf(fp, "P6\n%u %u\n255\n", w, h);
+    std::vector<uint8_t> rgb_row(static_cast<size_t>(w) * 3u);
+    for (uint32_t y = 0u; y < h; y++) {
+        const uint64_t row_off = static_cast<uint64_t>(y) * w;
+        for (uint32_t x = 0u; x < w; x++) {
+            uint8_t r = 0u, g = 0u, b = 0u, a = 0u;
+            DecodeStagingPixel(px, src_format, row_off + x, r, g, b, a);
+            rgb_row[x * 3u + 0u] = r;
+            rgb_row[x * 3u + 1u] = g;
+            rgb_row[x * 3u + 2u] = b;
+        }
+        std::fwrite(rgb_row.data(), 1u, rgb_row.size(), fp);
+    }
+    std::fclose(fp);
+}
+
+void TracePostTonemapRtSample(EdenVkMaxwellGpu *gpu, CachedRenderTarget &rt, uint32_t w, uint32_t h) {
+    if (!gpu || w == 0u || h == 0u || w > 4096u || h > 4096u ||
+        rt.color_images[0] == VK_NULL_HANDLE) {
+        return;
+    }
+    const VkFormat vk_fmt = rt.color_vk_formats[0];
+    if (!IsSupportedRtReadbackFormat(vk_fmt)) {
+        return;
+    }
+    const uint64_t bpp = RtReadbackBytesPerPixel(vk_fmt);
+    const VkDeviceSize need_bytes = static_cast<VkDeviceSize>(w) * h * bpp;
+    if (!CopyImageToStagingAndWait(gpu, rt.color_images[0], w, h, need_bytes)) {
+        return;
+    }
+    const uint8_t *px = static_cast<const uint8_t *>(gpu->staging_info.pMappedData);
+    const uint64_t pres = gpu->trace.present_calls + 1ULL;
+    LogRtSampleFromStaging(px, w, h, pres, gpu->rt_addr, rt.key.format, vk_fmt, "rt_tonemap");
+    std::fflush(stderr);
+    WriteStagingPpmIfEnabled("rt_tonemap_", pres, px, w, h, vk_fmt);
 }
 
 void TraceReadbackRtPixels(
@@ -6121,36 +6279,7 @@ void TraceReadbackRtPixels(
         LogRtSampleFromStaging(px, w, h, present_num, rt_va, rt_fmt, src_format);
     }
 
-    const char *dump_dir = std::getenv("RECOMPDECK_GPU_DUMP_DIR");
-    if (dump_dir != nullptr && dump_dir[0] != '\0') {
-        char path_buf[1024]{};
-        const int n = std::snprintf(
-            path_buf,
-            sizeof(path_buf),
-            "%s/rt_present_%llu.ppm",
-            dump_dir,
-            static_cast<unsigned long long>(present_num)
-        );
-        if (n > 0 && static_cast<size_t>(n) < sizeof(path_buf)) {
-            FILE *fp = std::fopen(path_buf, "wb");
-            if (fp) {
-                std::fprintf(fp, "P6\n%u %u\n255\n", w, h);
-                std::vector<uint8_t> rgb_row(static_cast<size_t>(w) * 3u);
-                for (uint32_t y = 0u; y < h; y++) {
-                    const uint64_t row_off = static_cast<uint64_t>(y) * w;
-                    for (uint32_t x = 0u; x < w; x++) {
-                        uint8_t r = 0u, g = 0u, b = 0u, a = 0u;
-                        DecodeStagingPixel(px, src_format, row_off + x, r, g, b, a);
-                        rgb_row[x * 3u + 0u] = r;
-                        rgb_row[x * 3u + 1u] = g;
-                        rgb_row[x * 3u + 2u] = b;
-                    }
-                    std::fwrite(rgb_row.data(), 1u, rgb_row.size(), fp);
-                }
-                std::fclose(fp);
-            }
-        }
-    }
+    WriteStagingPpmIfEnabled("rt_present_", present_num, px, w, h, src_format);
 }
 
 void TraceLateFrameRtSamples(EdenVkMaxwellGpu *gpu, VkImage presented_img, uint64_t pres) {
