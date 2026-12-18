@@ -204,7 +204,7 @@ struct CachedTexture {
     VkSampler sampler = VK_NULL_HANDLE;
     uint32_t width = 0;
     uint32_t height = 0;
-    std::array<uint64_t, 8> proxy_layer_seqs{};
+    std::vector<uint64_t> proxy_layer_seqs;
 };
 
 struct DepthCacheKey {
@@ -4357,6 +4357,37 @@ void DestroyCachedTexture(VkDevice dev, VmaAllocator alloc, CachedTexture &tex) 
     tex = {};
 }
 
+void ConfigureSamplerLodFromTsc(
+    VkSamplerCreateInfo &sci,
+    const uint32_t tsc[8],
+    const uint32_t tic[8],
+    bool has_tsc,
+    bool synthetic_tic0
+) noexcept {
+    if (!has_tsc) {
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.mipLodBias = 0.0f;
+        sci.minLod = 0.0f;
+        sci.maxLod = 1.0f;
+        return;
+    }
+    const uint32_t mip_flt = (tsc[1] >> 6) & 3u;
+    sci.mipmapMode = (mip_flt == 3u)
+                         ? VK_SAMPLER_MIPMAP_MODE_LINEAR
+                         : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.mipLodBias = static_cast<float>(static_cast<int32_t>(tsc[1] << 7) >> 19) / 256.0f;
+    if (mip_flt == 1u) {
+        sci.minLod = 0.0f;
+        sci.maxLod = 0.0f;
+    } else {
+        const float tsc_min_lod = static_cast<float>(tsc[2] & 0xFFFu) / 256.0f;
+        const float tic_min_mip = synthetic_tic0 ? 0.0f : static_cast<float>(tic[7] & 0xFu);
+        const float tsc_max_lod = static_cast<float>((tsc[2] >> 12) & 0xFFFu) / 256.0f;
+        sci.minLod = std::max(tsc_min_lod, tic_min_mip);
+        sci.maxLod = std::max(sci.minLod, tsc_max_lod);
+    }
+}
+
 const CachedTexture *GetOrUploadTextureWithPool(
     EdenVkMaxwellGpu *gpu,
     uint32_t tic_idx,
@@ -4439,9 +4470,11 @@ const CachedTexture *GetOrUploadTextureWithPool(
 
     const uint32_t header_version = (tic[2] >> 21) & 7u;
     const bool synthetic_tic0 = ((tic[0] & 0x7Fu) == 0u && header_version == 0u);
+    const Shader::TextureType ttype =
+        synthetic_tic0 ? Shader::TextureType::Color2D : DecodeTicTextureType(tic);
 
     /* Multi-pass RT / shared depth cache hit: expose rendered MRT/depth attachment directly as a sampled texture */
-    if (tex_va != 0u) {
+    if (tex_va != 0u && ttype != Shader::TextureType::Color3D) {
         const uint32_t tic_w = (tic[4] & 0xFFFFu) + 1u;
         const uint32_t tic_h = (tic[5] & 0xFFFFu) + 1u;
 
@@ -4518,12 +4551,19 @@ const CachedTexture *GetOrUploadTextureWithPool(
                 ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
                 : (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 
-        auto compute_tic_layer_stride = [&](uint32_t w, uint32_t h) -> uint64_t {
+        auto compute_tic_layout = [&](
+            uint32_t w,
+            uint32_t h,
+            std::vector<uint64_t> *out_mip_offs,
+            std::vector<std::pair<uint32_t, uint32_t>> *out_mip_dims
+        ) -> uint64_t {
+            if (out_mip_offs) out_mip_offs->clear();
+            if (out_mip_dims) out_mip_dims->clear();
             const TicDecodedFormat dfmt = DecodeTicFormat(tic);
             const uint32_t hv = header_version;
             const bool bl = (hv == 3u || hv == 4u);
             const uint32_t bl_h_log2 = std::min((tic[3] >> 3) & 7u, 5u);
-            const uint32_t max_mip = (tic[3] >> 28) & 0xFu;
+            const uint32_t max_mip = synthetic_tic0 ? 0u : ((tic[3] >> 28) & 0xFu);
 
             auto mip_level_bytes = [&](uint32_t mw, uint32_t mh, uint32_t &out_bh_log2) -> uint64_t {
                 const uint32_t bx = (std::max(1u, mw) + dfmt.block_w - 1u) / dfmt.block_w;
@@ -4555,12 +4595,19 @@ const CachedTexture *GetOrUploadTextureWithPool(
 
             uint32_t mip0_bh_log2 = 0u;
             uint64_t total = mip_level_bytes(w, h, mip0_bh_log2);
+            if (out_mip_offs) out_mip_offs->push_back(0ULL);
+            if (out_mip_dims) out_mip_dims->push_back({w, h});
             if (max_mip > 0u) {
                 uint32_t mw = w;
                 uint32_t mh = h;
                 for (uint32_t m = 1u; m <= max_mip; m++) {
+                    const bool prev_one = (mw == 1u && mh == 1u);
                     mw = std::max(1u, mw >> 1);
                     mh = std::max(1u, mh >> 1);
+                    if (!prev_one) {
+                        if (out_mip_offs) out_mip_offs->push_back(total);
+                        if (out_mip_dims) out_mip_dims->push_back({mw, mh});
+                    }
                     uint32_t dummy_bh = 0u;
                     total += mip_level_bytes(mw, mh, dummy_bh);
                     if (mw == 1u && mh == 1u && m == max_mip) {
@@ -4588,17 +4635,12 @@ const CachedTexture *GetOrUploadTextureWithPool(
             const uint32_t swiz_bits = (tic[0] >> 19) & 0xFFFu;
             const uint32_t tsc0_val = has_tsc ? tsc[0] : 0u;
             const uint32_t tsc1_val = has_tsc ? tsc[1] : 0u;
+            const uint32_t tsc2_val = has_tsc ? tsc[2] : 0u;
             const uint8_t has_tsc_u8 = has_tsc ? 1u : 0u;
             const uint32_t tic_ttype = synthetic_tic0 ? 1u : ((tic[4] >> 23) & 0xFu);
             const uint32_t tic_depth = ((tic[5] >> 16) & 0x3FFFu) + 1u;
-            uint64_t proxy_key = 14695981039346656037ULL;
-            proxy_key = HashMix64(proxy_key, &key_att_idx, sizeof(key_att_idx));
-            proxy_key = HashMix64(proxy_key, &swiz_bits, sizeof(swiz_bits));
-            proxy_key = HashMix64(proxy_key, &tsc0_val, sizeof(tsc0_val));
-            proxy_key = HashMix64(proxy_key, &tsc1_val, sizeof(tsc1_val));
-            proxy_key = HashMix64(proxy_key, &has_tsc_u8, sizeof(has_tsc_u8));
-            proxy_key = HashMix64(proxy_key, &tic_ttype, sizeof(tic_ttype));
-            proxy_key = HashMix64(proxy_key, &tic_depth, sizeof(tic_depth));
+            const uint32_t tic_max_mip = synthetic_tic0 ? 0u : ((tic[3] >> 28) & 0xFu);
+            const uint32_t tic_res_min_mip = synthetic_tic0 ? 0u : (tic[7] & 0xFu);
 
             const bool is_cube = (tic_ttype == 3u && w == h);
             const bool is_array2d = (tic_ttype == 5u);
@@ -4608,7 +4650,7 @@ const CachedTexture *GetOrUploadTextureWithPool(
                 is_depth ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT)
                          : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT);
 
-            struct LayerSrc {
+            struct SubSrc {
                 VkImage image = VK_NULL_HANDLE;
                 uint64_t seq = 0ULL;
                 uint64_t va = 0ULL;
@@ -4617,70 +4659,116 @@ const CachedTexture *GetOrUploadTextureWithPool(
                 CachedRenderTarget *rt_ptr = nullptr;
                 bool uses_base_img = false;
             };
-            std::array<LayerSrc, 8> layers{};
-            if (need_multilayer_proxy) {
-                const uint64_t layer_stride = compute_tic_layer_stride(w, h);
+
+            std::vector<uint64_t> mip_offs(1u, 0ULL);
+            std::vector<std::pair<uint32_t, uint32_t>> mip_dims(1u, {w, h});
+            uint64_t layer_stride = 0ULL;
+            if (need_multilayer_proxy || tic_max_mip > 0u) {
+                layer_stride = compute_tic_layout(w, h, &mip_offs, &mip_dims);
+            }
+            const uint32_t raw_mip_cnt = static_cast<uint32_t>(mip_offs.size());
+            std::vector<SubSrc> raw_subs(static_cast<size_t>(layer_cnt) * raw_mip_cnt);
+            bool any_mip_resolved = false;
+
+            if (need_multilayer_proxy || tic_max_mip > 0u) {
                 for (uint32_t lay = 0u; lay < layer_cnt; lay++) {
-                    LayerSrc &ls = layers[lay];
-                    ls.image = img;
-                    ls.seq = last_use_seq;
-                    ls.va = tex_va;
-                    ls.uses_base_img = true;
-                    if (lay == 0u) {
-                        ls.dt_ptr = is_depth ? dt : nullptr;
-                        ls.ct_ptr = !is_depth ? ct : nullptr;
-                        ls.rt_ptr = (!is_depth && !ct) ? rt : nullptr;
-                        continue;
-                    }
-                    if (layer_stride == 0ULL ||
-                        tex_va > UINT64_MAX - static_cast<uint64_t>(lay) * layer_stride) {
-                        continue;
-                    }
-                    const uint64_t lay_va = tex_va + static_cast<uint64_t>(lay) * layer_stride;
-                    if (is_depth) {
-                        CachedDepthTarget *lay_dt = FindCachedDepthTarget(gpu, lay_va, w, h);
-                        if (lay_dt && lay_dt->initialized &&
-                            !(gpu->has_active_depth && lay_dt->key == gpu->active_depth_key) &&
-                            lay_dt->key.vk_format == fmt) {
-                            ls.image = lay_dt->image;
-                            ls.seq = lay_dt->last_use_seq;
-                            ls.va = lay_va;
-                            ls.dt_ptr = lay_dt;
-                            ls.uses_base_img = false;
+                    for (uint32_t m = 0u; m < raw_mip_cnt; m++) {
+                        SubSrc &ss = raw_subs[static_cast<size_t>(lay) * raw_mip_cnt + m];
+                        if (lay == 0u && m == 0u) {
+                            ss.image = img;
+                            ss.seq = last_use_seq;
+                            ss.va = tex_va;
+                            ss.dt_ptr = is_depth ? dt : nullptr;
+                            ss.ct_ptr = !is_depth ? ct : nullptr;
+                            ss.rt_ptr = (!is_depth && !ct) ? rt : nullptr;
+                            ss.uses_base_img = true;
+                            continue;
                         }
-                    } else {
-                        CachedColorTarget *lay_ct = FindCachedColorTarget(gpu, lay_va, w, h);
-                        if (lay_ct && lay_ct->initialized &&
-                            !IsColorTargetActiveInRt(gpu, lay_ct->key) &&
-                            lay_ct->key.vk_format == fmt) {
-                            ls.image = lay_ct->image;
-                            ls.seq = lay_ct->last_use_seq;
-                            ls.va = lay_va;
-                            ls.ct_ptr = lay_ct;
-                            ls.uses_base_img = false;
+                        if (m == 0u) {
+                            ss.image = img;
+                            ss.seq = last_use_seq;
+                            ss.va = tex_va;
+                            ss.uses_base_img = true;
+                        }
+                        if (lay > 0u &&
+                            (layer_stride == 0ULL ||
+                             tex_va > UINT64_MAX - static_cast<uint64_t>(lay) * layer_stride)) {
+                            continue;
+                        }
+                        const uint64_t lay_base = tex_va + static_cast<uint64_t>(lay) * layer_stride;
+                        if (lay_base > UINT64_MAX - mip_offs[m]) {
+                            continue;
+                        }
+                        const uint64_t sub_va = lay_base + mip_offs[m];
+                        const uint32_t mw = mip_dims[m].first;
+                        const uint32_t mh = mip_dims[m].second;
+                        if (is_depth) {
+                            CachedDepthTarget *sub_dt = FindCachedDepthTarget(gpu, sub_va, mw, mh);
+                            if (sub_dt && sub_dt->initialized &&
+                                !(gpu->has_active_depth && sub_dt->key == gpu->active_depth_key) &&
+                                sub_dt->key.width == mw && sub_dt->key.height == mh &&
+                                sub_dt->key.vk_format == fmt) {
+                                ss.image = sub_dt->image;
+                                ss.seq = sub_dt->last_use_seq;
+                                ss.va = sub_va;
+                                ss.dt_ptr = sub_dt;
+                                ss.uses_base_img = false;
+                                if (m >= 1u) any_mip_resolved = true;
+                            }
                         } else {
-                            int lay_att = 0;
-                            CachedRenderTarget *lay_rt =
-                                FindCachedRtAttachmentByGpuVa(gpu, lay_va, lay_att, w, h);
-                            if (lay_rt && lay_rt->initialized &&
-                                !(gpu->has_active_rt && lay_rt->key == gpu->active_rt_key) &&
-                                lay_att >= 0 && lay_att < static_cast<int>(kMaxMrtCount) &&
-                                (lay_rt->owns_color[lay_att] ||
-                                 !IsColorTargetActiveInRt(gpu, lay_rt->color_keys[lay_att])) &&
-                                lay_rt->color_vk_formats[lay_att] == fmt &&
-                                lay_rt->color_images[lay_att] != VK_NULL_HANDLE) {
-                                ls.image = lay_rt->color_images[lay_att];
-                                ls.seq = lay_rt->last_use_seq;
-                                ls.va = lay_va;
-                                ls.rt_ptr = lay_rt;
-                                ls.uses_base_img = false;
+                            CachedColorTarget *sub_ct = FindCachedColorTarget(gpu, sub_va, mw, mh);
+                            if (sub_ct && sub_ct->initialized &&
+                                !IsColorTargetActiveInRt(gpu, sub_ct->key) &&
+                                sub_ct->key.width == mw && sub_ct->key.height == mh &&
+                                sub_ct->key.vk_format == fmt) {
+                                ss.image = sub_ct->image;
+                                ss.seq = sub_ct->last_use_seq;
+                                ss.va = sub_va;
+                                ss.ct_ptr = sub_ct;
+                                ss.uses_base_img = false;
+                                if (m >= 1u) any_mip_resolved = true;
+                            } else {
+                                int sub_att = 0;
+                                CachedRenderTarget *sub_rt =
+                                    FindCachedRtAttachmentByGpuVa(gpu, sub_va, sub_att, mw, mh);
+                                if (sub_rt && sub_rt->initialized &&
+                                    !(gpu->has_active_rt && sub_rt->key == gpu->active_rt_key) &&
+                                    sub_rt->key.width == mw && sub_rt->key.height == mh &&
+                                    sub_att >= 0 && sub_att < static_cast<int>(kMaxMrtCount) &&
+                                    (sub_rt->owns_color[sub_att] ||
+                                     !IsColorTargetActiveInRt(gpu, sub_rt->color_keys[sub_att])) &&
+                                    sub_rt->color_vk_formats[sub_att] == fmt &&
+                                    sub_rt->color_images[sub_att] != VK_NULL_HANDLE) {
+                                    ss.image = sub_rt->color_images[sub_att];
+                                    ss.seq = sub_rt->last_use_seq;
+                                    ss.va = sub_va;
+                                    ss.rt_ptr = sub_rt;
+                                    ss.uses_base_img = false;
+                                    if (m >= 1u) any_mip_resolved = true;
+                                }
                             }
                         }
                     }
                 }
             }
 
-            auto sync_multilayer_proxy = [&](CachedTexture &dst_proxy, bool initial_undef) -> bool {
+            const uint32_t mip_cnt = any_mip_resolved ? raw_mip_cnt : 1u;
+            const bool need_proxy_copy = (need_multilayer_proxy || mip_cnt > 1u);
+
+            uint64_t proxy_key = 14695981039346656037ULL;
+            proxy_key = HashMix64(proxy_key, &key_att_idx, sizeof(key_att_idx));
+            proxy_key = HashMix64(proxy_key, &swiz_bits, sizeof(swiz_bits));
+            proxy_key = HashMix64(proxy_key, &tsc0_val, sizeof(tsc0_val));
+            proxy_key = HashMix64(proxy_key, &tsc1_val, sizeof(tsc1_val));
+            proxy_key = HashMix64(proxy_key, &tsc2_val, sizeof(tsc2_val));
+            proxy_key = HashMix64(proxy_key, &has_tsc_u8, sizeof(has_tsc_u8));
+            proxy_key = HashMix64(proxy_key, &tic_ttype, sizeof(tic_ttype));
+            proxy_key = HashMix64(proxy_key, &tic_depth, sizeof(tic_depth));
+            proxy_key = HashMix64(proxy_key, &tic_max_mip, sizeof(tic_max_mip));
+            proxy_key = HashMix64(proxy_key, &tic_res_min_mip, sizeof(tic_res_min_mip));
+            proxy_key = HashMix64(proxy_key, &mip_cnt, sizeof(mip_cnt));
+
+            auto sync_proxy = [&](CachedTexture &dst_proxy, bool initial_undef) -> bool {
                 if (!EnsureBatchCmdOpen(gpu)) {
                     return false;
                 }
@@ -4688,35 +4776,49 @@ const CachedTexture *GetOrUploadTextureWithPool(
                     vkCmdEndRenderPass(gpu->draw_cmd_buf);
                     gpu->batch_rp_open = false;
                 }
+                std::vector<VkImage> transitioned_imgs;
+                transitioned_imgs.reserve(static_cast<size_t>(layer_cnt) * mip_cnt);
                 for (uint32_t lay = 0u; lay < layer_cnt; lay++) {
-                    const LayerSrc &ls = layers[lay];
-                    if (lay > 0u && ls.uses_base_img) {
-                        continue;
-                    }
-                    const bool force_b =
-                        gpu->batch_open && !gpu->batch_written_rt_addrs.empty() &&
-                        (has_addr(ls.va) || has_addr(tex_va));
-                    if (ls.dt_ptr) {
-                        if (!TransitionDepthTargetLayoutInline(
-                                gpu, *ls.dt_ptr, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT, force_b)) {
-                            return false;
+                    for (uint32_t m = 0u; m < mip_cnt; m++) {
+                        const SubSrc &ss = raw_subs[static_cast<size_t>(lay) * raw_mip_cnt + m];
+                        if (ss.image == VK_NULL_HANDLE) {
+                            continue;
                         }
-                    } else if (ls.ct_ptr) {
-                        if (!TransitionColorTargetLayoutInline(
-                                gpu, *ls.ct_ptr, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT, force_b)) {
-                            return false;
+                        if ((lay > 0u || m > 0u) && ss.uses_base_img) {
+                            continue;
                         }
-                    } else if (ls.rt_ptr) {
-                        if (!TransitionRtLayoutInline(
-                                gpu, *ls.rt_ptr, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT, force_b)) {
-                            return false;
+                        if (std::find(transitioned_imgs.begin(), transitioned_imgs.end(), ss.image) !=
+                            transitioned_imgs.end()) {
+                            continue;
+                        }
+                        transitioned_imgs.push_back(ss.image);
+                        const bool force_b =
+                            gpu->batch_open && !gpu->batch_written_rt_addrs.empty() &&
+                            (has_addr(ss.va) || has_addr(tex_va) ||
+                             (ss.ct_ptr && has_addr(ss.ct_ptr->key.addr)) ||
+                             (ss.dt_ptr && has_addr(ss.dt_ptr->key.addr)));
+                        if (ss.dt_ptr) {
+                            if (!TransitionDepthTargetLayoutInline(
+                                    gpu, *ss.dt_ptr, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT, force_b)) {
+                                return false;
+                            }
+                        } else if (ss.ct_ptr) {
+                            if (!TransitionColorTargetLayoutInline(
+                                    gpu, *ss.ct_ptr, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT, force_b)) {
+                                return false;
+                            }
+                        } else if (ss.rt_ptr) {
+                            if (!TransitionRtLayoutInline(
+                                    gpu, *ss.rt_ptr, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT, force_b)) {
+                                return false;
+                            }
                         }
                     }
                 }
-                const VkImageSubresourceRange dst_rng{aspect, 0u, 1u, 0u, layer_cnt};
+                const VkImageSubresourceRange dst_rng{aspect, 0u, mip_cnt, 0u, layer_cnt};
                 VkImageMemoryBarrier b_dst{};
                 b_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
                 b_dst.srcAccessMask = initial_undef ? 0u : VK_ACCESS_SHADER_READ_BIT;
@@ -4734,19 +4836,36 @@ const CachedTexture *GetOrUploadTextureWithPool(
                     0u, 0u, nullptr, 0u, nullptr, 1u, &b_dst
                 );
                 for (uint32_t lay = 0u; lay < layer_cnt; lay++) {
-                    VkImageCopy copy_reg{};
-                    copy_reg.srcSubresource = {aspect, 0u, 0u, 1u};
-                    copy_reg.srcOffset = {0, 0, 0};
-                    copy_reg.dstSubresource = {aspect, 0u, lay, 1u};
-                    copy_reg.dstOffset = {0, 0, 0};
-                    copy_reg.extent = {w, h, 1u};
-                    vkCmdCopyImage(
-                        gpu->draw_cmd_buf,
-                        layers[lay].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        dst_proxy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        1u, &copy_reg
-                    );
-                    dst_proxy.proxy_layer_seqs[lay] = layers[lay].seq;
+                    for (uint32_t m = 0u; m < mip_cnt; m++) {
+                        const SubSrc &ss = raw_subs[static_cast<size_t>(lay) * raw_mip_cnt + m];
+                        const size_t idx = static_cast<size_t>(lay) * mip_cnt + m;
+                        if (ss.image != VK_NULL_HANDLE) {
+                            VkImageCopy copy_reg{};
+                            copy_reg.srcSubresource = {aspect, 0u, 0u, 1u};
+                            copy_reg.srcOffset = {0, 0, 0};
+                            copy_reg.dstSubresource = {aspect, m, lay, 1u};
+                            copy_reg.dstOffset = {0, 0, 0};
+                            copy_reg.extent = {mip_dims[m].first, mip_dims[m].second, 1u};
+                            vkCmdCopyImage(
+                                gpu->draw_cmd_buf,
+                                ss.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                dst_proxy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                1u, &copy_reg
+                            );
+                            dst_proxy.proxy_layer_seqs[idx] = ss.seq;
+                        } else {
+                            if (initial_undef && !is_depth) {
+                                const VkClearColorValue zero_cc{};
+                                const VkImageSubresourceRange clr_rng{aspect, m, 1u, lay, 1u};
+                                vkCmdClearColorImage(
+                                    gpu->draw_cmd_buf,
+                                    dst_proxy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    &zero_cc, 1u, &clr_rng
+                                );
+                            }
+                            dst_proxy.proxy_layer_seqs[idx] = 0ULL;
+                        }
+                    }
                 }
                 VkImageMemoryBarrier b_read{};
                 b_read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -4768,23 +4887,34 @@ const CachedTexture *GetOrUploadTextureWithPool(
             };
 
             if (auto pit = proxies.find(proxy_key); pit != proxies.end()) {
-                if (need_multilayer_proxy) {
-                    bool need_sync = false;
-                    for (uint32_t lay = 0u; lay < layer_cnt; lay++) {
-                        if (layers[lay].seq != pit->second.proxy_layer_seqs[lay]) {
-                            need_sync = true;
-                            break;
+                if (need_proxy_copy) {
+                    const size_t need_sz = static_cast<size_t>(layer_cnt) * mip_cnt;
+                    bool need_sync = (pit->second.proxy_layer_seqs.size() != need_sz);
+                    if (need_sync) {
+                        pit->second.proxy_layer_seqs.assign(need_sz, 0ULL);
+                    }
+                    for (uint32_t lay = 0u; lay < layer_cnt && !need_sync; lay++) {
+                        for (uint32_t m = 0u; m < mip_cnt; m++) {
+                            const SubSrc &ss = raw_subs[static_cast<size_t>(lay) * raw_mip_cnt + m];
+                            const size_t idx = static_cast<size_t>(lay) * mip_cnt + m;
+                            if (ss.seq != pit->second.proxy_layer_seqs[idx]) {
+                                need_sync = true;
+                                break;
+                            }
                         }
                     }
-                    if (need_sync && !sync_multilayer_proxy(pit->second, false)) {
+                    if (need_sync && !sync_proxy(pit->second, false)) {
                         return nullptr;
                     }
                 }
                 last_use_seq = ++gpu->rt_use_seq;
-                if (need_multilayer_proxy) {
+                if (need_proxy_copy) {
                     for (uint32_t lay = 0u; lay < layer_cnt; lay++) {
-                        if (layers[lay].uses_base_img) {
-                            pit->second.proxy_layer_seqs[lay] = last_use_seq;
+                        for (uint32_t m = 0u; m < mip_cnt; m++) {
+                            const SubSrc &ss = raw_subs[static_cast<size_t>(lay) * raw_mip_cnt + m];
+                            if (ss.uses_base_img) {
+                                pit->second.proxy_layer_seqs[static_cast<size_t>(lay) * mip_cnt + m] = last_use_seq;
+                            }
                         }
                     }
                 }
@@ -4797,14 +4927,15 @@ const CachedTexture *GetOrUploadTextureWithPool(
             CachedTexture proxy{};
             proxy.width = w;
             proxy.height = h;
-            if (need_multilayer_proxy) {
+            if (need_proxy_copy) {
+                proxy.proxy_layer_seqs.assign(static_cast<size_t>(layer_cnt) * mip_cnt, 0ULL);
                 VkImageCreateInfo pici{};
                 pici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
                 pici.flags = is_cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
                 pici.imageType = VK_IMAGE_TYPE_2D;
                 pici.format = fmt;
                 pici.extent = {w, h, 1u};
-                pici.mipLevels = 1u;
+                pici.mipLevels = mip_cnt;
                 pici.arrayLayers = layer_cnt;
                 pici.samples = VK_SAMPLE_COUNT_1_BIT;
                 pici.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -4818,7 +4949,7 @@ const CachedTexture *GetOrUploadTextureWithPool(
                     vmaCreateImage(gpu->allocator, &pici, &pvaci, &proxy.image, &proxy.alloc, nullptr) != VK_SUCCESS) {
                     return nullptr;
                 }
-                if (!sync_multilayer_proxy(proxy, true)) {
+                if (!sync_proxy(proxy, true)) {
                     vmaDestroyImage(gpu->allocator, proxy.image, proxy.alloc);
                     return nullptr;
                 }
@@ -4843,7 +4974,7 @@ const CachedTexture *GetOrUploadTextureWithPool(
                 ivci.components.b = MapTicSwizzle((tic[0] >> 25) & 7u, is_depth);
                 ivci.components.a = MapTicSwizzle((tic[0] >> 28) & 7u, is_depth);
             }
-            ivci.subresourceRange = {aspect, 0u, 1u, 0u, layer_cnt};
+            ivci.subresourceRange = {aspect, 0u, mip_cnt, 0u, layer_cnt};
             if (vkCreateImageView(dev, &ivci, nullptr, &proxy.view) == VK_SUCCESS) {
                 VkSamplerCreateInfo sci{};
                 sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -4853,7 +4984,6 @@ const CachedTexture *GetOrUploadTextureWithPool(
                 sci.minFilter = has_tsc
                                     ? ((((tsc[1] >> 4) & 3u) == 2u) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST)
                                     : (is_depth ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
-                sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
                 sci.addressModeU = MapMaxwellWrapMode(has_tsc ? (tsc[0] & 7u) : 2u);
                 sci.addressModeV = MapMaxwellWrapMode(has_tsc ? ((tsc[0] >> 3) & 7u) : 2u);
                 sci.addressModeW = MapMaxwellWrapMode(has_tsc ? ((tsc[0] >> 6) & 7u) : 2u);
@@ -4861,17 +4991,20 @@ const CachedTexture *GetOrUploadTextureWithPool(
                     sci.compareEnable = VK_TRUE;
                     sci.compareOp = MapMaxwellCompareOp(((tsc[0] >> 10) & 7u) + 1u);
                 }
-                sci.maxLod = 1.0f;
+                ConfigureSamplerLodFromTsc(sci, tsc, tic, has_tsc, synthetic_tic0);
                 if (vkCreateSampler(dev, &sci, nullptr, &proxy.sampler) == VK_SUCCESS) {
                     last_use_seq = ++gpu->rt_use_seq;
-                    if (need_multilayer_proxy) {
+                    if (need_proxy_copy) {
                         for (uint32_t lay = 0u; lay < layer_cnt; lay++) {
-                            if (layers[lay].uses_base_img) {
-                                proxy.proxy_layer_seqs[lay] = last_use_seq;
+                            for (uint32_t m = 0u; m < mip_cnt; m++) {
+                                const SubSrc &ss = raw_subs[static_cast<size_t>(lay) * raw_mip_cnt + m];
+                                if (ss.uses_base_img) {
+                                    proxy.proxy_layer_seqs[static_cast<size_t>(lay) * mip_cnt + m] = last_use_seq;
+                                }
                             }
                         }
                     }
-                    auto [proxy_ins, proxy_ok] = proxies.emplace(proxy_key, proxy);
+                    auto [proxy_ins, proxy_ok] = proxies.emplace(proxy_key, std::move(proxy));
                     (void)proxy_ok;
                     log_tic_once(true, false, true);
                     if (out_rt_hit) *out_rt_hit = 1;
@@ -5074,7 +5207,6 @@ const CachedTexture *GetOrUploadTextureWithPool(
         }
     }
 
-    const Shader::TextureType ttype = synthetic_tic0 ? Shader::TextureType::Color2D : DecodeTicTextureType(tic);
     const uint32_t raw_depth = ((tic[5] >> 16) & 0x3FFFu) + 1u;
 
     VkImageType img_type = VK_IMAGE_TYPE_2D;
@@ -5138,7 +5270,7 @@ const CachedTexture *GetOrUploadTextureWithPool(
          !format_fallback_rgba && !do_compact_d32s8 &&
          static_cast<uint64_t>(img_layers) * packed_bytes <= 32ULL * 1024ULL * 1024ULL);
     const bool upload_multi_depth_3d =
-        (img_type == VK_IMAGE_TYPE_3D && img_extent.depth > 1u && max_mip_level == 0u &&
+        (img_type == VK_IMAGE_TYPE_3D && img_extent.depth > 1u &&
          !format_fallback_rgba && !do_compact_d32s8 &&
          static_cast<uint64_t>(img_extent.depth) * packed_bytes <= 32ULL * 1024ULL * 1024ULL);
 
@@ -5233,7 +5365,12 @@ const CachedTexture *GetOrUploadTextureWithPool(
     } else if (upload_multi_depth_3d) {
         const uint32_t gob_d_log2 = (tic[3] >> 6) & 7u;
         if (is_block_linear && gob_d_log2 > 0u) {
-            const uint32_t eff_bd_log2 = std::min(gob_d_log2, 5u);
+            uint32_t eff_bd_log2 = std::min(gob_d_log2, 5u);
+            if (max_mip_level > 0u) {
+                while (eff_bd_log2 > 0u && (1u << (eff_bd_log2 - 1u)) >= img_extent.depth) {
+                    eff_bd_log2--;
+                }
+            }
             const uint64_t total_3d_bytes = ComputeBlockLinearSurfaceSize(
                 static_cast<uint32_t>(row_bytes), blocks_y, img_extent.depth, eff_bh_log2, eff_bd_log2);
             std::vector<uint8_t> raw_3d(static_cast<size_t>(total_3d_bytes), 0u);
@@ -5425,7 +5562,6 @@ const CachedTexture *GetOrUploadTextureWithPool(
     sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     sci.magFilter = (tsc[1] & 3u) == 2u ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     sci.minFilter = ((tsc[1] >> 4) & 3u) == 2u ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     sci.addressModeU = MapMaxwellWrapMode(has_tsc ? (tsc[0] & 7u) : 2u);
     sci.addressModeV = MapMaxwellWrapMode(has_tsc ? ((tsc[0] >> 3) & 7u) : 2u);
     sci.addressModeW = MapMaxwellWrapMode(has_tsc ? ((tsc[0] >> 6) & 7u) : 2u);
@@ -5433,7 +5569,7 @@ const CachedTexture *GetOrUploadTextureWithPool(
         sci.compareEnable = VK_TRUE;
         sci.compareOp = MapMaxwellCompareOp(((tsc[0] >> 10) & 7u) + 1u);
     }
-    sci.maxLod = 1.0f;
+    ConfigureSamplerLodFromTsc(sci, tsc, tic, has_tsc, synthetic_tic0);
     if (vkCreateSampler(dev, &sci, nullptr, &tex.sampler) != VK_SUCCESS) {
         DestroyCachedTexture(dev, gpu->allocator, tex);
         log_tic_once(false, format_fallback_rgba, false);
@@ -7596,15 +7732,16 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
         if (clear_nonempty && (gpu->clear_color_pending || gpu->clear_depth_pending)) {
             std::vector<VkClearAttachment> catts;
             if (gpu->clear_color_pending && (color_init || scissored_partial_clear)) {
-                const uint32_t rt_i = std::min(gpu->clear_rt_index, mrt_count - 1u);
-                VkClearAttachment ca{};
-                ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-                ca.colorAttachment = rt_i;
-                ca.clearValue.color.float32[0] = cc[0];
-                ca.clearValue.color.float32[1] = cc[1];
-                ca.clearValue.color.float32[2] = cc[2];
-                ca.clearValue.color.float32[3] = cc[3];
-                catts.push_back(ca);
+                if (gpu->clear_rt_index < mrt_count) {
+                    VkClearAttachment ca{};
+                    ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                    ca.colorAttachment = gpu->clear_rt_index;
+                    ca.clearValue.color.float32[0] = cc[0];
+                    ca.clearValue.color.float32[1] = cc[1];
+                    ca.clearValue.color.float32[2] = cc[2];
+                    ca.clearValue.color.float32[3] = cc[3];
+                    catts.push_back(ca);
+                }
             }
             if (gpu->clear_depth_pending && (depth_init || scissored_partial_clear)) {
                 VkClearAttachment ca{};
@@ -8864,9 +9001,7 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         const uint32_t rt_idx = (method - 0x0200u) >> 4;
         const uint32_t field = (method - 0x0200u) & 0xFu;
         if (rt_idx < kMaxMrtCount) {
-            if (rt_idx == 0u && field == 0u &&
-                (gpu->clear_color_pending || gpu->clear_depth_pending) &&
-                gpu->rt_addr != 0u && gpu->rt_width > 0u && gpu->rt_height > 0u) {
+            if ((gpu->clear_color_pending || gpu->clear_depth_pending) && field <= 8u) {
                 (void)ExecuteRenderPass(gpu, false, false);
             }
             auto &rt = gpu->rts[rt_idx];
@@ -9097,12 +9232,21 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         gpu->color_mask_common = (value & 1u) != 0u;
         return 0;
     case 0x03F8u:
+        if (gpu->clear_color_pending || gpu->clear_depth_pending) {
+            (void)ExecuteRenderPass(gpu, false, false);
+        }
         gpu->depth_addr = (gpu->depth_addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32);
         return 0;
     case 0x03F9u:
+        if (gpu->clear_color_pending || gpu->clear_depth_pending) {
+            (void)ExecuteRenderPass(gpu, false, false);
+        }
         gpu->depth_addr = (gpu->depth_addr & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value);
         return 0;
     case 0x03FAu:
+        if (gpu->clear_color_pending || gpu->clear_depth_pending) {
+            (void)ExecuteRenderPass(gpu, false, false);
+        }
         gpu->depth_format = value;
         return 0;
     case 0x03FBu:
@@ -9123,12 +9267,22 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         gpu->clear_control = value;
         return 0;
     case 0x0487u:
+        if (value != gpu->rt_control &&
+            (gpu->clear_color_pending || gpu->clear_depth_pending)) {
+            (void)ExecuteRenderPass(gpu, false, false);
+        }
         gpu->rt_control = value;
         return 0;
     case 0x048Au:
+        if (gpu->clear_color_pending || gpu->clear_depth_pending) {
+            (void)ExecuteRenderPass(gpu, false, false);
+        }
         gpu->depth_width = value;
         return 0;
     case 0x048Bu:
+        if (gpu->clear_color_pending || gpu->clear_depth_pending) {
+            (void)ExecuteRenderPass(gpu, false, false);
+        }
         gpu->depth_height = value;
         return 0;
     case 0x048Du:
