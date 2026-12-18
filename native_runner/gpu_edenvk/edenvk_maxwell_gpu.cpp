@@ -506,7 +506,9 @@ struct EdenVkMaxwellGpu {
     uint32_t rt_height = 0;
     uint32_t rt_format = 0xC7u; /* RGBA8 */
     std::array<float, 4> clear_color{0.0f, 0.0f, 0.0f, 1.0f};
+    std::array<float, 4> pending_clear_color{0.0f, 0.0f, 0.0f, 1.0f};
     float clear_depth = 1.0f;
+    float pending_clear_depth = 1.0f;
     bool clear_color_pending = false;
     bool clear_depth_pending = false;
     uint32_t clear_rt_index = 0;
@@ -2019,12 +2021,16 @@ bool EnsureMrtRenderPasses(
     return true;
 }
 
+bool IsDepthOnlyCachedRt(const CachedRenderTarget &rt) noexcept {
+    return rt.key.format == 0u && rt.color_addrs[0] == 0ULL && rt.depth_addr != 0ULL;
+}
+
 void RegisterRtCacheAlias(EdenVkMaxwellGpu *gpu, const CachedRenderTarget &rt) {
     if (!gpu) {
         return;
     }
     const RtCacheKey &key = rt.key;
-    if (key.addr != 0ULL) {
+    if (key.addr != 0ULL && !IsDepthOnlyCachedRt(rt)) {
         gpu->rt_va_to_cache_key[key.addr] = key;
         uint64_t cpu_va = 0ULL;
         if (ResolveGpuVa(gpu, key.addr, 1ULL, cpu_va) && cpu_va != 0ULL) {
@@ -2164,23 +2170,33 @@ CachedRenderTarget *FindCachedRtAttachmentByGpuVa(
     return nullptr;
 }
 
-bool EnsureRenderTarget(EdenVkMaxwellGpu *gpu, uint32_t width, uint32_t height, uint32_t mrt_count) {
+bool EnsureRenderTarget(
+    EdenVkMaxwellGpu *gpu,
+    uint32_t width,
+    uint32_t height,
+    uint32_t mrt_count,
+    bool depth_only = false
+) {
     if (!gpu || width == 0 || height == 0 || width > 4096u || height > 4096u) {
         return false;
     }
     mrt_count = std::clamp(mrt_count, 1u, kMaxMrtCount);
-    VkPhysicalDevice phys = static_cast<VkPhysicalDevice>(gpu->vk_ctx->phys_dev);
     std::array<VkFormat, kMaxMrtCount> color_fmts{};
     color_fmts.fill(VK_FORMAT_R8G8B8A8_UNORM);
-    for (uint32_t i = 0; i < mrt_count; i++) {
-        uint32_t raw_fmt = gpu->rts[i].format;
-        if (i == 0u && raw_fmt == 0u) {
-            raw_fmt = gpu->rt_format;
+    if (!depth_only) {
+        VkPhysicalDevice phys = static_cast<VkPhysicalDevice>(gpu->vk_ctx->phys_dev);
+        for (uint32_t i = 0; i < mrt_count; i++) {
+            uint32_t raw_fmt = gpu->rts[i].format;
+            if (i == 0u && raw_fmt == 0u) {
+                raw_fmt = gpu->rt_format;
+            }
+            color_fmts[i] = MapMaxwellRtFormat(phys, raw_fmt);
         }
-        color_fmts[i] = MapMaxwellRtFormat(phys, raw_fmt);
     }
     const uint64_t mrt_fmt_hash = HashMrtFormats(mrt_count, color_fmts.data());
-    const RtCacheKey key{gpu->rt_addr, width, height, gpu->rt_format, mrt_count, mrt_fmt_hash};
+    const uint64_t key_addr = depth_only ? gpu->depth_addr : gpu->rt_addr;
+    const uint32_t key_fmt = depth_only ? 0u : gpu->rt_format;
+    const RtCacheKey key{key_addr, width, height, key_fmt, mrt_count, mrt_fmt_hash};
     const VkDeviceSize need_bytes = static_cast<VkDeviceSize>(width) * height * 4ULL;
 
     auto sync_active = [&](CachedRenderTarget &rt) {
@@ -2202,14 +2218,23 @@ bool EnsureRenderTarget(EdenVkMaxwellGpu *gpu, uint32_t width, uint32_t height, 
 
     auto sync_rt_addrs = [&](CachedRenderTarget &rt) {
         bool changed = false;
-        for (uint32_t i = 0; i < mrt_count; i++) {
-            uint64_t addr = gpu->rts[i].addr;
-            if (i == 0u && addr == 0ULL) {
-                addr = gpu->rt_addr;
+        if (depth_only) {
+            for (uint64_t &ca : rt.color_addrs) {
+                if (ca != 0ULL) {
+                    ca = 0ULL;
+                    changed = true;
+                }
             }
-            if (addr != 0ULL && rt.color_addrs[i] != addr) {
-                rt.color_addrs[i] = addr;
-                changed = true;
+        } else {
+            for (uint32_t i = 0; i < mrt_count; i++) {
+                uint64_t addr = gpu->rts[i].addr;
+                if (i == 0u && addr == 0ULL) {
+                    addr = gpu->rt_addr;
+                }
+                if (addr != 0ULL && rt.color_addrs[i] != addr) {
+                    rt.color_addrs[i] = addr;
+                    changed = true;
+                }
             }
         }
         if (gpu->depth_addr != 0ULL && rt.depth_addr != gpu->depth_addr) {
@@ -2255,7 +2280,7 @@ bool EnsureRenderTarget(EdenVkMaxwellGpu *gpu, uint32_t width, uint32_t height, 
     VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
 
     /* If the same guest VA changed dimensions/format/MRT, retire the stale entry for that VA */
-    if (key.addr != 0u) {
+    if (!depth_only && key.addr != 0u) {
         auto va_it = gpu->rt_va_to_cache_key.find(key.addr);
         if (va_it != gpu->rt_va_to_cache_key.end() && !(va_it->second == key)) {
             const RtCacheKey stale_key = va_it->second;
@@ -2281,8 +2306,8 @@ bool EnsureRenderTarget(EdenVkMaxwellGpu *gpu, uint32_t width, uint32_t height, 
         }
     }
 
-    /* Cap RT cache at 64 entries to bound VRAM usage */
-    if (gpu->rt_cache.size() >= 64u) {
+    /* Cap RT cache at 128 entries to bound VRAM usage */
+    if (gpu->rt_cache.size() >= 128u) {
         auto victim = gpu->rt_cache.begin();
         for (auto it = gpu->rt_cache.begin(); it != gpu->rt_cache.end(); ++it) {
             if (it->second.last_use_seq < victim->second.last_use_seq) {
@@ -2292,6 +2317,7 @@ bool EnsureRenderTarget(EdenVkMaxwellGpu *gpu, uint32_t width, uint32_t height, 
         if (victim != gpu->rt_cache.end()) {
             vkDeviceWaitIdle(dev);
             const RtCacheKey victim_key = victim->first;
+            const bool victim_depth_only = IsDepthOnlyCachedRt(victim->second);
             EraseRtCacheAlias(gpu, victim_key);
             DestroyCachedRenderTarget(dev, gpu->allocator, victim->second);
             gpu->rt_cache.erase(victim);
@@ -2305,14 +2331,16 @@ bool EnsureRenderTarget(EdenVkMaxwellGpu *gpu, uint32_t width, uint32_t height, 
                 gpu->depth_view = VK_NULL_HANDLE;
                 gpu->target_initialized = false;
             }
-            if (victim_key.addr != 0ULL) {
+            if (!victim_depth_only && victim_key.addr != 0ULL) {
                 uint64_t victim_cpu_va = 0ULL;
                 if (ResolveGpuVa(gpu, victim_key.addr, 1ULL, victim_cpu_va) && victim_cpu_va != 0ULL &&
                     gpu->rt_cpu_va_to_cache_key.find(victim_cpu_va) == gpu->rt_cpu_va_to_cache_key.end()) {
                     const RtCacheKey *best_alias = nullptr;
                     uint64_t best_seq = 0;
                     for (const auto &[cand_key, cand_rt] : gpu->rt_cache) {
-                        if (cand_key.addr == 0ULL) continue;
+                        if (cand_key.addr == 0ULL || IsDepthOnlyCachedRt(cand_rt)) {
+                            continue;
+                        }
                         uint64_t cand_cpu_va = 0ULL;
                         if (ResolveGpuVa(gpu, cand_key.addr, 1ULL, cand_cpu_va) &&
                             cand_cpu_va == victim_cpu_va &&
@@ -2332,12 +2360,16 @@ bool EnsureRenderTarget(EdenVkMaxwellGpu *gpu, uint32_t width, uint32_t height, 
     CachedRenderTarget rt{};
     rt.key = key;
     rt.color_vk_formats = color_fmts;
-    for (uint32_t i = 0; i < mrt_count; i++) {
-        uint64_t addr = gpu->rts[i].addr;
-        if (i == 0u && addr == 0ULL) {
-            addr = gpu->rt_addr;
+    if (depth_only) {
+        rt.color_addrs.fill(0ULL);
+    } else {
+        for (uint32_t i = 0; i < mrt_count; i++) {
+            uint64_t addr = gpu->rts[i].addr;
+            if (i == 0u && addr == 0ULL) {
+                addr = gpu->rt_addr;
+            }
+            rt.color_addrs[i] = addr;
         }
-        rt.color_addrs[i] = addr;
     }
     rt.depth_addr = gpu->depth_addr;
 
@@ -4079,12 +4111,15 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     if (GpuTraceEnabled()) {
         gpu->trace.rp_calls++;
     }
-    const uint32_t mrt_count = ComputeActiveMrtCount(gpu);
-    uint32_t target_w = gpu->rt_width;
-    uint32_t target_h = gpu->rt_height;
-    if ((target_w == 0u || target_h == 0u) && gpu->depth_width > 0u && gpu->depth_height > 0u) {
-        target_w = gpu->depth_width;
-        target_h = gpu->depth_height;
+    const bool depth_only =
+        (gpu->depth_addr != 0u) &&
+        ((gpu->rt_control & 0xFu) == 0u || gpu->rt_format == 0u);
+    const uint32_t mrt_count = depth_only ? 1u : ComputeActiveMrtCount(gpu);
+    uint32_t target_w = depth_only ? gpu->depth_width : gpu->rt_width;
+    uint32_t target_h = depth_only ? gpu->depth_height : gpu->rt_height;
+    if (target_w == 0u || target_h == 0u) {
+        target_w = depth_only ? gpu->rt_width : gpu->depth_width;
+        target_h = depth_only ? gpu->rt_height : gpu->depth_height;
     }
     if (target_w == 0u || target_h == 0u) {
         if (with_draw && gpu->depth_addr != 0u) {
@@ -4104,7 +4139,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
             return 0;
         }
     }
-    if (!EnsureRenderTarget(gpu, target_w, target_h, mrt_count)) {
+    if (!EnsureRenderTarget(gpu, target_w, target_h, mrt_count, depth_only)) {
         if (GpuTraceEnabled()) {
             gpu->trace.rp_skip_ensure_rt++;
         }
@@ -4655,14 +4690,16 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
         return -1;
     }
 
+    const auto &cc = gpu->clear_color_pending ? gpu->pending_clear_color : gpu->clear_color;
+    const float cd = gpu->clear_depth_pending ? gpu->pending_clear_depth : gpu->clear_depth;
     std::vector<VkClearValue> clear_vals(mrt_count + 1u);
     for (uint32_t i = 0; i < mrt_count; i++) {
-        clear_vals[i].color.float32[0] = gpu->clear_color[0];
-        clear_vals[i].color.float32[1] = gpu->clear_color[1];
-        clear_vals[i].color.float32[2] = gpu->clear_color[2];
-        clear_vals[i].color.float32[3] = gpu->clear_color[3];
+        clear_vals[i].color.float32[0] = cc[0];
+        clear_vals[i].color.float32[1] = cc[1];
+        clear_vals[i].color.float32[2] = cc[2];
+        clear_vals[i].color.float32[3] = cc[3];
     }
-    clear_vals[mrt_count].depthStencil.depth = gpu->clear_depth;
+    clear_vals[mrt_count].depthStencil.depth = cd;
     clear_vals[mrt_count].depthStencil.stencil = 0u;
 
     const bool first_pass = !gpu->target_initialized;
@@ -4880,7 +4917,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     gpu->target_initialized = true;
     gpu->clear_color_pending = false;
     gpu->clear_depth_pending = false;
-    if (gpu->rt_addr != 0u) {
+    if (!depth_only && gpu->rt_addr != 0u) {
         gpu->last_rendered_rt_addr = gpu->rt_addr;
     }
     if (do_draw) {
@@ -4905,7 +4942,8 @@ int ReadbackRenderTargetToGuest(EdenVkMaxwellGpu *gpu) {
     }
     auto active_rt_it = gpu->rt_cache.find(gpu->active_rt_key);
     if (active_rt_it != gpu->rt_cache.end() &&
-        active_rt_it->second.color_vk_formats[0] != VK_FORMAT_R8G8B8A8_UNORM) {
+        (active_rt_it->second.color_vk_formats[0] != VK_FORMAT_R8G8B8A8_UNORM ||
+         IsDepthOnlyCachedRt(active_rt_it->second))) {
         return 0;
     }
     if (active_rt_it != gpu->rt_cache.end() &&
@@ -5622,9 +5660,20 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         gpu->cull_face = value;
         return 0;
     case 0x0674u:
-        if (value & 0x3Cu) gpu->clear_color_pending = true;
-        if (value & 0x01u) gpu->clear_depth_pending = true;
-        gpu->clear_rt_index = (value >> 6) & 0xFu;
+        if (gpu->clear_color_pending && (value & 0x3Cu) != 0u) {
+            if (ExecuteRenderPass(gpu, false, false) != 0) {
+                return -1;
+            }
+        }
+        if (value & 0x3Cu) {
+            gpu->clear_color_pending = true;
+            gpu->clear_rt_index = (value >> 6) & 0xFu;
+            gpu->pending_clear_color = gpu->clear_color;
+        }
+        if (value & 0x01u) {
+            gpu->clear_depth_pending = true;
+            gpu->pending_clear_depth = gpu->clear_depth;
+        }
         if (GpuTraceEnabled()) {
             gpu->trace.clear_calls++;
             for (size_t ci = 0u; ci < 4u; ci++) {
