@@ -2802,12 +2802,15 @@ CachedRenderTarget *FindCachedRtByGpuVa(EdenVkMaxwellGpu *gpu, uint64_t gpu_va) 
 CachedRenderTarget *FindCachedRtAttachmentByGpuVa(
     EdenVkMaxwellGpu *gpu,
     uint64_t gpu_va,
-    int &att_idx
+    int &att_idx,
+    uint32_t expected_w = 0u,
+    uint32_t expected_h = 0u
 ) {
     att_idx = 0;
     if (!gpu || gpu_va == 0ULL) {
         return nullptr;
     }
+    int fast_att = 0;
     auto check_ref = [&](const RtAttRef &ref) -> CachedRenderTarget * {
         auto rt_it = gpu->rt_cache.find(ref.key);
         if (rt_it == gpu->rt_cache.end()) {
@@ -2815,36 +2818,91 @@ CachedRenderTarget *FindCachedRtAttachmentByGpuVa(
         }
         if (ref.att_idx == -1) {
             if (rt_it->second.depth_image != VK_NULL_HANDLE) {
-                att_idx = -1;
+                fast_att = -1;
                 return &rt_it->second;
             }
         } else if (ref.att_idx >= 0 && static_cast<uint32_t>(ref.att_idx) < kMaxMrtCount) {
             if (rt_it->second.color_images[ref.att_idx] != VK_NULL_HANDLE) {
-                att_idx = ref.att_idx;
+                fast_att = ref.att_idx;
                 return &rt_it->second;
             }
         }
         return nullptr;
     };
 
+    CachedRenderTarget *fast_rt = nullptr;
     if (auto va_it = gpu->rt_att_va_map.find(gpu_va); va_it != gpu->rt_att_va_map.end()) {
-        if (CachedRenderTarget *rt = check_ref(va_it->second)) {
-            return rt;
-        }
+        fast_rt = check_ref(va_it->second);
     }
     uint64_t cpu_va = 0ULL;
-    if (ResolveGpuVa(gpu, gpu_va, 1ULL, cpu_va) && cpu_va != 0ULL) {
-        if (auto cpu_it = gpu->rt_att_cpu_va_map.find(cpu_va); cpu_it != gpu->rt_att_cpu_va_map.end()) {
-            if (CachedRenderTarget *rt = check_ref(cpu_it->second)) {
-                return rt;
+    bool resolved_cpu_va = false;
+    auto get_cpu_va = [&]() -> uint64_t {
+        if (!resolved_cpu_va) {
+            resolved_cpu_va = true;
+            if (!ResolveGpuVa(gpu, gpu_va, 1ULL, cpu_va)) {
+                cpu_va = 0ULL;
+            }
+        }
+        return cpu_va;
+    };
+    if (!fast_rt) {
+        const uint64_t resolved = get_cpu_va();
+        if (resolved != 0ULL) {
+            if (auto cpu_it = gpu->rt_att_cpu_va_map.find(resolved); cpu_it != gpu->rt_att_cpu_va_map.end()) {
+                fast_rt = check_ref(cpu_it->second);
             }
         }
     }
-    if (CachedRenderTarget *rt = FindCachedRtByGpuVa(gpu, gpu_va)) {
-        att_idx = 0;
-        return rt;
+    if (!fast_rt) {
+        if (CachedRenderTarget *rt = FindCachedRtByGpuVa(gpu, gpu_va)) {
+            fast_att = 0;
+            fast_rt = rt;
+        }
     }
-    return nullptr;
+
+    const bool need_dim_scan =
+        expected_w > 0u && expected_h > 0u &&
+        (!fast_rt || !fast_rt->initialized ||
+         (gpu->has_active_rt && fast_rt->key == gpu->active_rt_key) ||
+         fast_rt->key.width != expected_w || fast_rt->key.height != expected_h);
+    if (need_dim_scan) {
+        const uint64_t target_cpu_va = get_cpu_va();
+        CachedRenderTarget *best_rt = nullptr;
+        int best_att = 0;
+        for (auto &[cand_key, cand] : gpu->rt_cache) {
+            if (!cand.initialized || (gpu->has_active_rt && cand.key == gpu->active_rt_key) ||
+                cand.key.width != expected_w || cand.key.height != expected_h) {
+                continue;
+            }
+            for (uint32_t i = 0u; i < kMaxMrtCount; i++) {
+                if (cand.color_images[i] == VK_NULL_HANDLE || cand.color_addrs[i] == 0ULL) {
+                    continue;
+                }
+                bool match = (cand.color_addrs[i] == gpu_va);
+                if (!match && target_cpu_va != 0ULL) {
+                    uint64_t cand_cpu_va = 0ULL;
+                    if (ResolveGpuVa(gpu, cand.color_addrs[i], 1ULL, cand_cpu_va) &&
+                        cand_cpu_va == target_cpu_va) {
+                        match = true;
+                    }
+                }
+                if (match) {
+                    if (!best_rt || cand.last_use_seq > best_rt->last_use_seq) {
+                        best_rt = &cand;
+                        best_att = static_cast<int>(i);
+                    }
+                    break;
+                }
+            }
+        }
+        if (best_rt) {
+            att_idx = best_att;
+            return best_rt;
+        }
+    }
+
+    att_idx = fast_att;
+    return fast_rt;
 }
 
 uint32_t ResolveLogicalDepthWidth(const EdenVkMaxwellGpu *gpu, uint32_t raw_w) noexcept {
@@ -3762,7 +3820,7 @@ const CachedTexture *GetOrUploadTexture(
             dt = nullptr;
         }
         int att_idx = 0;
-        CachedRenderTarget *rt = FindCachedRtAttachmentByGpuVa(gpu, tex_va, att_idx);
+        CachedRenderTarget *rt = FindCachedRtAttachmentByGpuVa(gpu, tex_va, att_idx, tic_w, tic_h);
         if (rt && (!rt->initialized || (gpu->has_active_rt && rt->key == gpu->active_rt_key) ||
                    att_idx < 0 || att_idx >= static_cast<int>(kMaxMrtCount))) {
             rt = nullptr;
