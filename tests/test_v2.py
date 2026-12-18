@@ -274,14 +274,14 @@ class TestV2Subsystems(unittest.TestCase):
     def test_auto_discovery_and_diagnostics_sanitizer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            yuzu = tmp_path / "yuzu"
-            (yuzu / "keys").mkdir(parents=True)
-            (yuzu / "keys" / "prod.keys").write_text("key=1", encoding="utf-8")
-            (yuzu / "nand" / "user" / "save").mkdir(parents=True)
+            emu_dir = tmp_path / "local_emulator"
+            (emu_dir / "keys").mkdir(parents=True)
+            (emu_dir / "keys" / "prod.keys").write_text("key=1", encoding="utf-8")
+            (emu_dir / "nand" / "user" / "save").mkdir(parents=True)
             (tmp_path / "game.nsp").write_bytes(b"NSP")
 
-            res = scan_emulator_locations([yuzu, tmp_path])
-            self.assertEqual(res.prod_keys, yuzu / "keys" / "prod.keys")
+            res = scan_emulator_locations([emu_dir, tmp_path])
+            self.assertEqual(res.prod_keys, emu_dir / "keys" / "prod.keys")
             self.assertEqual(len(res.rom_files), 1)
             self.assertEqual(len(res.save_dirs), 1)
 

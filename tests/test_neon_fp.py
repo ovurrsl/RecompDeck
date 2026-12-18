@@ -143,8 +143,8 @@ class TestNeonAndFpLifter(unittest.TestCase):
         s = self._dec(0x4F000400)
         self.assertIn("0x0000000000000000ULL", s)
 
-    def test_botw_top_missing_groups(self):
-        # INS V0.S[1], V1.S[2]? use real BOTW encodings from survey
+    def test_open_world_top_missing_groups(self):
+        # INS V0.S[1], V1.S[2]? use real NEON encodings from survey
         self.assertIn("recomp_v", self._dec(0x6E000400 | (4 << 16) | (0 << 11)))  # INS B[?]
         self.assertIn("memcpy", self._dec(0x6E004000))            # EXT
         self.assertIn("_s = recomp_v", self._dec(0x4F809000))     # FMUL Vd.4S, Vn.4S, Vm.S[idx]

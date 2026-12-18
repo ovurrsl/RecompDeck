@@ -63,7 +63,7 @@ class TestPhase1MVP(unittest.TestCase):
 
     def test_lift_output_is_not_quadratic_in_function_count(self) -> None:
         # Regression: sibling declarations were emitted into EVERY function
-        # (O(F^2) output; BOTW-scale lift OOMed the Deck at ~12 GB). Total
+        # (O(F^2) output; open-world-scale lift OOMed the Deck at ~12 GB). Total
         # lifted text for 300 tiny functions must stay small, and non-first
         # functions must not carry other functions' declarations.
         words: list[int] = []
