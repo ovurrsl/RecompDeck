@@ -18,6 +18,7 @@
 #include "nvdec_vaapi.h"
 #include "uma_memory.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -79,7 +80,6 @@ static char g_save_dir[512] = {0};
 static uint8_t g_svc_spoof_active[256] = {0};
 static uint64_t g_svc_spoof_result[256] = {0};
 
-#ifndef _WIN32
 typedef struct RunnerIpcContext {
     int ep_fd;
     int ipc_fd;
@@ -94,7 +94,6 @@ typedef struct RunnerIpcContext {
     bool developer_mode;
     int telemetry_mode;
 } RunnerIpcContext;
-#endif
 
 static void handle_signal(int sig) {
     if (g_should_exit) {
@@ -484,6 +483,54 @@ static long parse_json_int_field(const char *buf, const char *key, long fallback
     return strtol(colon + 1, NULL, 0);
 }
 
+static bool parse_u32_after_token(const char *p, uint32_t *out_val) {
+    if (!p || !out_val) return false;
+    while (*p == ' ' || *p == '\t' || *p == ':' || *p == '=' || *p == '"') {
+        p++;
+    }
+    if (*p == '-') {
+        *out_val = 0u;
+        return true;
+    }
+    if (!isdigit((unsigned char)*p)) {
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long v = strtoul(p, &end, 10);
+    if (end == p) return false;
+    if (errno == ERANGE || v > 1000UL) {
+        *out_val = 120u;
+        return true;
+    }
+    *out_val = (uint32_t)v;
+    return true;
+}
+
+static bool parse_fps_cap_command(const char *buf, uint32_t *out_val) {
+    if (!buf || !out_val) return false;
+    static const char *const k_keys[] = {
+        "\"target_fps_cap\"",
+        "\"fps_cap\"",
+        "\"cap\"",
+        "\"value\"",
+    };
+    for (size_t i = 0; i < sizeof(k_keys) / sizeof(k_keys[0]); i++) {
+        const char *p = strstr(buf, k_keys[i]);
+        if (p) {
+            const char *colon = strchr(p + strlen(k_keys[i]), ':');
+            if (colon && parse_u32_after_token(colon + 1, out_val)) {
+                return true;
+            }
+        }
+    }
+    const char *cmd = strstr(buf, "set_fps_cap");
+    if (cmd) {
+        return parse_u32_after_token(cmd + strlen("set_fps_cap"), out_val);
+    }
+    return false;
+}
+
 static uint64_t host_monotonic_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
@@ -499,6 +546,7 @@ static void handle_ipc_client(RunnerIpcContext *ctx, int client_fd) {
     buf[r] = '\0';
 
     pthread_mutex_lock(&ctx->lock);
+    (void)dock_poll_gamescope_limiter(&ctx->dock_state);
     if (strstr(buf, "set_split_joycon")) {
         dock_set_split_joycon(&ctx->dock_state, strstr(buf, "true") != NULL);
     } else if (strstr(buf, "set_audio_latency")) {
@@ -546,16 +594,25 @@ static void handle_ipc_client(RunnerIpcContext *ctx, int client_fd) {
         }
     } else if (strstr(buf, "uma_trim")) {
         uma_trim_host_heap();
+    } else if (strstr(buf, "sync_gamescope_perf")) {
+        dock_sync_gamescope_perf(&ctx->dock_state);
+    } else if (strstr(buf, "set_fps_cap")) {
+        uint32_t fps_cap = 0u;
+        if (parse_fps_cap_command(buf, &fps_cap)) {
+            dock_set_target_fps_cap(&ctx->dock_state, fps_cap);
+        }
     }
 
-    char resp[640];
+    char resp[1024];
     snprintf(
         resp,
         sizeof(resp),
         "{\"running\":true,\"title_id\":\"%s\",\"fps\":60.0,\"refresh_hz\":%u,\"docked\":%s,"
         "\"split_joycon\":%s,\"audio_latency_ms\":%d,\"swap_ab_glyphs\":%s,\"drs_locked\":%s,"
         "\"fsr31_fg\":%s,\"r5_turbo\":%u,\"time_travel_sec\":%lld,\"frozen_for_sleep\":%s,"
-        "\"accumulated_sleep_ns\":%llu,\"developer_mode\":%s,\"telemetry_mode\":%d}\n",
+        "\"accumulated_sleep_ns\":%llu,\"developer_mode\":%s,\"telemetry_mode\":%d,"
+        "\"device_profile\":\"%s\",\"max_refresh_hz\":%u,\"target_fps_cap\":%u,"
+        "\"vrr_supported\":%s,\"dynamic_fps_limiter\":%s,\"hdr_supported\":%s}\n",
         ctx->title_id ? ctx->title_id : "0000000000000000",
         ctx->dock_state.gamescope_refresh_hz,
         ctx->dock_state.external_display_connected ? "true" : "false",
@@ -569,7 +626,13 @@ static void handle_ipc_client(RunnerIpcContext *ctx, int client_fd) {
         ctx->vclock.frozen_for_sleep ? "true" : "false",
         (unsigned long long)ctx->vclock.accumulated_sleep_ns,
         ctx->developer_mode ? "true" : "false",
-        ctx->telemetry_mode
+        ctx->telemetry_mode,
+        dock_profile_name(ctx->dock_state.device_profile),
+        ctx->dock_state.max_refresh_hz,
+        ctx->dock_state.target_fps_cap,
+        ctx->dock_state.vrr_supported ? "true" : "false",
+        ctx->dock_state.dynamic_fps_limiter ? "true" : "false",
+        ctx->dock_state.hdr_supported ? "true" : "false"
     );
     pthread_mutex_unlock(&ctx->lock);
 
@@ -929,19 +992,25 @@ int main(int argc, char **argv) {
 
     enforce_radv_and_steam_env(title_id ? title_id : "0000000000000000");
 
-    DockState boot_dock_state;
-    dock_state_init(&boot_dock_state);
-    (void)dock_detect_steamos_profile(&boot_dock_state, NULL, NULL);
-    dock_sync_gamescope_perf(&boot_dock_state);
+    RunnerIpcContext ipc_ctx;
+    memset(&ipc_ctx, 0, sizeof(ipc_ctx));
+    ipc_ctx.ep_fd = -1;
+    ipc_ctx.ipc_fd = -1;
+    ipc_ctx.stop_efd = -1;
+    ipc_ctx.title_id = title_id;
+    ipc_ctx.audio_latency_ms = 15;
+    dock_state_init(&ipc_ctx.dock_state);
+    (void)dock_detect_steamos_profile(&ipc_ctx.dock_state, NULL, NULL);
+    dock_sync_gamescope_perf(&ipc_ctx.dock_state);
     fprintf(stderr,
             "[deck-hw] profile=%s refresh=%uHz max_refresh=%uHz fps_cap=%u vrr=%s dyn_fps=%s hdr=%s\n",
-            dock_profile_name(boot_dock_state.device_profile),
-            boot_dock_state.gamescope_refresh_hz,
-            boot_dock_state.max_refresh_hz,
-            boot_dock_state.target_fps_cap,
-            boot_dock_state.vrr_supported ? "on" : "off",
-            boot_dock_state.dynamic_fps_limiter ? "on" : "off",
-            boot_dock_state.hdr_supported ? "on" : "off");
+            dock_profile_name(ipc_ctx.dock_state.device_profile),
+            ipc_ctx.dock_state.gamescope_refresh_hz,
+            ipc_ctx.dock_state.max_refresh_hz,
+            ipc_ctx.dock_state.target_fps_cap,
+            ipc_ctx.dock_state.vrr_supported ? "on" : "off",
+            ipc_ctx.dock_state.dynamic_fps_limiter ? "on" : "off",
+            ipc_ctx.dock_state.hdr_supported ? "on" : "off");
 
     if (gpu_compute_test || gpu_maxwell_test || gpu_draw_test || gpu_3d_test || gpu_tex_test) {
         EdenVkContext vctx;
@@ -1296,17 +1365,9 @@ int main(int argc, char **argv) {
     }
     hle_threads_shutdown();
 #else
-    RunnerIpcContext ipc_ctx;
-    memset(&ipc_ctx, 0, sizeof(ipc_ctx));
-    ipc_ctx.ep_fd = -1;
-    ipc_ctx.ipc_fd = -1;
-    ipc_ctx.stop_efd = -1;
-    ipc_ctx.title_id = title_id;
     pthread_mutex_init(&ipc_ctx.lock, NULL);
-    ipc_ctx.dock_state = boot_dock_state;
     edenvk_config_init(&ipc_ctx.gpu_cfg, ZEN2_MAX_SHADER_THREADS);
     virtual_clock_init(&ipc_ctx.vclock);
-    ipc_ctx.audio_latency_ms = 15;
 
     const char *sock_path = getenv("RECOMPDECK_SOCK_PATH");
     if (!sock_path) sock_path = DEFAULT_SOCK_PATH;
