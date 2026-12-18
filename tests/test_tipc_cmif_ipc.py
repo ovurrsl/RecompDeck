@@ -2421,7 +2421,6 @@ int main(void) {
 #include "hle_kernel.h"
 
 static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
-static void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
 static uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; memcpy(&v, p, 8); return v; }
 
@@ -2540,11 +2539,11 @@ int main(void) {
     memset(arena + sizes_va, 0x55, 64);
     memset(tls, 0, sizeof(tls));
     put_u32(tls + 0, 4u);
-    put_u32(tls + 4, 10u | (5u << 10)); /* cmode=5 -> 3 C descriptors at offset 56 */
+    put_u32(tls + 4, 10u | (5u << 10)); /* cmode=5 -> 3 C descriptors at offset 48 (desc_end 8 + raw_words 10 * 4) */
     put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 5u);
-    encode_c(tls + 56, types_va, 24ULL);
-    encode_c(tls + 64, offs_va, 24ULL);
-    encode_c(tls + 72, sizes_va, 24ULL);
+    encode_c(tls + 48, types_va, 24ULL);
+    encode_c(tls + 56, offs_va, 24ULL);
+    encode_c(tls + 64, sizes_va, 24ULL);
     if (hle_ipc_handle_cmif(HLE_HANDLE_PL, tls, sizeof(tls)) != 0) return 21;
     if (get_u64(tls + 24) != 0ULL || tls[32] != 1u || get_u32(tls + 36) != 1u) return 22;
     if (get_u32(arena + types_va) != 0u || get_u32(arena + offs_va) != 0u ||
