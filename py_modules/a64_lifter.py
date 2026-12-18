@@ -3242,6 +3242,13 @@ def _cmp_imm(w: int) -> Optional[Tuple[int, int]]:
     return ((w >> 5) & 0x1F), imm
 
 
+def _ccmp_imm(w: int) -> Optional[Tuple[int, int]]:
+    """CCMP Wn/Xn, #imm, #nzcv, cond -> (rn, imm5)."""
+    if (w & 0x7FE00C10) != 0x7A400800:
+        return None
+    return ((w >> 5) & 0x1F), ((w >> 16) & 0x1F)
+
+
 def _mov_reg(w: int) -> Optional[Tuple[int, int]]:
     """MOV Wd, Wm / MOV Xd, Xm (ORR Rd, ZR, Rm) -> (rd, rm)."""
     if (w & 0xFFE0FFE0) not in (0x2A0003E0, 0xAA0003E0):
@@ -3250,7 +3257,9 @@ def _mov_reg(w: int) -> Optional[Tuple[int, int]]:
 
 
 def _clobbers(w: int, reg: int) -> bool:
-    """Conservative: could this instruction write `reg`? Branches do not."""
+    """Conservative: could this instruction write GPR `reg`? Branches do not."""
+    if reg == 31:
+        return False
     if (w & 0xFC000000) in (0x14000000, 0x94000000):
         return False
     if (w & 0xFF000010) == 0x54000000:
@@ -3259,6 +3268,82 @@ def _clobbers(w: int, reg: int) -> bool:
         return False
     if (w & 0xFFFFFC1F) in (0xD61F0000, 0xD63F0000, 0xD65F0000):
         return False
+    # Flag-only compares (Rd == XZR/WZR), CCMP/CCMN, and MSR/hints/barriers.
+    if (w & 0x7F20001F) == 0x6B00001F or (w & 0x7F80001F) == 0x7100001F:
+        return False
+    if (w & 0x7F20001F) == 0x6A00001F or (w & 0x7F80001F) == 0x7200001F:
+        return False
+    if (w & 0x3FE00410) == 0x3A400000 or (w & 0xFFE00000) == 0xD5000000:
+        return False
+    # Scalar FP & AdvSIMD: bits [28:25] == x111. Only SMOV/UMOV, FCVT*->GPR, and FMOV Rd, Vn write GPRs.
+    if (w & 0x0E000000) == 0x0E000000:
+        if (w & 0xBFE0FC00) in (0x0E002C00, 0x0E003C00):
+            return (w & 0x1F) == reg
+        if (w & 0x7F200000) == 0x1E000000:
+            if ((w >> 19) & 3) == 3 and ((w >> 16) & 7) in (0, 1):
+                return (w & 0x1F) == reg
+            return False
+        if (w & 0x7F20FC00) == 0x1E200000:
+            if ((w >> 16) & 7) in (0, 1, 4, 5, 6):
+                return (w & 0x1F) == reg
+            return False
+        return False
+    # Load/Store Pair (V=0 GPR, V=1 SIMD): STP/LDP/STNP/LDNP.
+    if (w & 0x3A000000) == 0x28000000:
+        if ((w >> 23) & 1) and ((w >> 5) & 0x1F) == reg:  # pre/post-index writeback Rn
+            return True
+        if ((w >> 22) & 1) and not ((w >> 26) & 1):  # GPR load writes Rt and Rt2
+            return (w & 0x1F) == reg or ((w >> 10) & 0x1F) == reg
+        return False
+    # Load/Store Single Unsigned Immediate (V=0 GPR, V=1 SIMD).
+    if (w & 0x3B000000) == 0x39000000:
+        if (w >> 26) & 1:
+            return False
+        size = (w >> 30) & 3
+        opc = (w >> 22) & 3
+        if opc == 0 or (size == 3 and opc >= 2):  # STR* or PRFM
+            return False
+        return (w & 0x1F) == reg
+    # Load/Store Single Unscaled, Pre/Post-Index, Reg-Offset, Atomic, PAC.
+    if (w & 0x3B000000) == 0x38000000:
+        is_simd = bool((w >> 26) & 1)
+        size = (w >> 30) & 3
+        opc = (w >> 22) & 3
+        if not ((w >> 21) & 1):
+            mode = (w >> 10) & 3
+            if mode in (1, 3) and ((w >> 5) & 0x1F) == reg:  # pre/post-index writeback Rn
+                return True
+            if is_simd or opc == 0 or (size == 3 and opc == 2 and mode == 0):
+                return False
+            return (w & 0x1F) == reg
+        if ((w >> 10) & 3) == 2:  # register offset
+            if is_simd or opc == 0 or (size == 3 and opc == 2):
+                return False
+            return (w & 0x1F) == reg
+        if ((w >> 10) & 3) in (1, 3) and ((w >> 11) & 1) and ((w >> 5) & 0x1F) == reg:
+            return True
+        return (w & 0x1F) == reg
+    # Load Literal (V=0 GPR, V=1 SIMD) / PRFM literal.
+    if (w & 0x3B000000) == 0x18000000:
+        if (w >> 26) & 1 or ((w >> 30) & 3) == 3:
+            return False
+        return (w & 0x1F) == reg
+    # AdvSIMD Load/Store Structures (LD1..ST4): only post-index updates Rn.
+    if (w & 0xBF000000) == 0x0C000000 or (w & 0xBF200000) == 0x0D000000:
+        return bool((w >> 23) & 1) and ((w >> 5) & 0x1F) == reg
+    # Load/Store Exclusive, Acquire/Release, and CAS/CASP.
+    if (w & 0x3F000000) == 0x08000000:
+        if (w & 0xBFA07C00) == 0x08207C00:  # CASP writes Rs and Rs+1
+            rs = (w >> 16) & 0x1F
+            return reg in (rs, (rs + 1) & 0x1F)
+        if (w & 0x3FA07C00) == 0x08A07C00:  # CAS writes Rs
+            return ((w >> 16) & 0x1F) == reg
+        is_load = bool((w >> 22) & 1)
+        if not is_load:
+            return ((w >> 16) & 0x1F) == reg if not ((w >> 23) & 1) else False
+        if (w >> 21) & 1:  # LDXP/LDAXP writes Rt and Rt2
+            return (w & 0x1F) == reg or ((w >> 10) & 0x1F) == reg
+        return (w & 0x1F) == reg
     return (w & 0x1F) == reg
 
 
@@ -3270,11 +3355,13 @@ def _sets_flags_or_branch(w: int) -> bool:
         return True
     if (w & 0xFE000000) == 0xD6000000:  # BR / BLR / RET
         return True
+    if (w & 0x7F800000) == 0x72000000:  # ANDS imm (distinct from MOVK 0x728/0xF28)
+        return True
     top8 = (w >> 24) & 0xFF
     if top8 in (
         0x31, 0x71, 0xB1, 0xF1,  # ADDS/SUBS imm
         0x2B, 0x6B, 0xAB, 0xEB,  # ADDS/SUBS shifted/extended reg
-        0x72, 0xF2, 0x6A, 0xEA,  # ANDS imm / ANDS shifted reg
+        0x6A, 0xEA,              # ANDS shifted reg
         0x3A, 0x7A, 0xBA, 0xFA,  # ADCS/SBCS / CCMP
     ):
         return True
@@ -3499,7 +3586,7 @@ def find_jumptable_targets(
                 if mask and (mask & (mask + 1)) == 0 and mask + 1 <= 256 and and_mask_count is None:
                     and_mask_count = mask + 1
                 alias.add((w2 >> 5) & 0x1F)
-            cmpw = _cmp_imm(w2)
+            cmpw = _cmp_imm(w2) or _ccmp_imm(w2)
             if cmpw is None:
                 continue
             cand_count = infer_bcond_count(at_idx, cmpw[1], True, load_at, i)
@@ -3514,7 +3601,7 @@ def find_jumptable_targets(
         if count is None:
             for back in range(1, min(load_at, 256) + 1):
                 at_idx = load_at - back
-                cmpw = _cmp_imm(words[at_idx])
+                cmpw = _cmp_imm(words[at_idx]) or _ccmp_imm(words[at_idx])
                 if cmpw is None or cmpw[0] not in alias:
                     continue
                 cand_count = infer_bcond_count(at_idx, cmpw[1], False, load_at, i)
@@ -3817,7 +3904,7 @@ def lift_arm64_text_to_c(
         tgt = _branch_target_if_any(word, base_pc + idx * 4)
         if tgt is not None:
             ti = (tgt - base_pc) // 4
-            if ti not in starts and ti > idx:
+            if ti not in starts and idx < ti < n_insn:
                 max_tgt = max(max_tgt, ti)
         is_term = ((word & 0xFFFFFC1F) == 0xD65F0000 or (word & 0xFFFFFC1F) == 0xD61F0000
                    or (word & 0xFC000000) == 0x14000000)
@@ -3826,6 +3913,39 @@ def lift_arm64_text_to_c(
             fn_ranges.append((start_idx, idx + 1))
             start_idx = idx + 1
             max_tgt = 0
+
+    # Merge non-start cold blocks (following a RET/BR/B) that branch strictly into
+    # the preceding function's interior, cascading without crossing `starts`.
+    merged_ranges: List[Tuple[int, int]] = []
+    for cur_s, cur_e in fn_ranges:
+        if merged_ranges and cur_s not in starts:
+            back_tgts: List[int] = []
+            for k in range(cur_s, cur_e):
+                w_k = insns[k]
+                tgt = _branch_target_if_any(w_k, base_pc + k * 4)
+                if tgt is not None:
+                    ti = (tgt - base_pc) // 4
+                    if 0 <= ti < cur_s:
+                        back_tgts.append(ti)
+                if (w_k & 0xFFFFFC1F) == 0xD61F0000:
+                    for jtgt in jt.get(base_pc + k * 4, ()):
+                        ti = (jtgt - base_pc) // 4
+                        if 0 <= ti < cur_s:
+                            back_tgts.append(ti)
+            if back_tgts:
+                min_ti = min(back_tgts)
+                merge_idx = None
+                for j in range(len(merged_ranges) - 1, -1, -1):
+                    js, je = merged_ranges[j]
+                    if any(js < ti < je for ti in back_tgts):
+                        merge_idx = j
+                    if js in starts or je <= min_ti:
+                        break
+                if merge_idx is not None:
+                    merged_ranges[merge_idx:] = [(merged_ranges[merge_idx][0], cur_e)]
+                    continue
+        merged_ranges.append((cur_s, cur_e))
+    fn_ranges = merged_ranges
 
     fn_pcs = [base_pc + (s * 4) for s, _ in fn_ranges]
     call_known_pcs = set(fn_pcs) if external_fn_pcs is None else (set(fn_pcs) | set(external_fn_pcs))

@@ -14,7 +14,9 @@ if str(REPO_ROOT) not in sys.path:
 
 from py_modules.a64_lifter import (  # noqa: E402
     GUEST_TEXT_BASE,
+    _clobbers,
     _ldrsw_reg,
+    _sets_flags_or_branch,
     find_jumptable_targets,
     lift_arm64_text_to_c,
 )
@@ -70,6 +72,18 @@ def _ldrsw_insn(rt: int, rn: int, rm: int, option: int = 3, scale: int = 1) -> i
 
 def _cmp_imm32(rn: int, imm12: int) -> int:
     return 0x7100001F | ((imm12 & 0xFFF) << 10) | (rn << 5)
+
+
+def _ccmp_imm32(rn: int, imm5: int, nzcv: int, cond: int) -> int:
+    return 0x7A400800 | ((imm5 & 0x1F) << 16) | ((cond & 0xF) << 12) | ((rn & 0x1F) << 5) | (nzcv & 0xF)
+
+
+def _ldrb_reg(rt: int, rn: int, rm: int) -> int:
+    return 0x38606800 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rt & 0x1F)
+
+
+def _b_uncond(pc: int, target: int) -> int:
+    return 0x14000000 | (((target - pc) >> 2) & 0x03FFFFFF)
 
 
 def _bcond(pc: int, target: int, cond: int) -> int:
@@ -337,6 +351,173 @@ class JumpTableLifterTests(unittest.TestCase):
         clob_words[6 + 5] = _movz64(8, 0)
         clob_text = struct.pack(f"<{len(clob_words)}I", *clob_words)
         self.assertNotIn(base + br_idx * 4, find_jumptable_targets(clob_text, base, bytes(rodata), ro_base))
+
+    def test_ccmp_imm_bounds_check_recovers_targets(self):
+        base = GUEST_TEXT_BASE
+        ro_base = base + 0x10000
+        tbl_off = 0x30
+
+        adr_anchor = base + 10 * 4
+        arms = [base + (10 + k) * 4 for k in range(4)]
+        default_pc = base + 14 * 4
+        words = [
+            _cmp_imm32(0, 0),                   # 0: cmp w0, #0
+            _ccmp_imm32(21, 3, 2, 1),           # 1: ccmp w21, #3, #2, ne
+            _bcond(base + 8, default_pc, 8),    # 2: b.hi default_pc
+            _mov_reg32(8, 21),                  # 3: mov w8, w21
+            _adrp(9, base + 16, ro_base),       # 4: adrp x9, ro_base
+            _add_imm64(9, 9, tbl_off),          # 5: add x9, x9, #tbl_off
+            _adr(10, base + 24, adr_anchor),    # 6: adr x10, adr_anchor
+            _ldrb_reg(11, 9, 8),                # 7: ldrb w11, [x9, x8]
+            _add_lsl(10, 10, 11, 2),            # 8: add x10, x10, x11, lsl #2
+            _br(10),                            # 9: br x10
+        ] + [_movz64(0, k + 1) for k in range(4)] + [_ret]
+
+        text = struct.pack(f"<{len(words)}I", *words)
+        rodata = bytearray(0x100)
+        rodata[tbl_off : tbl_off + 4] = bytes((arm - adr_anchor) // 4 for arm in arms)
+
+        jt = find_jumptable_targets(text, base, bytes(rodata), ro_base)
+        self.assertEqual(jt.get(base + 9 * 4), arms)
+
+    def test_movk_not_treated_as_flag_clobber_between_cmp_and_bcond(self):
+        # MOVK (bit 23 == 1) must not clobber flags, while ANDS imm (bit 23 == 0) must.
+        self.assertFalse(_sets_flags_or_branch(0x72A0801C))  # movk w28, #0x400, lsl #16
+        self.assertFalse(_sets_flags_or_branch(0xF2801234))  # movk x20, #0x91
+        self.assertTrue(_sets_flags_or_branch(0x72001C1F))   # tst w0, #0xff
+        self.assertTrue(_sets_flags_or_branch(0xF2400C1F))   # tst x0, #0xf
+
+        base = GUEST_TEXT_BASE
+        ro_base = base + 0x10000
+        tbl_off = 0x50
+        table_va = ro_base + tbl_off
+
+        arms = [base + (8 + k) * 4 for k in range(3)]
+        default_pc = base + 11 * 4
+        words = [
+            _cmp_imm32(8, 2),                   # 0: cmp w8, #2
+            0x72A0801C,                         # 1: movk w28, #0x400, lsl #16
+            _bcond(base + 8, default_pc, 8),    # 2: b.hi default_pc
+            _adrp(9, base + 12, ro_base),       # 3
+            _add_imm64(9, 9, tbl_off),          # 4
+            _ldrsw_insn(8, 9, 8, option=3),     # 5
+            _add_lsl(8, 8, 9, 0),               # 6
+            _br(8),                             # 7
+        ] + [_movz64(0, k + 1) for k in range(3)] + [_ret]
+
+        text = struct.pack(f"<{len(words)}I", *words)
+        rodata = bytearray(0x100)
+        struct.pack_into("<3i", rodata, tbl_off, *[a - table_va for a in arms])
+
+        jt = find_jumptable_targets(text, base, bytes(rodata), ro_base)
+        self.assertEqual(jt.get(base + 7 * 4), arms)
+
+    def test_clobbers_scalar_fp_stores_simd_loads_and_writeback(self):
+        # Scalar FP ops, non-writeback stores, and V=1 SIMD loads targeting reg 10 must not clobber X10.
+        non_clobber_x10 = (
+            0x1E2E100A,  # fmov s10, #1.0
+            0x1E21280A,  # fadd s10, s0, s1
+            0x1E21400A,  # fneg s10, s0
+            0x1F01080A,  # fmadd s10, s0, s1, s2
+            0x1E210C0A,  # fcsel s10, s0, s1, eq
+            0x1E202148,  # fcmp s10, #0.0
+            0x1E21040A,  # fccmp s0, s1, #10, eq
+            0x1E22000A,  # scvtf s10, w0
+            0x9E63000A,  # ucvtf d10, x0
+            0xF90007EA,  # str x10, [sp, #8]
+            0x3900082A,  # strb w10, [x1, #2]
+            0xF81F802A,  # stur x10, [x1, #-8]
+            0xA9012FEA,  # stp x10, x11, [sp, #16]
+            0xA8012C2A,  # stnp x10, x11, [x1, #16]
+            0xBD40042A,  # ldr s10, [x1, #4]
+            0x3CDF002A,  # ldur q10, [x1, #-16]
+            0x6D412C2A,  # ldp d10, d11, [x1, #16]
+            0x6C412C2A,  # ldnp d10, d11, [x1, #16]
+        )
+        for insn in non_clobber_x10:
+            self.assertFalse(_clobbers(insn, 10), f"0x{insn:08X} unexpectedly clobbered X10")
+        self.assertFalse(_clobbers(0x1E202008, 8))  # fcmp s0, #0.0 must not clobber X8
+
+        # Real GPR writes and pre/post-index Rn writebacks MUST still clobber.
+        self.assertTrue(_clobbers(0x1E26000A, 10))  # fmov w10, s0
+        self.assertTrue(_clobbers(0x1E38000A, 10))  # fcvtzs w10, s0
+        self.assertTrue(_clobbers(0xF940042A, 10))  # ldr x10, [x1, #8]
+        self.assertTrue(_clobbers(0xF8410D40, 10))  # ldr x0, [x10, #16]! (Rn writeback)
+        self.assertTrue(_clobbers(0xF8410D40, 0))   # ldr x0, [x10, #16]! (Rt write)
+        self.assertTrue(_clobbers(0xFC408540, 10))  # ldr d0, [x10], #8 (V=1 Rn writeback)
+        self.assertFalse(_clobbers(0xFC408540, 0))  # ldr d0, [x10], #8 (Dt != X0)
+        self.assertTrue(_clobbers(0xF81F0D40, 10))  # str x0, [x10, #-16]! (Rn writeback)
+        self.assertFalse(_clobbers(0xF81F0D40, 0))  # str x0, [x10, #-16]! (Rt not written)
+        self.assertTrue(_clobbers(0xA9BF0540, 10))  # stp x0, x1, [x10, #-16]! (Rn writeback)
+        self.assertFalse(_clobbers(0xA9BF0540, 0))  # stp x0, x1, [x10, #-16]! (Rt not written)
+
+        # End-to-end: hoisted X10 table base survives interleaved FP/store/SIMD ops.
+        base = GUEST_TEXT_BASE
+        ro_base = base + 0x10000
+        tbl_off = 0x40
+        table_va = ro_base + tbl_off
+        arms = [base + (11 + k) * 4 for k in range(3)]
+        default_pc = base + 14 * 4
+        words = [
+            _adrp(10, base, ro_base),           # 0: adrp x10, ro_base
+            _add_imm64(10, 10, tbl_off),        # 1: add x10, x10, #tbl_off
+            _cmp_imm32(8, 2),                   # 2: cmp w8, #2
+            _bcond(base + 12, default_pc, 8),   # 3: b.hi default_pc
+            0x1E21280A,                         # 4: fadd s10, s0, s1
+            0xF90007EA,                         # 5: str x10, [sp, #8]
+            0xBD40042A,                         # 6: ldr s10, [x1, #4]
+            0x1E202148,                         # 7: fcmp s10, #0.0
+            _ldrsw_insn(9, 10, 8, option=3),    # 8: ldrsw x9, [x10, x8, lsl #2]
+            _add_lsl(9, 9, 10, 0),              # 9: add x9, x9, x10
+            _br(9),                             # 10: br x9
+        ] + [_movz64(0, k + 1) for k in range(3)] + [_ret]
+        text = struct.pack(f"<{len(words)}I", *words)
+        rodata = bytearray(0x100)
+        struct.pack_into("<3i", rodata, tbl_off, *[a - table_va for a in arms])
+
+        jt = find_jumptable_targets(text, base, bytes(rodata), ro_base)
+        self.assertEqual(jt.get(base + 10 * 4), arms)
+
+    def test_cold_block_after_ret_merges_into_preceding_function(self):
+        base = GUEST_TEXT_BASE
+        join_pc = base + 1 * 4
+        cold1_pc = base + 3 * 4
+        cold1_interior = base + 4 * 4
+        cold2_pc = base + 6 * 4
+        fn2_pc = base + 9 * 4
+
+        # fn0: [0..3), cold1: [3..6) -> join_pc, cold2: [6..9) -> cold1_interior, fn2: [9..11) (in extra_starts)
+        words = [
+            _movz64(1, 1),                      # 0: fn0 entry
+            _movz64(0, 42),                     # 1: join_pc (interior target)
+            _ret,                               # 2: RET splits initial fn_ranges
+            _movz64(1, 2),                      # 3: cold1_pc (not in starts)
+            _movz64(0, 99),                     # 4: cold1_interior
+            _b_uncond(cold1_pc + 8, join_pc),   # 5: b join_pc
+            _movz64(1, 3),                      # 6: cold2_pc (not in starts)
+            _movz64(0, 77),                     # 7
+            _b_uncond(cold2_pc + 8, cold1_interior),  # 8: b cold1_interior (cascading merge)
+            _movz64(0, 5),                      # 9: fn2_pc (explicit start boundary)
+            _ret,                               # 10
+        ]
+        text = struct.pack(f"<{len(words)}I", *words)
+        prog = lift_arm64_text_to_c(text, base_pc=base, extra_starts=[fn2_pc])
+
+        self.assertEqual(len(prog.pc_map_entries), 2)
+        self.assertEqual(len(prog.c_functions[:-3]), 2)
+        fn0_c = prog.c_functions[0]
+        self.assertNotIn("out-of-range", "\n".join(prog.c_functions))
+        self.assertIn(f"L_{join_pc:010X}: ;", fn0_c)
+        self.assertIn(f"goto L_{join_pc:010X};", fn0_c)
+        self.assertIn(f"L_{cold1_interior:010X}: ;", fn0_c)
+        self.assertIn(f"goto L_{cold1_interior:010X};", fn0_c)
+        self.assertIn(f"recomp_fn_{fn2_pc:010X}(const RecompHostAPI_v1", prog.c_functions[1])
+
+        # A real `starts` boundary at cold1_pc must never merge into fn0 (cold2 merges into cold1).
+        prog_split = lift_arm64_text_to_c(text, base_pc=base, extra_starts=[cold1_pc, fn2_pc])
+        self.assertEqual(len(prog_split.pc_map_entries), 3)
+        self.assertEqual(len(prog_split.c_functions[:-3]), 3)
+        self.assertIn(f"recomp_fn_{cold1_pc:010X}(const RecompHostAPI_v1", prog_split.c_functions[1])
 
 
 if __name__ == "__main__":
