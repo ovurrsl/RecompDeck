@@ -544,9 +544,248 @@ struct EdenVkMaxwellGpu {
     uint32_t last_vs_spirv_words = 0;
     uint32_t last_fs_spirv_words = 0;
     uint64_t draw_count = 0;
+
+    struct GpuTraceStats {
+        uint64_t submit_pb_calls = 0;
+        uint64_t submit_gpfifo_calls = 0;
+        uint64_t gpfifo_entries_total = 0;
+        uint64_t gpfifo_copy_fail = 0;
+        uint64_t pb_words_total = 0;
+        uint64_t subch_bind_count = 0;
+        uint64_t mme_instr_uploads = 0;
+        uint64_t mme_calls = 0;
+        uint64_t mme_emitted_methods = 0;
+        uint64_t maxwell3d_methods = 0;
+        uint64_t dma_launches = 0;
+        uint64_t fermi2d_blits = 0;
+        uint64_t fermi2d_gpu_hits = 0;
+        uint64_t fermi2d_cpu_fallbacks = 0;
+        uint64_t i2m_writes = 0;
+        uint64_t compute_dispatches = 0;
+
+        uint64_t rt0_sets = 0;
+        uint64_t clear_calls = 0;
+        uint64_t draw_end_calls = 0;
+        uint64_t draw_idx_calls = 0;
+        uint64_t shader_stage_sets = 0;
+        uint64_t rp_calls = 0;
+        uint64_t rp_skip_zero_dim = 0;
+        uint64_t rp_skip_ensure_rt = 0;
+        uint64_t rp_skip_inst0 = 0;
+        uint64_t rp_skip_no_vs = 0;
+        uint64_t rp_skip_ib_zero = 0;
+        uint64_t rp_skip_ib_fmt = 0;
+        uint64_t rp_skip_ib_copy = 0;
+        uint64_t rp_skip_vb_zero = 0;
+        uint64_t rp_skip_vb_copy = 0;
+        uint64_t rp_skip_pipe_null = 0;
+        uint64_t rp_skip_tex = 0;
+        uint64_t rp_skip_nop = 0;
+        uint64_t rp_exec_clear_only = 0;
+        uint64_t rp_exec_draw = 0;
+        uint64_t rp_submit_err = 0;
+        uint64_t pipe_compile_ok = 0;
+        uint64_t pipe_compile_fail = 0;
+
+        uint64_t present_calls = 0;
+        uint64_t present_rt_va_hit = 0;
+        uint64_t present_active_rt_hit = 0;
+        uint64_t present_sw_upload = 0;
+        uint64_t present_fallback_active = 0;
+        uint64_t present_noop = 0;
+        uint64_t blit_ok = 0;
+        uint64_t blit_err = 0;
+        uint64_t sw_upload_nonzero_bytes = 0;
+
+        uint32_t first_mme_macros[16]{};
+        uint32_t mme_unique_cnt = 0;
+        uint64_t last_present_buf_va = 0;
+        uint64_t last_rt0_addr = 0;
+        uint32_t last_rt0_w = 0;
+        uint32_t last_rt0_h = 0;
+        uint32_t last_rt0_fmt = 0;
+        float last_clear_rgba[4]{};
+        uint64_t last_vs_va = 0;
+        uint64_t last_fs_va = 0;
+
+        uint32_t logged_gpfifo_entries = 0;
+        uint32_t logged_set_object = 0;
+        uint32_t logged_mme_calls = 0;
+        uint32_t logged_fermi2d_blits = 0;
+        uint32_t logged_rp_pipe_null = 0;
+        uint32_t logged_rp_no_vs = 0;
+        uint32_t logged_rp_zero_dim = 0;
+        uint32_t logged_rp_exec_draw = 0;
+        uint32_t logged_pipe_fail = 0;
+        uint32_t logged_presents = 0;
+    } trace{};
 };
 
 namespace {
+
+bool GpuTraceEnabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char *v = std::getenv("RECOMPDECK_GPU_TRACE");
+        return (v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0);
+    }();
+    return enabled;
+}
+
+uint32_t ComputeStagesMask(const EdenVkMaxwellGpu *gpu) noexcept {
+    uint32_t mask = 0u;
+    for (size_t i = 0; i < gpu->stages.size(); i++) {
+        if (gpu->stages[i].enabled) {
+            mask |= (1u << (gpu->stages[i].type & 0x1Fu));
+        }
+    }
+    return mask;
+}
+
+void ResolveTraceStageVas(const EdenVkMaxwellGpu *gpu, uint64_t &vs_va, uint64_t &fs_va) noexcept {
+    vs_va = 0ULL;
+    fs_va = 0ULL;
+    for (const auto &st : gpu->stages) {
+        if (!st.enabled || gpu->shader_region > UINT64_MAX - st.offset) {
+            continue;
+        }
+        if (st.type == 1u) {
+            vs_va = gpu->shader_region + st.offset;
+        } else if (st.type == 5u) {
+            fs_va = gpu->shader_region + st.offset;
+        }
+    }
+}
+
+void LogRenderPassDetail(
+    const EdenVkMaxwellGpu *gpu,
+    const char *tag,
+    uint32_t nth,
+    uint32_t target_w,
+    uint32_t target_h,
+    uint64_t vs_va,
+    uint64_t fs_va
+) {
+    const uint32_t stages_mask = ComputeStagesMask(gpu);
+    std::fprintf(
+        stderr,
+        "[GPU_TRACE] rp_%s#%u rt=0x%llx dim=%ux%u vs=0x%llx fs=0x%llx stages=0x%x "
+        "clear=(%.2f,%.2f,%.2f,%.2f) topo=%u vcnt=%u icnt=%u inst=%u\n",
+        tag,
+        nth,
+        static_cast<unsigned long long>(gpu->rt_addr),
+        target_w,
+        target_h,
+        static_cast<unsigned long long>(vs_va),
+        static_cast<unsigned long long>(fs_va),
+        stages_mask,
+        static_cast<double>(gpu->clear_color[0]),
+        static_cast<double>(gpu->clear_color[1]),
+        static_cast<double>(gpu->clear_color[2]),
+        static_cast<double>(gpu->clear_color[3]),
+        gpu->draw_topology,
+        gpu->vertex_count,
+        gpu->index_count,
+        gpu->instance_count
+    );
+}
+
+void PrintGpuTraceSummary(const EdenVkMaxwellGpu *gpu, const char *reason) {
+    const auto &t = gpu->trace;
+    char macro_list[160] = "none";
+    if (t.mme_unique_cnt > 0u) {
+        size_t pos = 0u;
+        const uint32_t cnt = std::min<uint32_t>(t.mme_unique_cnt, 16u);
+        for (uint32_t i = 0u; i < cnt && pos + 2u < sizeof(macro_list); i++) {
+            const size_t rem = sizeof(macro_list) - pos;
+            const int n = std::snprintf(
+                macro_list + pos,
+                rem,
+                "%s0x%x",
+                (i == 0u) ? "" : ",",
+                t.first_mme_macros[i]
+            );
+            if (n <= 0 || static_cast<size_t>(n) >= rem) {
+                break;
+            }
+            pos += static_cast<size_t>(n);
+        }
+    }
+    std::fprintf(
+        stderr,
+        "[GPU_TRACE] sum(%s) pb=%llu gp=%llu ent=%llu gp_fail=%llu words=%llu subch=%llu "
+        "mme_up=%llu mme=%llu emit=%llu uniq=%u[%s] m3d=%llu dma=%llu f2d=%llu(gpu=%llu,cpu=%llu) "
+        "i2m=%llu comp=%llu\n",
+        reason ? reason : "trace",
+        static_cast<unsigned long long>(t.submit_pb_calls),
+        static_cast<unsigned long long>(t.submit_gpfifo_calls),
+        static_cast<unsigned long long>(t.gpfifo_entries_total),
+        static_cast<unsigned long long>(t.gpfifo_copy_fail),
+        static_cast<unsigned long long>(t.pb_words_total),
+        static_cast<unsigned long long>(t.subch_bind_count),
+        static_cast<unsigned long long>(t.mme_instr_uploads),
+        static_cast<unsigned long long>(t.mme_calls),
+        static_cast<unsigned long long>(t.mme_emitted_methods),
+        t.mme_unique_cnt,
+        macro_list,
+        static_cast<unsigned long long>(t.maxwell3d_methods),
+        static_cast<unsigned long long>(t.dma_launches),
+        static_cast<unsigned long long>(t.fermi2d_blits),
+        static_cast<unsigned long long>(t.fermi2d_gpu_hits),
+        static_cast<unsigned long long>(t.fermi2d_cpu_fallbacks),
+        static_cast<unsigned long long>(t.i2m_writes),
+        static_cast<unsigned long long>(t.compute_dispatches)
+    );
+    std::fprintf(
+        stderr,
+        "[GPU_TRACE] rp=%llu(draw=%llu,clr=%llu,err=%llu) skip(z=%llu,rt=%llu,i0=%llu,vs=%llu,"
+        "ib=%llu/%llu/%llu,vb=%llu/%llu,pipe=%llu,tex=%llu,nop=%llu) p=%llu/%llu "
+        "rt0=%llu clr=%llu de=%llu di=%llu stg=%llu pres=%llu(va=%llu,act=%llu,sw=%llu,fb=%llu,nop=%llu) "
+        "blit=%llu/%llu sw_nz=%llu last(rt0=0x%llx %ux%u/0x%x vs=0x%llx fs=0x%llx p=0x%llx clr=%.2f,%.2f,%.2f,%.2f)\n",
+        static_cast<unsigned long long>(t.rp_calls),
+        static_cast<unsigned long long>(t.rp_exec_draw),
+        static_cast<unsigned long long>(t.rp_exec_clear_only),
+        static_cast<unsigned long long>(t.rp_submit_err),
+        static_cast<unsigned long long>(t.rp_skip_zero_dim),
+        static_cast<unsigned long long>(t.rp_skip_ensure_rt),
+        static_cast<unsigned long long>(t.rp_skip_inst0),
+        static_cast<unsigned long long>(t.rp_skip_no_vs),
+        static_cast<unsigned long long>(t.rp_skip_ib_zero),
+        static_cast<unsigned long long>(t.rp_skip_ib_fmt),
+        static_cast<unsigned long long>(t.rp_skip_ib_copy),
+        static_cast<unsigned long long>(t.rp_skip_vb_zero),
+        static_cast<unsigned long long>(t.rp_skip_vb_copy),
+        static_cast<unsigned long long>(t.rp_skip_pipe_null),
+        static_cast<unsigned long long>(t.rp_skip_tex),
+        static_cast<unsigned long long>(t.rp_skip_nop),
+        static_cast<unsigned long long>(t.pipe_compile_ok),
+        static_cast<unsigned long long>(t.pipe_compile_fail),
+        static_cast<unsigned long long>(t.rt0_sets),
+        static_cast<unsigned long long>(t.clear_calls),
+        static_cast<unsigned long long>(t.draw_end_calls),
+        static_cast<unsigned long long>(t.draw_idx_calls),
+        static_cast<unsigned long long>(t.shader_stage_sets),
+        static_cast<unsigned long long>(t.present_calls),
+        static_cast<unsigned long long>(t.present_rt_va_hit),
+        static_cast<unsigned long long>(t.present_active_rt_hit),
+        static_cast<unsigned long long>(t.present_sw_upload),
+        static_cast<unsigned long long>(t.present_fallback_active),
+        static_cast<unsigned long long>(t.present_noop),
+        static_cast<unsigned long long>(t.blit_ok),
+        static_cast<unsigned long long>(t.blit_err),
+        static_cast<unsigned long long>(t.sw_upload_nonzero_bytes),
+        static_cast<unsigned long long>(t.last_rt0_addr),
+        t.last_rt0_w,
+        t.last_rt0_h,
+        t.last_rt0_fmt,
+        static_cast<unsigned long long>(t.last_vs_va),
+        static_cast<unsigned long long>(t.last_fs_va),
+        static_cast<unsigned long long>(t.last_present_buf_va),
+        static_cast<double>(t.last_clear_rgba[0]),
+        static_cast<double>(t.last_clear_rgba[1]),
+        static_cast<double>(t.last_clear_rgba[2]),
+        static_cast<double>(t.last_clear_rgba[3])
+    );
+}
 
 bool RangeOk(const EdenVkMaxwellGpu *gpu, uint64_t addr, uint64_t len) {
     if (!gpu || !gpu->guest_base || len == 0) {
@@ -2489,6 +2728,26 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
     VkPrimitiveTopology topology,
     uint32_t mrt_count
 ) {
+    auto fail_pipe = [&](const char *reason, int32_t detail, bool already_printed) -> const CachedPipeline * {
+        if (GpuTraceEnabled()) {
+            gpu->trace.pipe_compile_fail++;
+            if (!already_printed && gpu->trace.logged_pipe_fail < 3u) {
+                gpu->trace.logged_pipe_fail++;
+                std::fprintf(
+                    stderr,
+                    "[GPU_TRACE] pipe_fail#%u reason=%s detail=%d vs=0x%llx fs=0x%llx mrt=%u\n",
+                    gpu->trace.logged_pipe_fail,
+                    reason,
+                    detail,
+                    static_cast<unsigned long long>(vs_va),
+                    static_cast<unsigned long long>(fs_va),
+                    mrt_count
+                );
+            }
+        }
+        return nullptr;
+    };
+
     const bool has_fs = (fs_va != 0u);
     const uint64_t vs_avail = ClampAvailableGpuBytes(gpu, vs_va, kMaxShaderScanBytes);
     const uint64_t fs_avail = has_fs ? ClampAvailableGpuBytes(gpu, fs_va, kMaxShaderScanBytes) : 0ULL;
@@ -2497,18 +2756,18 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
         std::fprintf(stderr, "[edenvk] unmapped shader VA vs=0x%llx fs=0x%llx\n",
                      static_cast<unsigned long long>(vs_va),
                      static_cast<unsigned long long>(fs_va));
-        return nullptr;
+        return fail_pipe("unmapped_shader_va", 0, true);
     }
 
     std::vector<uint8_t> vs_raw(static_cast<size_t>(vs_avail), 0u);
     if (!CopyFromGpuVa(gpu, vs_va, vs_raw.data(), vs_avail)) {
-        return nullptr;
+        return fail_pipe("CopyFromGpuVa(vs)", static_cast<int32_t>(vs_avail), false);
     }
     std::vector<uint8_t> fs_raw;
     if (has_fs) {
         fs_raw.resize(static_cast<size_t>(fs_avail), 0u);
         if (!CopyFromGpuVa(gpu, fs_va, fs_raw.data(), fs_avail)) {
-            return nullptr;
+            return fail_pipe("CopyFromGpuVa(fs)", static_cast<int32_t>(fs_avail), false);
         }
     }
 
@@ -2629,11 +2888,11 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
         }
     } catch (const std::exception &ex) {
         std::fprintf(stderr, "[edenvk] Maxwell graphics shader recompile failed: %s\n", ex.what());
-        return nullptr;
+        return fail_pipe("TranslateOrEmitSPIRV_exception", -1, true);
     }
 
     if (vs_spirv.empty() || fs_spirv.empty() || ubo_slots.size() > kMaxUboSlots) {
-        return nullptr;
+        return fail_pipe("EmitSPIRV_empty_or_ubo_overflow", static_cast<int32_t>(ubo_slots.size()), false);
     }
 
     VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
@@ -2660,18 +2919,18 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
     vsm_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     vsm_ci.codeSize = vs_spirv.size() * sizeof(uint32_t);
     vsm_ci.pCode = vs_spirv.data();
-    if (vkCreateShaderModule(dev, &vsm_ci, nullptr, &cached.vs_module) != VK_SUCCESS) {
+    if (const VkResult vr = vkCreateShaderModule(dev, &vsm_ci, nullptr, &cached.vs_module); vr != VK_SUCCESS) {
         cleanup_cached();
-        return nullptr;
+        return fail_pipe("vkCreateShaderModule(vs)", static_cast<int32_t>(vr), false);
     }
 
     VkShaderModuleCreateInfo fsm_ci{};
     fsm_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     fsm_ci.codeSize = fs_spirv.size() * sizeof(uint32_t);
     fsm_ci.pCode = fs_spirv.data();
-    if (vkCreateShaderModule(dev, &fsm_ci, nullptr, &cached.fs_module) != VK_SUCCESS) {
+    if (const VkResult vr = vkCreateShaderModule(dev, &fsm_ci, nullptr, &cached.fs_module); vr != VK_SUCCESS) {
         cleanup_cached();
-        return nullptr;
+        return fail_pipe("vkCreateShaderModule(fs)", static_cast<int32_t>(vr), false);
     }
 
     const bool has_descriptors = !cached.ubo_slots.empty() || !cached.ssbo_slots.empty() ||
@@ -2701,9 +2960,9 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
         dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         dsl_ci.bindingCount = static_cast<uint32_t>(layout_bindings.size());
         dsl_ci.pBindings = layout_bindings.data();
-        if (vkCreateDescriptorSetLayout(dev, &dsl_ci, nullptr, &cached.dsl) != VK_SUCCESS) {
+        if (const VkResult vr = vkCreateDescriptorSetLayout(dev, &dsl_ci, nullptr, &cached.dsl); vr != VK_SUCCESS) {
             cleanup_cached();
-            return nullptr;
+            return fail_pipe("vkCreateDescriptorSetLayout", static_cast<int32_t>(vr), false);
         }
     }
 
@@ -2711,9 +2970,9 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
     pl_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pl_ci.setLayoutCount = cached.dsl ? 1u : 0u;
     pl_ci.pSetLayouts = cached.dsl ? &cached.dsl : nullptr;
-    if (vkCreatePipelineLayout(dev, &pl_ci, nullptr, &cached.layout) != VK_SUCCESS) {
+    if (const VkResult vr = vkCreatePipelineLayout(dev, &pl_ci, nullptr, &cached.layout); vr != VK_SUCCESS) {
         cleanup_cached();
-        return nullptr;
+        return fail_pipe("vkCreatePipelineLayout", static_cast<int32_t>(vr), false);
     }
 
     VkPipelineShaderStageCreateInfo stages_ci[2]{};
@@ -2868,7 +3127,7 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
 
     if (!EnsureMrtRenderPasses(gpu, mrt_count)) {
         cleanup_cached();
-        return nullptr;
+        return fail_pipe("EnsureMrtRenderPasses", static_cast<int32_t>(mrt_count), false);
     }
 
     VkGraphicsPipelineCreateInfo gp_ci{};
@@ -2887,16 +3146,20 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
     gp_ci.renderPass = gpu->mrt_render_passes_clear[mrt_count - 1u];
     gp_ci.subpass = 0u;
 
-    if (vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1u, &gp_ci, nullptr, &cached.pipeline) != VK_SUCCESS) {
+    if (const VkResult vr = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1u, &gp_ci, nullptr, &cached.pipeline);
+        vr != VK_SUCCESS) {
         cleanup_cached();
-        return nullptr;
+        return fail_pipe("vkCreateGraphicsPipelines", static_cast<int32_t>(vr), false);
     }
 
     if (!AllocatePipelineDescriptorSet(gpu, cached)) {
         cleanup_cached();
-        return nullptr;
+        return fail_pipe("AllocatePipelineDescriptorSet", 0, false);
     }
 
+    if (GpuTraceEnabled()) {
+        gpu->trace.pipe_compile_ok++;
+    }
     auto [inserted, _] = gpu->pipeline_cache.emplace(key, std::move(cached));
     gpu->last_vs_spirv_words = inserted->second.vs_words;
     gpu->last_fs_spirv_words = inserted->second.fs_words;
@@ -2927,6 +3190,9 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     if (!gpu) {
         return -1;
     }
+    if (GpuTraceEnabled()) {
+        gpu->trace.rp_calls++;
+    }
     const uint32_t mrt_count = ComputeActiveMrtCount(gpu);
     uint32_t target_w = gpu->rt_width;
     uint32_t target_h = gpu->rt_height;
@@ -2939,10 +3205,23 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
             target_w = 1280u;
             target_h = 720u;
         } else {
+            if (GpuTraceEnabled()) {
+                gpu->trace.rp_skip_zero_dim++;
+                if (gpu->trace.logged_rp_zero_dim < 3u) {
+                    gpu->trace.logged_rp_zero_dim++;
+                    uint64_t z_vs = 0ULL, z_fs = 0ULL;
+                    ResolveTraceStageVas(gpu, z_vs, z_fs);
+                    LogRenderPassDetail(gpu, "zero_dim", gpu->trace.logged_rp_zero_dim,
+                                        target_w, target_h, z_vs, z_fs);
+                }
+            }
             return 0;
         }
     }
     if (!EnsureRenderTarget(gpu, target_w, target_h, mrt_count)) {
+        if (GpuTraceEnabled()) {
+            gpu->trace.rp_skip_ensure_rt++;
+        }
         return 0;
     }
 
@@ -2954,15 +3233,20 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     std::array<VkBuffer, kMaxVertexStreams> bound_vbs{};
     std::array<VkDeviceSize, kMaxVertexStreams> bound_vb_offsets{};
     uint32_t num_bound_vbs = 0;
+    uint64_t vs_va = 0, fs_va = 0;
+    bool draw_skip_recorded = false;
     bool do_draw = with_draw;
 
     if (do_draw) {
         do {
             if (gpu->instance_count == 0u) {
+                if (GpuTraceEnabled()) {
+                    gpu->trace.rp_skip_inst0++;
+                }
+                draw_skip_recorded = true;
                 do_draw = false;
                 break;
             }
-            uint64_t vs_va = 0, fs_va = 0;
             bool has_vs = false, has_fs = false;
             for (const auto &st : gpu->stages) {
                 if (!st.enabled) continue;
@@ -2978,17 +3262,34 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     has_fs = true;
                 }
             }
-            if (!has_vs) {
-                do_draw = false;
-                break;
-            }
             if (!has_fs) {
                 fs_va = 0u; /* Depth-only pass */
+            }
+            if (GpuTraceEnabled()) {
+                gpu->trace.last_vs_va = has_vs ? vs_va : 0ULL;
+                gpu->trace.last_fs_va = fs_va;
+            }
+            if (!has_vs) {
+                if (GpuTraceEnabled()) {
+                    gpu->trace.rp_skip_no_vs++;
+                    if (gpu->trace.logged_rp_no_vs < 3u) {
+                        gpu->trace.logged_rp_no_vs++;
+                        LogRenderPassDetail(gpu, "no_vs", gpu->trace.logged_rp_no_vs,
+                                            target_w, target_h, 0ULL, fs_va);
+                    }
+                }
+                draw_skip_recorded = true;
+                do_draw = false;
+                break;
             }
 
             uint64_t max_vert_needed = 0;
             if (indexed) {
                 if (gpu->index_count == 0u) {
+                    if (GpuTraceEnabled()) {
+                        gpu->trace.rp_skip_ib_zero++;
+                    }
+                    draw_skip_recorded = true;
                     do_draw = false;
                     break;
                 }
@@ -3000,6 +3301,10 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     vk_index_type = VK_INDEX_TYPE_UINT32;
                     elem_sz = 4u;
                 } else {
+                    if (GpuTraceEnabled()) {
+                        gpu->trace.rp_skip_ib_fmt++;
+                    }
+                    draw_skip_recorded = true;
                     do_draw = false;
                     break;
                 }
@@ -3010,6 +3315,10 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     !EnsureHostVisibleBuffer(gpu, gpu->ib_buf, gpu->ib_alloc, gpu->ib_info, gpu->ib_cap,
                                              VK_BUFFER_USAGE_INDEX_BUFFER_BIT, ib_bytes) ||
                     !CopyFromGpuVa(gpu, gpu->index_addr, gpu->ib_info.pMappedData, ib_bytes)) {
+                    if (GpuTraceEnabled()) {
+                        gpu->trace.rp_skip_ib_copy++;
+                    }
+                    draw_skip_recorded = true;
                     do_draw = false;
                     break;
                 }
@@ -3033,6 +3342,10 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 max_vert_needed = static_cast<uint64_t>(std::max<int64_t>(0, biased)) + 1ULL;
             } else {
                 if (gpu->vertex_count == 0u) {
+                    if (GpuTraceEnabled()) {
+                        gpu->trace.rp_skip_vb_zero++;
+                    }
+                    draw_skip_recorded = true;
                     do_draw = false;
                     break;
                 }
@@ -3073,6 +3386,10 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 active_streams = s + 1u;
             }
             if (!vb_ok) {
+                if (GpuTraceEnabled()) {
+                    gpu->trace.rp_skip_vb_copy++;
+                }
+                draw_skip_recorded = true;
                 do_draw = false;
                 break;
             }
@@ -3080,6 +3397,10 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
             if (active_streams > 0u) {
                 if (!EnsureHostVisibleBuffer(gpu, gpu->vb_buf, gpu->vb_alloc, gpu->vb_info, gpu->vb_cap,
                                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, total_vb_bytes)) {
+                    if (GpuTraceEnabled()) {
+                        gpu->trace.rp_skip_vb_copy++;
+                    }
+                    draw_skip_recorded = true;
                     do_draw = false;
                     break;
                 }
@@ -3094,6 +3415,10 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     bound_vb_offsets[s] = stream_offsets[s];
                 }
                 if (!vb_ok) {
+                    if (GpuTraceEnabled()) {
+                        gpu->trace.rp_skip_vb_copy++;
+                    }
+                    draw_skip_recorded = true;
                     do_draw = false;
                     break;
                 }
@@ -3111,6 +3436,15 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 gpu, vs_va, fs_va, MapMaxwellTopology(gpu->draw_topology), mrt_count
             );
             if (!pipe) {
+                if (GpuTraceEnabled()) {
+                    gpu->trace.rp_skip_pipe_null++;
+                    if (gpu->trace.logged_rp_pipe_null < 3u) {
+                        gpu->trace.logged_rp_pipe_null++;
+                        LogRenderPassDetail(gpu, "pipe_null", gpu->trace.logged_rp_pipe_null,
+                                            target_w, target_h, vs_va, fs_va);
+                    }
+                }
+                draw_skip_recorded = true;
                 do_draw = false;
                 break;
             }
@@ -3243,6 +3577,10 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     writes.push_back(w);
                 }
                 if (!tex_ok) {
+                    if (GpuTraceEnabled()) {
+                        gpu->trace.rp_skip_tex++;
+                    }
+                    draw_skip_recorded = true;
                     do_draw = false;
                     break;
                 }
@@ -3270,6 +3608,9 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     }
 
     if (!do_draw && !gpu->clear_color_pending && !gpu->clear_depth_pending) {
+        if (!draw_skip_recorded && GpuTraceEnabled()) {
+            gpu->trace.rp_skip_nop++;
+        }
         return 0;
     }
 
@@ -3284,6 +3625,9 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
 
     if (vkResetFences(dev, 1u, &gpu->fence) != VK_SUCCESS ||
         vkResetCommandPool(dev, gpu->cmd_pool, 0u) != VK_SUCCESS) {
+        if (GpuTraceEnabled()) {
+            gpu->trace.rp_submit_err++;
+        }
         return -1;
     }
 
@@ -3291,6 +3635,9 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkBeginCommandBuffer(gpu->cmd_buf, &cbi) != VK_SUCCESS) {
+        if (GpuTraceEnabled()) {
+            gpu->trace.rp_submit_err++;
+        }
         return -1;
     }
 
@@ -3398,6 +3745,9 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     vkCmdEndRenderPass(gpu->cmd_buf);
 
     if (vkEndCommandBuffer(gpu->cmd_buf) != VK_SUCCESS) {
+        if (GpuTraceEnabled()) {
+            gpu->trace.rp_submit_err++;
+        }
         return -1;
     }
 
@@ -3407,6 +3757,9 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     si.pCommandBuffers = &gpu->cmd_buf;
     if (vkQueueSubmit(queue, 1u, &si, gpu->fence) != VK_SUCCESS ||
         vkWaitForFences(dev, 1u, &gpu->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        if (GpuTraceEnabled()) {
+            gpu->trace.rp_submit_err++;
+        }
         return -1;
     }
 
@@ -3423,6 +3776,16 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     }
     if (do_draw) {
         gpu->draw_count++;
+        if (GpuTraceEnabled()) {
+            gpu->trace.rp_exec_draw++;
+            if (gpu->trace.logged_rp_exec_draw < 3u) {
+                gpu->trace.logged_rp_exec_draw++;
+                LogRenderPassDetail(gpu, "exec_draw", gpu->trace.logged_rp_exec_draw,
+                                    target_w, target_h, vs_va, fs_va);
+            }
+        }
+    } else if (GpuTraceEnabled()) {
+        gpu->trace.rp_exec_clear_only++;
     }
     return 0;
 }
@@ -3493,6 +3856,9 @@ int ReadbackRenderTargetToGuest(EdenVkMaxwellGpu *gpu) {
 }
 
 int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
+    if (GpuTraceEnabled()) {
+        gpu->trace.maxwell3d_methods++;
+    }
     if (method < gpu->mme_shadow_regs.size()) {
         gpu->mme_shadow_regs[method] = value;
     }
@@ -3520,6 +3886,13 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
                 gpu->rt_width = rt.width;
                 gpu->rt_height = rt.height;
                 gpu->rt_format = rt.format;
+                if (GpuTraceEnabled()) {
+                    gpu->trace.rt0_sets++;
+                    gpu->trace.last_rt0_addr = rt.addr;
+                    gpu->trace.last_rt0_w = rt.width;
+                    gpu->trace.last_rt0_h = rt.height;
+                    gpu->trace.last_rt0_fmt = rt.format;
+                }
             }
         }
         return 0;
@@ -3646,6 +4019,9 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
                 gpu->stages[slot].type = (value >> 4) & 0xFu;
             } else {
                 gpu->stages[slot].offset = value;
+            }
+            if (GpuTraceEnabled()) {
+                gpu->trace.shader_stage_sets++;
             }
         }
         return 0;
@@ -3794,6 +4170,9 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         gpu->shader_region = (gpu->shader_region & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value);
         return 0;
     case 0x0585u: /* vertex_end_gl (draw.end) */
+        if (GpuTraceEnabled()) {
+            gpu->trace.draw_end_calls++;
+        }
         if (gpu->draw_begin_active && !gpu->draw_indexed_in_begin) {
             gpu->draw_begin_active = false;
             return ExecuteRenderPass(gpu, true, false);
@@ -3825,6 +4204,9 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         gpu->index_first = value;
         return 0;
     case 0x05F8u:
+        if (GpuTraceEnabled()) {
+            gpu->trace.draw_idx_calls++;
+        }
         gpu->index_count = value;
         gpu->draw_indexed_in_begin = true;
         return ExecuteRenderPass(gpu, true, true);
@@ -3841,6 +4223,12 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         if (value & 0x3Cu) gpu->clear_color_pending = true;
         if (value & 0x01u) gpu->clear_depth_pending = true;
         gpu->clear_rt_index = (value >> 6) & 0xFu;
+        if (GpuTraceEnabled()) {
+            gpu->trace.clear_calls++;
+            for (size_t ci = 0u; ci < 4u; ci++) {
+                gpu->trace.last_clear_rgba[ci] = gpu->clear_color[ci];
+            }
+        }
         return 0;
     case 0x06C0u:
         gpu->query_addr = (gpu->query_addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32);
@@ -3949,6 +4337,22 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
         return 0;
     }
 
+    const uint32_t start_pc = pc;
+    uint32_t emitted_here = 0u;
+    if (GpuTraceEnabled()) {
+        gpu->trace.mme_calls++;
+        bool seen = false;
+        for (uint32_t ui = 0u; ui < gpu->trace.mme_unique_cnt && ui < 16u; ui++) {
+            if (gpu->trace.first_mme_macros[ui] == macro_id) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen && gpu->trace.mme_unique_cnt < 16u) {
+            gpu->trace.first_mme_macros[gpu->trace.mme_unique_cnt++] = macro_id;
+        }
+    }
+
     std::array<uint32_t, 8> regs{};
     regs[1] = args[0];
     size_t arg_idx = 1u;
@@ -3970,7 +4374,28 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
     auto send_method = [&](uint32_t val) -> int {
         const uint32_t m = mme_method;
         mme_method = (mme_method + mme_inc) & 0xFFFu;
+        if (GpuTraceEnabled()) {
+            gpu->trace.mme_emitted_methods++;
+            emitted_here++;
+        }
         return ApplyMaxwellMethod(gpu, m, val);
+    };
+
+    auto finish_mme = [&](int rc) -> int {
+        if (GpuTraceEnabled() && gpu->trace.logged_mme_calls < 5u) {
+            gpu->trace.logged_mme_calls++;
+            std::fprintf(
+                stderr,
+                "[GPU_TRACE] mme#%u macro=0x%x start_pc=%u args=%zu emitted=%u rc=%d\n",
+                gpu->trace.logged_mme_calls,
+                macro_id,
+                start_pc,
+                args.size(),
+                emitted_here,
+                rc
+            );
+        }
+        return rc;
     };
 
     uint32_t next_pc = pc + 1u;
@@ -4080,12 +4505,12 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
             case 3u: { /* FetchAndSend */
                 const uint32_t f = fetch_arg();
                 if (dst != 0u) regs[dst] = f;
-                if (send_method(result) != 0) return -1;
+                if (send_method(result) != 0) return finish_mme(-1);
                 break;
             }
             case 4u: /* MoveAndSend */
                 if (dst != 0u) regs[dst] = result;
-                if (send_method(result) != 0) return -1;
+                if (send_method(result) != 0) return finish_mme(-1);
                 break;
             case 5u: { /* FetchAndSetMethod */
                 const uint32_t f = fetch_arg();
@@ -4096,13 +4521,13 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
             case 6u: { /* MoveAndSetMethodFetchAndSend */
                 if (dst != 0u) regs[dst] = result;
                 set_method(result);
-                if (send_method(fetch_arg()) != 0) return -1;
+                if (send_method(fetch_arg()) != 0) return finish_mme(-1);
                 break;
             }
             case 7u: /* MoveAndSetMethodSend */
                 if (dst != 0u) regs[dst] = result;
                 set_method(result);
-                if (send_method((result >> 12) & 0x3Fu) != 0) return -1;
+                if (send_method((result >> 12) & 0x3Fu) != 0) return finish_mme(-1);
                 break;
             default:
                 break;
@@ -4118,7 +4543,7 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
         pc = cur_next_pc;
         next_pc = take_branch ? branch_target : (pc + 1u);
     }
-    return 0;
+    return finish_mme(0);
 }
 
 int FlushPendingMme(EdenVkMaxwellGpu *gpu) {
@@ -4484,6 +4909,23 @@ void ExecuteFermi2DBlit(EdenVkMaxwellGpu *gpu) {
 
     CachedRenderTarget *src_rt = find_rt(t.src_addr);
     CachedRenderTarget *dst_rt = find_rt(t.dst_addr);
+    if (GpuTraceEnabled()) {
+        gpu->trace.fermi2d_blits++;
+        if (gpu->trace.logged_fermi2d_blits < 5u) {
+            gpu->trace.logged_fermi2d_blits++;
+            std::fprintf(
+                stderr,
+                "[GPU_TRACE] fermi2d#%u src=0x%llx dst=0x%llx src_rt=%d dst_rt=%d rect=%ux%u\n",
+                gpu->trace.logged_fermi2d_blits,
+                static_cast<unsigned long long>(t.src_addr),
+                static_cast<unsigned long long>(t.dst_addr),
+                src_rt != nullptr ? 1 : 0,
+                dst_rt != nullptr ? 1 : 0,
+                t.dst_rect_w,
+                t.dst_rect_h
+            );
+        }
+    }
     const uint32_t src_w_rect = std::max(1u, t.du_dx_int ? (t.dst_rect_w * t.du_dx_int) : t.dst_rect_w);
     const uint32_t src_h_rect = std::max(1u, t.dv_dy_int ? (t.dst_rect_h * t.dv_dy_int) : t.dst_rect_h);
 
@@ -4535,6 +4977,9 @@ void ExecuteFermi2DBlit(EdenVkMaxwellGpu *gpu) {
             dst_rt->last_use_seq = ++gpu->rt_use_seq;
             if (gpu->has_active_rt && gpu->active_rt_key == dst_rt->key) {
                 gpu->target_initialized = true;
+            }
+            if (GpuTraceEnabled()) {
+                gpu->trace.fermi2d_gpu_hits++;
             }
             return;
         }
@@ -4609,6 +5054,9 @@ void ExecuteFermi2DBlit(EdenVkMaxwellGpu *gpu) {
                             }
                         }
                         gpu->dma_generation++;
+                        if (GpuTraceEnabled()) {
+                            gpu->trace.fermi2d_gpu_hits++;
+                        }
                         return;
                     }
                 }
@@ -4682,11 +5130,17 @@ void ExecuteFermi2DBlit(EdenVkMaxwellGpu *gpu) {
                 if (gpu->has_active_rt && gpu->active_rt_key == dst_rt->key) {
                     gpu->target_initialized = true;
                 }
+                if (GpuTraceEnabled()) {
+                    gpu->trace.fermi2d_gpu_hits++;
+                }
                 return;
             }
         }
     }
 
+    if (GpuTraceEnabled()) {
+        gpu->trace.fermi2d_cpu_fallbacks++;
+    }
     CopyGuestRect2D(
         gpu,
         t.src_addr, src_pitch_layout, t.src_pitch, t.src_width, t.src_height, src_gob_h, t.src_layer, t.src_x0_int, t.src_y0_int,
@@ -4703,6 +5157,20 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
         case 0x00u: /* SET_OBJECT / BindObject */
             if (subch < kMaxSubchannels) {
                 gpu->subchannels[subch] = value & 0xFFFFu;
+            }
+            if (GpuTraceEnabled()) {
+                gpu->trace.subch_bind_count++;
+                if (gpu->trace.logged_set_object < 8u) {
+                    gpu->trace.logged_set_object++;
+                    std::fprintf(
+                        stderr,
+                        "[GPU_TRACE] SET_OBJECT#%u subch=%u cls=0x%04x raw=0x%08x\n",
+                        gpu->trace.logged_set_object,
+                        subch,
+                        value & 0xFFFFu,
+                        value
+                    );
+                }
             }
             return 0;
         case 0x04u: /* SEMAPHORE_ADDRESS_HIGH */
@@ -4749,6 +5217,9 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
                 (void)WriteToGpuVa(gpu, gpu->i2m_dst_addr + gpu->i2m_cursor, &value, sizeof(value));
                 gpu->i2m_cursor += 4u;
                 gpu->dma_generation++;
+                if (GpuTraceEnabled()) {
+                    gpu->trace.i2m_writes++;
+                }
             }
             return 0;
         default:
@@ -4787,6 +5258,9 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
         case 0x01CEu: gpu->dma_src_layer = value; return 0;
         case 0x01CFu: gpu->dma_src_origin = value; return 0;
         case 0x00C0u: /* LAUNCH_DMA */
+            if (GpuTraceEnabled()) {
+                gpu->trace.dma_launches++;
+            }
             ExecuteDmaCopyLaunch(gpu, value);
             return 0;
         default:
@@ -4864,6 +5338,9 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
             gpu->last_compute_qmd_addr = gpu->compute_qmd_addr;
             gpu->compute_dispatch_count++;
             gpu->dma_generation++;
+            if (GpuTraceEnabled()) {
+                gpu->trace.compute_dispatches++;
+            }
             return 0;
         case 0x00B2u:
         case 0x06C0u:
@@ -4884,6 +5361,9 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
         case 0x0046u:
             if (gpu->mme_instr_ptr < gpu->mme_instr_ram.size()) {
                 gpu->mme_instr_ram[gpu->mme_instr_ptr++] = value;
+                if (GpuTraceEnabled()) {
+                    gpu->trace.mme_instr_uploads++;
+                }
             }
             break;
         case 0x0047u: gpu->mme_start_ptr = value; break;
@@ -4977,6 +5457,9 @@ int BlitImageToSwapchain(EdenVkMaxwellGpu *gpu, VkImage src_image, uint32_t src_
         vkCreateSemaphore(dev, &sci, nullptr, &sem_done) != VK_SUCCESS) {
         if (sem_done) vkDestroySemaphore(dev, sem_done, nullptr);
         if (sem_avail) vkDestroySemaphore(dev, sem_avail, nullptr);
+        if (GpuTraceEnabled()) {
+            gpu->trace.blit_err++;
+        }
         return -1;
     }
 
@@ -5097,6 +5580,13 @@ int BlitImageToSwapchain(EdenVkMaxwellGpu *gpu, VkImage src_image, uint32_t src_
 
     vkDestroySemaphore(dev, sem_done, nullptr);
     vkDestroySemaphore(dev, sem_avail, nullptr);
+    if (GpuTraceEnabled()) {
+        if (rc == 0) {
+            gpu->trace.blit_ok++;
+        } else {
+            gpu->trace.blit_err++;
+        }
+    }
     return rc;
 }
 
@@ -5289,6 +5779,9 @@ extern "C" void edenvk_maxwell_gpu_destroy(EdenVkMaxwellGpu *gpu) {
     if (!gpu) {
         return;
     }
+    if (GpuTraceEnabled() && (gpu->trace.present_calls > 0u || gpu->trace.submit_gpfifo_calls > 0u)) {
+        PrintGpuTraceSummary(gpu, "destroy");
+    }
     if (gpu->vk_ctx && gpu->vk_ctx->device) {
         VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
         volkLoadDevice(dev);
@@ -5345,6 +5838,10 @@ extern "C" int edenvk_maxwell_gpu_submit(EdenVkMaxwellGpu *gpu, const void *cmd_
         return -1;
     }
     const size_t word_count = cmd_size / sizeof(uint32_t);
+    if (GpuTraceEnabled()) {
+        gpu->trace.submit_pb_calls++;
+        gpu->trace.pb_words_total += word_count;
+    }
     const uint32_t *words = static_cast<const uint32_t *>(cmd_buf);
     if (ExecutePushbufferWords(gpu, words, word_count) != 0) {
         return -1;
@@ -5364,6 +5861,10 @@ extern "C" int edenvk_maxwell_gpu_submit_gpfifo(
     if (!gpu || !entries) {
         return -1;
     }
+    if (GpuTraceEnabled()) {
+        gpu->trace.submit_gpfifo_calls++;
+        gpu->trace.gpfifo_entries_total += entry_count;
+    }
     for (size_t e = 0; e < entry_count; e++) {
         const uint64_t hdr = entries[e];
         const uint64_t gpu_va = hdr & 0xFFFFFFFFFCULL;
@@ -5373,7 +5874,27 @@ extern "C" int edenvk_maxwell_gpu_submit_gpfifo(
         }
         const uint64_t byte_len = static_cast<uint64_t>(word_count) * sizeof(uint32_t);
         std::vector<uint32_t> pb(word_count);
-        if (!CopyFromGpuVa(gpu, gpu_va, pb.data(), byte_len)) {
+        const bool copy_ok = CopyFromGpuVa(gpu, gpu_va, pb.data(), byte_len);
+        if (GpuTraceEnabled()) {
+            if (!copy_ok) {
+                gpu->trace.gpfifo_copy_fail++;
+            } else {
+                gpu->trace.pb_words_total += word_count;
+            }
+            if (gpu->trace.logged_gpfifo_entries < 3u) {
+                gpu->trace.logged_gpfifo_entries++;
+                std::fprintf(
+                    stderr,
+                    "[GPU_TRACE] gpfifo#%u hdr=0x%016llx gpu_va=0x%llx words=%u copy_ok=%d\n",
+                    gpu->trace.logged_gpfifo_entries,
+                    static_cast<unsigned long long>(hdr),
+                    static_cast<unsigned long long>(gpu_va),
+                    word_count,
+                    copy_ok ? 1 : 0
+                );
+            }
+        }
+        if (!copy_ok) {
             return -1;
         }
         if (ExecutePushbufferWords(gpu, pb.data(), word_count) != 0) {
@@ -5399,9 +5920,42 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
     if (!gpu) {
         return -1;
     }
+    if (GpuTraceEnabled()) {
+        gpu->trace.present_calls++;
+        gpu->trace.last_present_buf_va = buf_gpu_va;
+    }
+    auto finish_present = [&](const char *branch, int rc) -> int {
+        if (GpuTraceEnabled()) {
+            if (gpu->trace.logged_presents < 5u) {
+                gpu->trace.logged_presents++;
+                std::fprintf(
+                    stderr,
+                    "[GPU_TRACE] present#%llu buf_va=0x%llx dim=%ux%u stride=%u fmt=0x%x branch=%s "
+                    "rt_cache=%zu va_map=%zu last_rt=0x%llx rt_addr=0x%llx rc=%d\n",
+                    static_cast<unsigned long long>(gpu->trace.present_calls),
+                    static_cast<unsigned long long>(buf_gpu_va),
+                    width,
+                    height,
+                    stride,
+                    format,
+                    branch,
+                    gpu->rt_cache.size(),
+                    gpu->rt_va_to_cache_key.size(),
+                    static_cast<unsigned long long>(gpu->last_rendered_rt_addr),
+                    static_cast<unsigned long long>(gpu->rt_addr),
+                    rc
+                );
+            }
+            if ((gpu->trace.present_calls % 60ULL) == 0ULL) {
+                PrintGpuTraceSummary(gpu, "present60");
+            }
+        }
+        return rc;
+    };
+
     if (gpu->clear_color_pending || gpu->clear_depth_pending) {
         if (ExecuteRenderPass(gpu, false, false) != 0) {
-            return -1;
+            return finish_present("clear_err", -1);
         }
     }
     if (buf_gpu_va != 0ULL) {
@@ -5418,14 +5972,21 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
                     gpu->target_h = rt_it->second.key.height;
                     gpu->target_initialized = true;
                     gpu->rt_addr = buf_gpu_va;
-                    return ReadbackRenderTargetToGuest(gpu);
+                    if (GpuTraceEnabled()) {
+                        gpu->trace.present_rt_va_hit++;
+                    }
+                    return finish_present("rt_va_hit", ReadbackRenderTargetToGuest(gpu));
                 }
                 if (TransitionRtLayout(gpu, rt_it->second,
                                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                        VK_PIPELINE_STAGE_TRANSFER_BIT,
                                        VK_ACCESS_TRANSFER_READ_BIT)) {
-                    return BlitImageToSwapchain(gpu, rt_it->second.color_images[0],
-                                                rt_it->second.key.width, rt_it->second.key.height);
+                    if (GpuTraceEnabled()) {
+                        gpu->trace.present_rt_va_hit++;
+                    }
+                    const int brc = BlitImageToSwapchain(gpu, rt_it->second.color_images[0],
+                                                         rt_it->second.key.width, rt_it->second.key.height);
+                    return finish_present("rt_va_hit", brc);
                 }
             }
         }
@@ -5433,9 +5994,15 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
 
     if (gpu->vk_ctx->vk_swapchain == nullptr) {
         if (gpu->target_initialized && gpu->rt_addr != 0) {
-            return ReadbackRenderTargetToGuest(gpu);
+            if (GpuTraceEnabled()) {
+                gpu->trace.present_active_rt_hit++;
+            }
+            return finish_present("active_rt_hit", ReadbackRenderTargetToGuest(gpu));
         }
-        return 0;
+        if (GpuTraceEnabled()) {
+            gpu->trace.present_noop++;
+        }
+        return finish_present("noop", 0);
     }
 
     if (gpu->target_initialized && gpu->color_images[0] != VK_NULL_HANDLE &&
@@ -5447,28 +6014,45 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
                                      VK_PIPELINE_STAGE_TRANSFER_BIT,
                                      VK_ACCESS_TRANSFER_READ_BIT);
         }
-        return BlitImageToSwapchain(gpu, gpu->color_images[0], gpu->target_w, gpu->target_h);
+        if (GpuTraceEnabled()) {
+            gpu->trace.present_active_rt_hit++;
+        }
+        const int brc = BlitImageToSwapchain(gpu, gpu->color_images[0], gpu->target_w, gpu->target_h);
+        return finish_present("active_rt_hit", brc);
     }
 
     /* Fallback: software-rendered GraphicBuffer in guest memory -> upload & blit */
     if (buf_gpu_va != 0ULL && width > 0u && height > 0u && width <= 4096u && height <= 4096u) {
+        if (GpuTraceEnabled()) {
+            gpu->trace.present_sw_upload++;
+        }
         const uint32_t row_px = stride ? stride : width;
         const uint64_t row_bytes = static_cast<uint64_t>(width) * 4ULL;
         const uint64_t src_pitch = static_cast<uint64_t>(row_px) * 4ULL;
         const uint64_t packed_bytes = static_cast<uint64_t>(height) * row_bytes;
-        if (src_pitch < row_bytes) return -1;
+        if (src_pitch < row_bytes) return finish_present("sw_upload", -1);
 
         if (!EnsureHostVisibleBuffer(gpu, gpu->staging_buf, gpu->staging_alloc, gpu->staging_info,
                                      gpu->staging_cap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                      packed_bytes)) {
-            return -1;
+            return finish_present("sw_upload", -1);
         }
         uint8_t *dst = static_cast<uint8_t *>(gpu->staging_info.pMappedData);
         for (uint32_t y = 0; y < height; y++) {
             if (!CopyFromGpuVa(gpu, buf_gpu_va + static_cast<uint64_t>(y) * src_pitch,
                                dst + static_cast<size_t>(y) * row_bytes, row_bytes)) {
-                return -1;
+                return finish_present("sw_upload", -1);
             }
+        }
+        if (GpuTraceEnabled()) {
+            const uint64_t scan_bytes = std::min<uint64_t>(packed_bytes, 65536ULL);
+            uint64_t nz = 0ULL;
+            for (uint64_t bi = 0ULL; bi < scan_bytes; bi++) {
+                if (dst[bi] != 0u) {
+                    nz++;
+                }
+            }
+            gpu->trace.sw_upload_nonzero_bytes += nz;
         }
         vmaFlushAllocation(gpu->allocator, gpu->staging_alloc, 0, VK_WHOLE_SIZE);
 
@@ -5498,7 +6082,7 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
             vaci.usage = VMA_MEMORY_USAGE_AUTO;
             if (vmaCreateImage(gpu->allocator, &ici, &vaci, &gpu->present_upload_img,
                                &gpu->present_upload_alloc, nullptr) != VK_SUCCESS) {
-                return -1;
+                return finish_present("sw_upload", -1);
             }
             gpu->present_upload_w = width;
             gpu->present_upload_h = height;
@@ -5506,11 +6090,11 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
 
         if (vkResetFences(dev, 1u, &gpu->fence) != VK_SUCCESS ||
             vkResetCommandPool(dev, gpu->cmd_pool, 0u) != VK_SUCCESS) {
-            return -1;
+            return finish_present("sw_upload", -1);
         }
         VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                      VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        if (vkBeginCommandBuffer(gpu->cmd_buf, &cbi) != VK_SUCCESS) return -1;
+        if (vkBeginCommandBuffer(gpu->cmd_buf, &cbi) != VK_SUCCESS) return finish_present("sw_upload", -1);
 
         VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
         VkImageMemoryBarrier b1{};
@@ -5543,20 +6127,28 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
         b2.subresourceRange = rng;
         vkCmdPipelineBarrier(gpu->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &b2);
-        if (vkEndCommandBuffer(gpu->cmd_buf) != VK_SUCCESS) return -1;
+        if (vkEndCommandBuffer(gpu->cmd_buf) != VK_SUCCESS) return finish_present("sw_upload", -1);
 
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0u, nullptr, nullptr, 1u, &gpu->cmd_buf, 0u, nullptr};
         if (vkQueueSubmit(queue, 1u, &si, gpu->fence) != VK_SUCCESS ||
             vkWaitForFences(dev, 1u, &gpu->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-            return -1;
+            return finish_present("sw_upload", -1);
         }
-        return BlitImageToSwapchain(gpu, gpu->present_upload_img, width, height);
+        const int brc = BlitImageToSwapchain(gpu, gpu->present_upload_img, width, height);
+        return finish_present("sw_upload", brc);
     }
 
     if (gpu->target_initialized && gpu->color_images[0] != VK_NULL_HANDLE) {
-        return BlitImageToSwapchain(gpu, gpu->color_images[0], gpu->target_w, gpu->target_h);
+        if (GpuTraceEnabled()) {
+            gpu->trace.present_fallback_active++;
+        }
+        const int brc = BlitImageToSwapchain(gpu, gpu->color_images[0], gpu->target_w, gpu->target_h);
+        return finish_present("fallback_active", brc);
     }
-    return 0;
+    if (GpuTraceEnabled()) {
+        gpu->trace.present_noop++;
+    }
+    return finish_present("noop", 0);
 }
 
 extern "C" int edenvk_maxwell_gpu_present(EdenVkMaxwellGpu *gpu, uint32_t swapchain_idx) {
