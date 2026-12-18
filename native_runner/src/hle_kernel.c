@@ -936,9 +936,8 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len) {
     if (msg_type >= 0x10u) {
         uint32_t tipc_cmd = (uint32_t)(msg_type - 0x10u);
         uint32_t out_handle = 0u;
-        uint8_t payload[64];
+        uint8_t payload[64] = {0};
         size_t payload_sz = 0u;
-        memset(payload, 0, sizeof(payload));
 
         if (handle == HLE_HANDLE_SM && tipc_cmd == 0u) {
             /* sm::RegisterClient */
