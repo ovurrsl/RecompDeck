@@ -95,6 +95,8 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "InitMaxwellDefaultRegs",
             "0x054Eu",
             "depth_target_enable",
+            "compute_code_addr",
+            "comp_dbg#",
         ):
             self.assertIn(req_sym, mgpu_cpp)
 
