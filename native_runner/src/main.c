@@ -272,14 +272,30 @@ static void *input_pump_thread_main(void *arg) {
 }
 #endif
 
+static bool host_gpu_trace_enabled(void) {
+    static int cached_state = -1;
+    int state = __atomic_load_n(&cached_state, __ATOMIC_ACQUIRE);
+    if (state < 0) {
+        const char *v = getenv("RECOMPDECK_GPU_TRACE");
+        state = (v != NULL && v[0] != '\0' && strcmp(v, "0") != 0) ? 1 : 0;
+        __atomic_store_n(&cached_state, state, __ATOMIC_RELEASE);
+    }
+    return state != 0;
+}
+
 static int host_nvn_submit_commands(const void *cmd_buf, size_t cmd_size) {
     if (!cmd_buf || cmd_size == 0) {
         return 0;
     }
     bool is_gpfifo = false;
+    bool resolved = false;
+    uint64_t first_entry_hex = 0ULL;
     if ((cmd_size % sizeof(uint64_t)) == 0u) {
         const uint64_t *entries = (const uint64_t *)cmd_buf;
         size_t entry_count = cmd_size / sizeof(uint64_t);
+        if (host_gpu_trace_enabled() && entry_count > 0u) {
+            memcpy(&first_entry_hex, cmd_buf, sizeof(first_entry_hex));
+        }
         for (size_t i = 0; i < entry_count; i++) {
             uint64_t gpu_va = entries[i] & 0xFFFFFFFFFCULL;
             uint32_t word_count = (uint32_t)((entries[i] >> 42) & 0x1FFFFFULL);
@@ -288,10 +304,15 @@ static int host_nvn_submit_commands(const void *cmd_buf, size_t cmd_size) {
                 uint64_t avail = 0ULL;
                 if (hle_nvdrv_resolve_gpu_va(gpu_va, &cpu_va, &avail) == 0) {
                     is_gpfifo = true;
+                    resolved = true;
                 }
                 break;
             }
         }
+    } else if (host_gpu_trace_enabled() && cmd_size >= sizeof(uint32_t)) {
+        uint32_t w0 = 0u;
+        memcpy(&w0, cmd_buf, sizeof(w0));
+        first_entry_hex = (uint64_t)w0;
     }
 
     pthread_mutex_lock(&g_guest_gpu_mtx);
@@ -306,6 +327,20 @@ static int host_nvn_submit_commands(const void *cmd_buf, size_t cmd_size) {
             );
         } else {
             rc = edenvk_maxwell_gpu_submit(gpu, cmd_buf, cmd_size);
+        }
+    }
+    if (host_gpu_trace_enabled()) {
+        static uint32_t s_submit_trace_cnt = 0u;
+        if (s_submit_trace_cnt < 5u) {
+            s_submit_trace_cnt++;
+            fprintf(stderr,
+                    "[GPU_TRACE] host_submit#%u cmd_size=%llu is_gpfifo=%d first_entry=0x%016llx resolved=%d rc=%d\n",
+                    s_submit_trace_cnt,
+                    (unsigned long long)cmd_size,
+                    is_gpfifo ? 1 : 0,
+                    (unsigned long long)first_entry_hex,
+                    resolved ? 1 : 0,
+                    rc);
         }
     }
     pthread_mutex_unlock(&g_guest_gpu_mtx);
@@ -341,6 +376,31 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
                 g_guest_maxwell_gpu, buf_gpu_va, vi_w, vi_h, vi_stride, vi_fmt);
         } else {
             rc = edenvk_maxwell_gpu_present(g_guest_maxwell_gpu, swapchain_idx);
+        }
+    }
+    if (host_gpu_trace_enabled()) {
+        static uint64_t s_present_trace_cnt = 0ULL;
+        s_present_trace_cnt++;
+        if (s_present_trace_cnt <= 5ULL || (s_present_trace_cnt % 60ULL) == 0ULL) {
+            const char *audio_backend = deck_audio_out_backend_name();
+            uint64_t audio_frames = deck_audio_out_frames_played();
+            fprintf(stderr,
+                    "[GPU_TRACE] host_present#%llu sc=%u have_vi=%d slot=%u nvmap=0x%x off=0x%x "
+                    "dim=%ux%u stride=%u fmt=0x%x buf_va=0x%llx rc=%d audio=%s(%llu)\n",
+                    (unsigned long long)s_present_trace_cnt,
+                    swapchain_idx,
+                    have_vi_frame ? 1 : 0,
+                    vi_slot,
+                    vi_nvmap_h,
+                    vi_off,
+                    vi_w,
+                    vi_h,
+                    vi_stride,
+                    vi_fmt,
+                    (unsigned long long)buf_gpu_va,
+                    rc,
+                    audio_backend ? audio_backend : "none",
+                    (unsigned long long)audio_frames);
         }
     }
     pthread_mutex_unlock(&g_guest_gpu_mtx);
