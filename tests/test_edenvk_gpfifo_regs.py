@@ -310,10 +310,18 @@ struct EdenVkMaxwellGpu {
     uint32_t cb_selector_size = 0;
     uint64_t cb_selector_addr = 0;
     uint32_t cb_pos = 0;
+    uint32_t index_first = 0;
+    uint32_t index_count = 0;
     int32_t vb_element_base = 0;
     uint32_t base_instance = 0;
     uint32_t instance_count = 1u;
     bool depth_mode_zero_to_one = false;
+    uint32_t draw_instance_offset = 0u;
+    uint32_t draw_topology = 4u;
+    bool draw_begin_active = false;
+    bool draw_indexed_in_begin = false;
+    uint32_t vertex_first = 0;
+    uint32_t vertex_count = 0;
     uint64_t depth_addr = 0;
     uint32_t depth_format = 0;
 
@@ -348,11 +356,14 @@ struct EdenVkMaxwellGpu {
         uint32_t first_mme_macros[16]{};
         uint32_t mme_unique_cnt = 0;
         uint32_t logged_mme_calls = 0;
+        uint64_t draw_end_calls = 0;
+        uint64_t draw_idx_calls = 0;
     } trace{};
 };
 
 static inline bool GpuTraceEnabled() noexcept { return false; }
 static inline bool FlushPendingDraws(EdenVkMaxwellGpu *) noexcept { return true; }
+static inline int ExecuteRenderPass(EdenVkMaxwellGpu *, bool, bool) noexcept { return 0; }
 
 int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value);
 """
