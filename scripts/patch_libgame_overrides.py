@@ -29,6 +29,7 @@ from a64_lifter import (  # noqa: E402
     GUEST_TLS_BASE,
     RECOMP_CRYPTO_HELPERS_C,
     UNRESOLVED_PC_TRAP_C,
+    build_recomp_dispatch_c,
     find_bitops_functions,
     find_crypto_dsp_functions,
     find_fpsimd_functions,
@@ -192,6 +193,16 @@ def build_shard_c_source(fn_defs: Sequence[Tuple[str, str]]) -> str:
         lines.append(body)
         lines.append("")
     return "\n".join(lines)
+
+
+def build_override_dispatch_c(pcs: Sequence[int]) -> str:
+    """Build O(1) direct-mapped `recomp_lookup_fn` + `recomp_call_pc` dispatch TU."""
+    return (
+        '#include "recomp_host_api.h"\n'
+        "#include <stdint.h>\n\n"
+        + build_recomp_dispatch_c(pcs)
+        + "\n"
+    )
 
 
 def build_override_globals_c(emit_tpidr_el0: bool, emit_call_pc: bool) -> str:
@@ -439,36 +450,57 @@ def patch_ubsan_handlers(so_path: Path, nm_bin: str = "nm") -> List[str]:
     return patched
 
 
-def lift_module_overrides(
+def lift_selected_pcs_for_module(
     mod: ModuleInput,
     all_pcs: Sequence[int],
-    modes: Set[str],
+    selected_pcs: Optional[Sequence[int]] = None,
+    modes: Optional[Set[str]] = None,
+    include_jumptables: bool = True,
+    exclude_pcs: Optional[Set[int]] = None,
 ) -> List[Tuple[str, str]]:
-    """Lift only targeted functions from one NSO module into `(symbol, c_source)` pairs."""
+    """Lift either explicit `selected_pcs` or `modes`-discovered targets from one NSO module."""
     sl = VfsFileSlice(mod.nso_path, mod.name, 0, mod.nso_path.stat().st_size)
     info, text = extract_nso_text(sl)
     text_base = mod.base_va + info.text_mem_offset
+    mod_end = text_base + len(text)
+    module_pcs = [pc for pc in all_pcs if text_base <= pc < mod_end]
+    if not module_pcs:
+        return []
+
     rodata = b""
     rodata_base = 0
-    if "jumptable" in modes:
+    need_rodata = include_jumptables or (modes is not None and "jumptable" in modes)
+    if need_rodata:
         r_info, rodata = extract_nso_rodata(sl)
         rodata_base = mod.base_va + r_info.rodata_mem_offset
 
-    mod_end = text_base + len(text)
-    module_pcs = [pc for pc in all_pcs if text_base <= pc < mod_end]
-    target_pcs, jt_map = find_target_pcs_for_module(
-        text, text_base, rodata, rodata_base, module_pcs, modes
-    )
+    if selected_pcs is not None:
+        module_pc_set = set(module_pcs)
+        target_pcs = sorted({pc for pc in selected_pcs if pc in module_pc_set})
+        jt_map = find_jumptable_targets(text, text_base, rodata, rodata_base) if (rodata and target_pcs) else {}
+    else:
+        target_pcs, jt_map = find_target_pcs_for_module(
+            text, text_base, rodata, rodata_base, module_pcs, set(modes or ())
+        )
+    if exclude_pcs:
+        target_pcs = [pc for pc in target_pcs if pc not in exclude_pcs]
     if not target_pcs:
         return []
 
+    jt_by_fn: Dict[int, Dict[int, List[int]]] = {}
+    for k, arms in jt_map.items():
+        j_idx = bisect.bisect_right(module_pcs, k) - 1
+        if j_idx >= 0:
+            jt_by_fn.setdefault(module_pcs[j_idx], {})[k] = arms
+
+    module_pc_fset = frozenset(module_pcs)
     pc_to_idx = {pc: i for i, pc in enumerate(module_pcs)}
     results: List[Tuple[str, str]] = []
     for fn_pc in target_pcs:
         i = pc_to_idx[fn_pc]
         fn_end = module_pcs[i + 1] if i + 1 < len(module_pcs) else mod_end
         slice_bytes = text[fn_pc - text_base : fn_end - text_base]
-        slice_jt = {k: v for k, v in jt_map.items() if fn_pc <= k < fn_end}
+        slice_jt = jt_by_fn.get(fn_pc, {})
         slice_labels = sorted(
             {t for arms in slice_jt.values() for t in arms if fn_pc <= t < fn_end}
         )
@@ -477,7 +509,7 @@ def lift_module_overrides(
             base_pc=fn_pc,
             extra_labels=slice_labels,
             jump_tables=slice_jt,
-            external_fn_pcs=module_pcs,
+            external_fn_pcs=module_pc_fset,
         )
         if len(prog.c_functions) < 4:
             continue
@@ -485,6 +517,57 @@ def lift_module_overrides(
         sym, c_def = extract_lifted_fn_definition(prog.c_functions[0])
         results.append((sym, c_def))
     return results
+
+
+def lift_module_overrides(
+    mod: ModuleInput,
+    all_pcs: Sequence[int],
+    modes: Set[str],
+) -> List[Tuple[str, str]]:
+    """Lift only targeted functions from one NSO module into `(symbol, c_source)` pairs."""
+    return lift_selected_pcs_for_module(
+        mod,
+        all_pcs,
+        selected_pcs=None,
+        modes=modes,
+        include_jumptables=("jumptable" in modes),
+    )
+
+
+def partition_fn_defs_by_bytes(
+    fn_defs: Sequence[Tuple[str, str]],
+    max_shard_bytes: int = 1_500_000,
+    isolate_fn_bytes: int = 250_000,
+) -> List[List[Tuple[str, str]]]:
+    """Pack `(sym, c_source)` pairs into byte-bounded shards, isolating large functions."""
+    shards: List[List[Tuple[str, str]]] = []
+    cur_batch: List[Tuple[str, str]] = []
+    cur_bytes = 0
+    for item in fn_defs:
+        item_bytes = len(item[1])
+        is_isolated = item_bytes > isolate_fn_bytes
+        if cur_batch and (is_isolated or cur_bytes + item_bytes > max_shard_bytes):
+            shards.append(cur_batch)
+            cur_batch = []
+            cur_bytes = 0
+        cur_batch.append(item)
+        cur_bytes += item_bytes
+        if is_isolated or cur_bytes > max_shard_bytes:
+            shards.append(cur_batch)
+            cur_batch = []
+            cur_bytes = 0
+    if cur_batch:
+        shards.append(cur_batch)
+    return shards
+
+
+def _max_fn_body_bytes(c_path: Path) -> int:
+    text = c_path.read_text(encoding="utf-8", errors="ignore")
+    starts = [m.start() for m in _FN_DEF_RE.finditer(text)]
+    if not starts:
+        return 0
+    n = len(text)
+    return max((starts[i + 1] if i + 1 < len(starts) else n) - starts[i] for i in range(len(starts)))
 
 
 def _write_text_if_changed(path: Path, text: str) -> bool:
@@ -498,25 +581,48 @@ def _compile_shard(args: Tuple[str, Path, Path, Path]) -> Path:
     zig_bin, include_dir, c_path, o_path = args
     if o_path.is_file() and o_path.stat().st_size > 0 and o_path.stat().st_mtime >= c_path.stat().st_mtime:
         return o_path
-    subprocess.run(
-        [
-            zig_bin,
-            "cc",
-            "-target",
-            "x86_64-linux-gnu.2.35",
-            "-mcpu=znver2",
-            "-O0",
-            "-fPIC",
-            "-fno-plt",
-            "-Wno-parentheses-equality",
-            f"-I{include_dir}",
-            "-c",
-            str(c_path),
-            "-o",
-            str(o_path),
-        ],
-        check=True,
-    )
+    c_bytes = c_path.stat().st_size
+    if c_path.name == "override_dispatch.c":
+        # Dispatch table C file can exceed 10 MB of static entries while its two
+        # tiny functions (recomp_lookup_fn / recomp_call_pc) want full -O3.
+        opt_flag = "-O3"
+    else:
+        # zig cc maps -O1 to Clang -O2, which goes superlinear on giant lifted
+        # functions (>300 KB C body or >2.5 MB shard); drop those to -O0 (still no UBSan).
+        opt_flag = "-O0" if (c_bytes > 2_500_000 or _max_fn_body_bytes(c_path) > 300_000) else "-O2"
+
+    def _run_cc(flag: str, timeout_s: Optional[int]) -> None:
+        subprocess.run(
+            [
+                zig_bin,
+                "cc",
+                "-target",
+                "x86_64-linux-gnu.2.35",
+                "-mcpu=znver2",
+                flag,
+                "-fno-sanitize=undefined",
+                "-fno-semantic-interposition",
+                "-fPIC",
+                "-fno-plt",
+                "-ftls-model=initial-exec",
+                "-Wno-parentheses-equality",
+                f"-I{include_dir}",
+                "-c",
+                str(c_path),
+                "-o",
+                str(o_path),
+            ],
+            check=True,
+            timeout=timeout_s,
+        )
+
+    if opt_flag == "-O2":
+        try:
+            _run_cc("-O2", 60)
+        except subprocess.TimeoutExpired:
+            _run_cc("-O0", None)
+    else:
+        _run_cc(opt_flag, None)
     return o_path
 
 
@@ -586,24 +692,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     need_tpidr_el0 = "recomp_tpidr_el0" not in all_cached_syms
     emit_call_pc = (not args.no_override_call_pc) and ("recomp_lookup_fn" in all_cached_syms)
-    if emit_call_pc:
-        print("[patch] Including recomp_call_pc override (UNRESOLVED_PC_TRAP_C)")
-    if need_tpidr_el0:
-        print("[patch] Defining missing TLS global recomp_tpidr_el0")
-
     include_dir = REPO_ROOT / "native_runner" / "include"
     compile_tasks: List[Tuple[str, Path, Path, Path]] = []
 
-    if need_tpidr_el0 or emit_call_pc:
+    if need_tpidr_el0:
+        print("[patch] Defining missing TLS global recomp_tpidr_el0")
         g_c = shard_dir / "override_globals.c"
-        g_o = shard_dir / "override_globals.o"
-        _write_text_if_changed(g_c, build_override_globals_c(need_tpidr_el0, emit_call_pc))
+        g_o = shard_dir / "override_globals_opt.o"
+        _write_text_if_changed(g_c, build_override_globals_c(True, False))
         compile_tasks.append((args.zig, include_dir, g_c, g_o))
+
+    if emit_call_pc:
+        dispatch_pcs = [pc for pc in all_pcs if f"recomp_fn_{pc:010X}" in all_cached_syms]
+        print(
+            f"[patch] Including O(1) dispatch override "
+            f"({len(dispatch_pcs)} PCs: recomp_lookup_fn + recomp_call_pc)"
+        )
+        d_c = shard_dir / "override_dispatch.c"
+        d_o = shard_dir / "override_dispatch_opt.o"
+        _write_text_if_changed(d_c, build_override_dispatch_c(dispatch_pcs))
+        compile_tasks.append((args.zig, include_dir, d_c, d_o))
 
     for shard_idx, off in enumerate(range(0, len(all_fn_defs), args.shard_size)):
         batch = all_fn_defs[off : off + args.shard_size]
         c_path = shard_dir / f"override_{shard_idx:03d}.c"
-        o_path = shard_dir / f"override_{shard_idx:03d}.o"
+        o_path = shard_dir / f"override_{shard_idx:03d}_opt.o"
         _write_text_if_changed(c_path, build_shard_c_source(batch))
         compile_tasks.append((args.zig, include_dir, c_path, o_path))
 
@@ -616,6 +729,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     override_syms = {sym for sym, _ in all_fn_defs}
     if emit_call_pc:
         override_syms.add("recomp_call_pc")
+        override_syms.add("recomp_lookup_fn")
 
     link_chunks, weakened_count = weaken_colliding_objects(
         chunk_objs,

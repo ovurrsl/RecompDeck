@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-/* Switch ARM64 CNTPCT_EL0 runs at 19.2 MHz */
+/* Horizon ARM64 CNTPCT_EL0 runs at 19.2 MHz */
 #define HORIZON_CNTFRQ_HZ 19200000ULL
 
 typedef struct VirtualArmClock {

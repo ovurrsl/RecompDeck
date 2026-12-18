@@ -4049,10 +4049,12 @@ def build_recomp_dispatch_c(pcs: Sequence[int]) -> str:
         f"static uint64_t recomp_lookup_cache[{RECOMP_LOOKUP_CACHE_SIZE}U];\n"
         "#ifdef _MSC_VER\n"
         "#define RECOMP_LIKELY(x) (x)\n"
+        "#define RECOMP_UNLIKELY(x) (x)\n"
         "#define RECOMP_ATOMIC_LOAD64(p) (*(volatile const uint64_t *)(p))\n"
         "#define RECOMP_ATOMIC_STORE64(p, v) (*(volatile uint64_t *)(p) = (v))\n"
         "#else\n"
         "#define RECOMP_LIKELY(x) __builtin_expect(!!(x), 1)\n"
+        "#define RECOMP_UNLIKELY(x) __builtin_expect(!!(x), 0)\n"
         "#define RECOMP_ATOMIC_LOAD64(p) __atomic_load_n((p), __ATOMIC_RELAXED)\n"
         "#define RECOMP_ATOMIC_STORE64(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)\n"
         "#endif\n"
@@ -4081,7 +4083,7 @@ def build_recomp_dispatch_c(pcs: Sequence[int]) -> str:
         "  return 0;\n"
         "}\n"
         "uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp) {\n"
-        "  if (api->snapshot_regs) api->snapshot_regs(x, sp, pc);\n"
+        "  if (RECOMP_UNLIKELY(api->snapshot_regs)) api->snapshot_regs(x, sp, pc);\n"
         "  recomp_fn_t f = recomp_lookup_fn(pc);\n"
         + UNRESOLVED_PC_TRAP_C
         + "  return f(api, x, sp);\n}"
@@ -4191,7 +4193,13 @@ def lift_arm64_text_to_c(
     fn_ranges = merged_ranges
 
     fn_pcs = [base_pc + (s * 4) for s, _ in fn_ranges]
-    call_known_pcs = set(fn_pcs) if external_fn_pcs is None else (set(fn_pcs) | set(external_fn_pcs))
+    if external_fn_pcs is None:
+        call_known_pcs = set(fn_pcs)
+    elif isinstance(external_fn_pcs, (set, frozenset)) and all(pc in external_fn_pcs for pc in fn_pcs):
+        # Fast path: reuse caller's prebuilt set across per-function override lifts (avoids O(N*M) set copies).
+        call_known_pcs = external_fn_pcs
+    else:
+        call_known_pcs = set(fn_pcs) | set(external_fn_pcs)
     decls = "\n".join(
         f"uint64_t recomp_fn_{fpc:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);"
         for fpc in fn_pcs
@@ -4263,6 +4271,15 @@ def lift_arm64_text_to_c(
         if uses_vreg:
             body_lines = [ln.replace("recomp_v[", "_rv[") for ln in body_lines]
             body_text = "\n".join(body_lines)
+        has_calls = any(tok in body_text for tok in ("recomp_call_pc", "svc_dispatch", "recomp_fn_"))
+        caches_tpidr = (
+            "recomp_tpidr_el0" in body_text
+            and "recomp_tpidr_el0 =" not in body_text
+            and not has_calls
+        )
+        if caches_tpidr:
+            body_lines = [ln.replace("recomp_tpidr_el0", "_tpidr") for ln in body_lines]
+            body_text = "\n".join(body_lines)
         needs_crypto_helpers = any(
             tok in body_text
             for tok in ("recomp_aes_", "recomp_pmull", "recomp_sha", "recomp_f16_to_f32")
@@ -4278,6 +4295,7 @@ def lift_arm64_text_to_c(
                 else ["  uint64_t *x = caller_x; /* single shared guest register file */"]
             ),
             *(["  recomp_vreg_t * const _rv = recomp_v; (void)_rv;"] if uses_vreg else []),
+            *(["  const uint64_t _tpidr = recomp_tpidr_el0; (void)_tpidr;"] if caches_tpidr else []),
             *(["  int fl_n = 0, fl_z = 0, fl_c = 0, fl_v = 0;",
                "  (void)fl_n; (void)fl_z; (void)fl_c; (void)fl_v;"] if reads_flags else []),
         ]
