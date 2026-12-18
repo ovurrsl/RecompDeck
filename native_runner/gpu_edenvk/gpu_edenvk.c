@@ -179,7 +179,9 @@ typedef void *(*pfn_SDL_OpenGamepad)(uint32_t instance_id);
 typedef void (*pfn_SDL_CloseGamepad)(void *gamepad);
 typedef bool (*pfn_SDL_GetGamepadButton)(void *gamepad, int button);
 typedef int16_t (*pfn_SDL_GetGamepadAxis)(void *gamepad, int axis);
+#ifdef _WIN32
 typedef const bool *(*pfn_SDL_GetKeyboardState)(int *numkeys);
+#endif
 typedef void (*pfn_SDL_free)(void *mem);
 
 typedef struct EdenVkSdlSyms {
@@ -196,7 +198,9 @@ typedef struct EdenVkSdlSyms {
     pfn_SDL_CloseGamepad close_gamepad;
     pfn_SDL_GetGamepadButton get_gamepad_button;
     pfn_SDL_GetGamepadAxis get_gamepad_axis;
+#ifdef _WIN32
     pfn_SDL_GetKeyboardState get_keyboard_state;
+#endif
     pfn_SDL_free sdl_free;
 } EdenVkSdlSyms;
 
@@ -248,8 +252,10 @@ static EdenVkSdlSyms *edenvk_ensure_sdl_syms(EdenVkContext *ctx) {
                     sizeof(s->get_gamepad_button));
     edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepadAxis", &s->get_gamepad_axis,
                     sizeof(s->get_gamepad_axis));
+#ifdef _WIN32
     edenvk_load_sym(ctx->sdl_lib, "SDL_GetKeyboardState", &s->get_keyboard_state,
                     sizeof(s->get_keyboard_state));
+#endif
     edenvk_load_sym(ctx->sdl_lib, "SDL_free", &s->sdl_free, sizeof(s->sdl_free));
 
     ctx->sdl_syms = s;
@@ -1005,6 +1011,7 @@ static int edenvk_poll_events_locked(EdenVkContext *ctx) {
             if (syms->get_gamepad_axis(ctx->sdl_gamepad, 5) > 8192) mask |= (1ULL << 9);
         }
     }
+#ifdef _WIN32
     if (syms->get_keyboard_state) {
         int numkeys = 0;
         const bool *kb = syms->get_keyboard_state(&numkeys);
@@ -1043,6 +1050,7 @@ static int edenvk_poll_events_locked(EdenVkContext *ctx) {
             if (kb_ly != 0) ly = edenvk_clamp_stick_i32(ly + kb_ly);
         }
     }
+#endif
     if (mask != ctx->last_buttons || lx != ctx->last_lx || ly != ctx->last_ly ||
         rx != ctx->last_rx || ry != ctx->last_ry) {
         static int trace_on = -1;

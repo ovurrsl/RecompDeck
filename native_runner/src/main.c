@@ -929,6 +929,20 @@ int main(int argc, char **argv) {
 
     enforce_radv_and_steam_env(title_id ? title_id : "0000000000000000");
 
+    DockState boot_dock_state;
+    dock_state_init(&boot_dock_state);
+    (void)dock_detect_steamos_profile(&boot_dock_state, NULL, NULL);
+    dock_sync_gamescope_perf(&boot_dock_state);
+    fprintf(stderr,
+            "[deck-hw] profile=%s refresh=%uHz max_refresh=%uHz fps_cap=%u vrr=%s dyn_fps=%s hdr=%s\n",
+            dock_profile_name(boot_dock_state.device_profile),
+            boot_dock_state.gamescope_refresh_hz,
+            boot_dock_state.max_refresh_hz,
+            boot_dock_state.target_fps_cap,
+            boot_dock_state.vrr_supported ? "on" : "off",
+            boot_dock_state.dynamic_fps_limiter ? "on" : "off",
+            boot_dock_state.hdr_supported ? "on" : "off");
+
     if (gpu_compute_test || gpu_maxwell_test || gpu_draw_test || gpu_3d_test || gpu_tex_test) {
         EdenVkContext vctx;
         memset(&vctx, 0, sizeof(vctx));
@@ -1289,7 +1303,7 @@ int main(int argc, char **argv) {
     ipc_ctx.stop_efd = -1;
     ipc_ctx.title_id = title_id;
     pthread_mutex_init(&ipc_ctx.lock, NULL);
-    dock_state_init(&ipc_ctx.dock_state);
+    ipc_ctx.dock_state = boot_dock_state;
     edenvk_config_init(&ipc_ctx.gpu_cfg, ZEN2_MAX_SHADER_THREADS);
     virtual_clock_init(&ipc_ctx.vclock);
     ipc_ctx.audio_latency_ms = 15;
