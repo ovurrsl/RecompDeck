@@ -935,13 +935,16 @@ class OverrideTrampolinePatchTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     patch_override_trampolines(so_path, nm_bin="nm")
 
-    def test_compile_shard_uses_o2_nosan_and_no_o0(self):
+    def test_compile_shard_uses_o2_nosan_and_o0_for_huge(self):
         from patch_libgame_overrides import _compile_shard
 
         with tempfile.TemporaryDirectory() as td:
             c_path = Path(td) / "override_000.c"
             o_path = Path(td) / "override_000_opt.o"
             c_path.write_text("int f(void) { return 0; }\n", encoding="utf-8")
+            huge_c = Path(td) / "override_026.c"
+            huge_o = Path(td) / "override_026_opt.o"
+            huge_c.write_bytes(b"int f(void) { return 0; }\n" + b" " * 2_600_000)
             cmds = []
 
             def fake_run(cmd, check=False):
@@ -950,11 +953,14 @@ class OverrideTrampolinePatchTests(unittest.TestCase):
 
             with mock.patch("patch_libgame_overrides.subprocess.run", side_effect=fake_run):
                 _compile_shard(("/usr/bin/zig", Path(td), c_path, o_path))
-            self.assertEqual(len(cmds), 1)
+                _compile_shard(("/usr/bin/zig", Path(td), huge_c, huge_o))
+            self.assertEqual(len(cmds), 2)
             self.assertIn("-O2", cmds[0])
-            self.assertIn("-fno-sanitize=undefined", cmds[0])
-            self.assertIn("-fno-semantic-interposition", cmds[0])
             self.assertNotIn("-O0", cmds[0])
+            self.assertIn("-O0", cmds[1])
+            for cmd in cmds:
+                self.assertIn("-fno-sanitize=undefined", cmd)
+                self.assertIn("-fno-semantic-interposition", cmd)
 
     def test_lift_caches_tpidr_el0_in_leaf_fn(self):
         # MRS X0, TPIDR_EL0; MRS X1, TPIDR_EL0; RET

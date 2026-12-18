@@ -499,7 +499,9 @@ def _compile_shard(args: Tuple[str, Path, Path, Path]) -> Path:
     if o_path.is_file() and o_path.stat().st_size > 0 and o_path.stat().st_mtime >= c_path.stat().st_mtime:
         return o_path
     c_bytes = c_path.stat().st_size
-    opt_flag = "-O1" if c_bytes > 8_000_000 else "-O2"
+    # zig cc maps -O1 to Clang -O2, which goes superlinear (>4 min, >1.7 GB RSS)
+    # on giant lifted functions; drop only >2.5 MB shards to -O0 (still no UBSan).
+    opt_flag = "-O0" if c_bytes > 2_500_000 else "-O2"
     subprocess.run(
         [
             zig_bin,

@@ -502,16 +502,13 @@ async def compile_chunks_to_shared_lib(
     async def _compile_one(chunk_c: Path) -> Path:
         nonlocal completed
         digest = hash_chunk_source(chunk_c)
-        # Oversized TUs (giant lifted functions) make -O3/-O1 superlinear in
-        # both time and RAM (BOTW chunk_006.c: 48 MB, >15 min unfinished at
-        # -O3, >5 min at -O1; -O0 finished in ~6 min). Drop those to -O0;
-        # normal chunks keep full -O3.
+        # Oversized TUs (giant lifted functions) make Clang -O3/-O2 superlinear
+        # in both time and RAM, and zig cc maps -O1 to Clang -O2. Drop >28 MB
+        # chunks to -O0 while always keeping -fno-sanitize=undefined.
         chunk_bytes = chunk_c.stat().st_size
-        opt_level = "-O1" if chunk_bytes > BIG_CHUNK_BYTES else "-O3"
-        # Always pass -fno-sanitize=undefined (zig cc -O0 enables UBSan, and even
-        # -O1 keeps register/stack optimization without -O3 compile RAM spikes).
-        # Separate tag (_o1) so stale unoptimized _nosan.o caches are ignored.
-        obj_tag = ("_win" if is_win_dll else "") + ("_o1" if opt_level == "-O1" else "")
+        opt_level = "-O0" if chunk_bytes > BIG_CHUNK_BYTES else "-O3"
+        # Always pass -fno-sanitize=undefined (zig cc -O0 enables UBSan otherwise).
+        obj_tag = ("_win" if is_win_dll else "") + ("_nosan" if opt_level == "-O0" else "")
         obj_path = cache_dir / f"{chunk_c.stem}_{digest[:16]}{obj_tag}.o"
         was_cached = obj_path.is_file()
         if not was_cached:
