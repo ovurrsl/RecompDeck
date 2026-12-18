@@ -770,35 +770,9 @@ def _lift_module_slice(main_slice, base_pc: int, extra_starts_extra: Sequence[in
 def _build_union_dispatcher(pcs: Sequence[int]) -> str:
     """Regenerate the dispatch table / lookup / recomp_call_pc for the union
     of several modules' functions (sorted by guest PC for binary search)."""
-    from py_modules.a64_lifter import UNRESOLVED_PC_TRAP_C
+    from py_modules.a64_lifter import build_recomp_dispatch_c
 
-    decls = "".join(
-        f"uint64_t recomp_fn_{pc:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);\n"
-        for pc in pcs
-    )
-    entries = "".join(f"  {{0x{pc:X}ULL, recomp_fn_{pc:010X}}},\n" for pc in pcs)
-    return (
-        decls
-        + "typedef uint64_t (*recomp_fn_t)(const RecompHostAPI_v1 *, uint64_t *, uint64_t);\n"
-        + "typedef struct { uint64_t pc; recomp_fn_t fn; } recomp_dispatch_ent;\n"
-        + "static const recomp_dispatch_ent recomp_dispatch_table[] = {\n"
-        + entries
-        + "};\n"
-        + "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
-        + "recomp_fn_t recomp_lookup_fn(uint64_t pc) {\n"
-        + "  unsigned lo = 0, hi = (unsigned)(sizeof(recomp_dispatch_table) / sizeof(recomp_dispatch_table[0]));\n"
-        + "  while (lo < hi) { unsigned mid = (lo + hi) / 2;\n"
-        + "    if (recomp_dispatch_table[mid].pc == pc) return recomp_dispatch_table[mid].fn;\n"
-        + "    if (recomp_dispatch_table[mid].pc < pc) lo = mid + 1; else hi = mid; }\n"
-        + "  return 0;\n"
-        + "}\n"
-        + "uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp) {\n"
-        + "  if (api->snapshot_regs) api->snapshot_regs(x, sp, pc);\n"
-        + "  recomp_fn_t f = recomp_lookup_fn(pc);\n"
-        + UNRESOLVED_PC_TRAP_C
-        + "  return f(api, x, sp);\n"
-        + "}\n"
-    )
+    return build_recomp_dispatch_c(pcs) + "\n"
 
 
 def _merge_lifted_programs(programs):

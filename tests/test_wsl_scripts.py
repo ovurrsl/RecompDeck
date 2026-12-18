@@ -164,6 +164,12 @@ class TestWslScriptsCleanliness(unittest.TestCase):
             "patch_libgame_overrides.py",
             "tpidr,jumptable,bitops,fpsimd",
             "libgame_multi.so",
+            "nnosInitialize",
+            "nninitStartup",
+            "nnMain",
+            "init_arrays",
+            "--init-array",
+            "va:0x",
             "DISPLAY",
             "python3 -m unittest",
         ):
@@ -327,6 +333,53 @@ class TestSegmentAndRdpaExtraction(unittest.TestCase):
             for name in ("main", "sdk", "subsdk0"):
                 self.assertTrue((root / f"segments_{name}" / "rodata.bin").is_file())
                 self.assertTrue((root / f"segments_{name}" / "data.bin").is_file())
+
+    def test_live_boot_horizon_entry_offs_and_init_arrays(self):
+        from types import SimpleNamespace
+
+        text = LIVE_BOOT_SH.read_text(encoding="utf-8")
+        prefix_start = text.index("_HORIZON_INIT_PREFIX = (")
+        prefix_end = text.index("\ndef collect_extra_starts(", prefix_start)
+        helpers_start = text.index("def collect_exported_symbols(")
+        helpers_end = text.index("\n\nexported_syms = ", helpers_start)
+        ns: dict = {
+            "MODULE_LAYOUT": (("main", 0x7100000000), ("sdk", 0x7200000000), ("subsdk0", 0x7300000000)),
+            "INIT_ORDER": ("sdk", "subsdk0", "main"),
+            "MAIN_BASE": 0x7100000000,
+        }
+        exec(text[prefix_start:prefix_end] + "\n" + text[helpers_start:helpers_end], ns)
+
+        sym = lambda name, val, bind=1: SimpleNamespace(name=name, shndx=1, value=val, info=(bind << 4) | 0)
+        mod_sdk = SimpleNamespace(
+            init_pc=0x20,
+            init_array=(0, 0),
+            syms=[sym("_init_libc0", 0x100), sym("nnosInitialize", 0x200), sym("nninitInitializeSdkModule", 0x300)],
+        )
+        mod_main = SimpleNamespace(
+            init_pc=0,
+            init_array=(0x4000, 16),
+            syms=[sym("nninitStartup", 0x500), sym("nnMain", 0x600)],
+        )
+        mod0_by_name = {"sdk": (0x7200000000, mod_sdk), "main": (0x7100000000, mod_main)}
+        exported = ns["collect_exported_symbols"](mod0_by_name)
+        init_arrays = ns["collect_init_arrays"](mod0_by_name)
+        entry_offs = ns["build_entry_offs"](mod0_by_name, exported, init_arrays)
+        self.assertEqual(
+            init_arrays,
+            [{"module": "main", "va_hex": "0x7100004000", "count": 2}],
+        )
+        self.assertEqual(
+            entry_offs,
+            [
+                "va:0x7200000100",
+                "va:0x7200000200",
+                "va:0x7200000300",
+                "va:0x7100000500",
+                "va:0x7200000020",
+                "init_arrays",
+                "va:0x7100000600",
+            ],
+        )
 
 
 if __name__ == "__main__":

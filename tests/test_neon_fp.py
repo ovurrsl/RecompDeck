@@ -1057,6 +1057,74 @@ int main(void) {{
         res = _compile_and_run_lifted_c(harness)
         self.assertEqual(res.returncode, 0)
 
+    def test_lift_program_caches_recomp_v_pointer(self):
+        # FADD S0, S1, S2; RET
+        code = struct.pack("<2I", 0x1E222820, 0xD65F03C0)
+        prog = lift_arm64_text_to_c(code, 0x7100000000)
+        joined = "\n".join(prog.c_functions)
+        self.assertIn("recomp_vreg_t * const _rv = recomp_v;", joined)
+        self.assertIn("_rv[1].f[0] + _rv[2].f[0]", joined)
+        self.assertIn("_rv[0].f[0] = _r;", joined)
+
+    def test_recomp_lookup_cache_hit_miss_collision_and_bounds(self):
+        from py_modules.a64_lifter import RECOMP_LOOKUP_CACHE_SIZE, build_recomp_dispatch_c
+        from tests.test_lifter_sysreg import _compile_and_run_lifted_c
+
+        slot_stride = RECOMP_LOOKUP_CACHE_SIZE * 4
+        pc0 = 0x0
+        pc_a = 0x7100000000
+        pc_b = pc_a + slot_stride  # Same direct-mapped slot as pc_a
+        pc_unaligned = 0x7100000006
+        pc_high = 1 << 43
+        pcs = [pc0, pc_a, pc_b, pc_unaligned, pc_high]
+        disp = build_recomp_dispatch_c(pcs)
+        stubs = "\n".join(
+            f"uint64_t recomp_fn_{pc:010X}(const RecompHostAPI_v1 *a, uint64_t *x, uint64_t s) "
+            f"{{ (void)a; (void)x; (void)s; return {idx + 1}ULL; }}"
+            for idx, pc in enumerate(pcs)
+        )
+        harness = f"""
+#ifdef _MSC_VER
+#include <stdlib.h>
+#define __builtin_trap() abort()
+#endif
+#include <stdint.h>
+#include "recomp_host_api.h"
+{disp}
+{stubs}
+int main(void) {{
+  uint64_t regs[32] = {{0}};
+  RecompHostAPI_v1 api = {{0}};
+  recomp_fn_t f;
+  /* pc == 0 must miss empty slot 0 first, populate, and hit on retry */
+  for (int i = 0; i < 2; i++) {{
+    f = recomp_lookup_fn(0x{pc0:X}ULL);
+    if (!f || f(&api, regs, 0) != 1ULL) return 10 + i;
+  }}
+  /* Colliding aligned PCs sharing the same cache slot must never alias */
+  f = recomp_lookup_fn(0x{pc_a:X}ULL);
+  if (!f || f(&api, regs, 0) != 2ULL) return 20;
+  f = recomp_lookup_fn(0x{pc_a:X}ULL);
+  if (!f || f(&api, regs, 0) != 2ULL) return 21;
+  f = recomp_lookup_fn(0x{pc_b:X}ULL);
+  if (!f || f(&api, regs, 0) != 3ULL) return 22;
+  f = recomp_lookup_fn(0x{pc_b:X}ULL);
+  if (!f || f(&api, regs, 0) != 3ULL) return 23;
+  f = recomp_lookup_fn(0x{pc_a:X}ULL);
+  if (!f || f(&api, regs, 0) != 2ULL) return 24;
+  /* Unaligned and >42-bit PCs fall back to binary search cleanly */
+  f = recomp_lookup_fn(0x{pc_unaligned:X}ULL);
+  if (!f || f(&api, regs, 0) != 4ULL) return 30;
+  f = recomp_lookup_fn(0x{pc_high:X}ULL);
+  if (!f || f(&api, regs, 0) != 5ULL) return 31;
+  /* Missing PCs return NULL */
+  if (recomp_lookup_fn(0x{pc_a + 4:X}ULL) != 0) return 40;
+  if (recomp_lookup_fn(0x{pc_a + 8:X}ULL) != 0) return 41;
+  return 0;
+}}
+"""
+        res = _compile_and_run_lifted_c(harness)
+        self.assertEqual(res.returncode, 0)
 
 
 if __name__ == "__main__":

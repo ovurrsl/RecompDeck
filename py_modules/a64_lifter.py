@@ -4027,6 +4027,66 @@ UNRESOLVED_PC_TRAP_C = (
     'api->hle_log(2, "RECOMP", _m); __builtin_trap(); }\n'
 )
 
+RECOMP_LOOKUP_CACHE_SIZE = 32768
+
+
+def build_recomp_dispatch_c(pcs: Sequence[int]) -> str:
+    """Emit the sorted dispatch table, O(1) direct-mapped lookup cache, and recomp_call_pc."""
+    sorted_pcs = sorted(set(pcs))
+    decls = "\n".join(
+        f"uint64_t recomp_fn_{pc:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);"
+        for pc in sorted_pcs
+    )
+    entries = ",\n".join(f"  {{0x{pc:X}ULL, recomp_fn_{pc:010X}}}" for pc in sorted_pcs)
+    mask = RECOMP_LOOKUP_CACHE_SIZE - 1
+    return (
+        decls
+        + "\ntypedef uint64_t (*recomp_fn_t)(const RecompHostAPI_v1 *, uint64_t *, uint64_t);\n"
+        "typedef struct { uint64_t pc; recomp_fn_t fn; } recomp_dispatch_ent;\n"
+        f"static const recomp_dispatch_ent recomp_dispatch_table[] = {{\n{entries}\n}};\n"
+        # Pack (pc >> 2) [bits 63:24] and 1-based table index [bits 23:0] into a single
+        # 64-bit relaxed atomic slot so concurrent threads never read torn {pc, fn} pairs.
+        f"static uint64_t recomp_lookup_cache[{RECOMP_LOOKUP_CACHE_SIZE}U];\n"
+        "#ifdef _MSC_VER\n"
+        "#define RECOMP_LIKELY(x) (x)\n"
+        "#define RECOMP_ATOMIC_LOAD64(p) (*(volatile const uint64_t *)(p))\n"
+        "#define RECOMP_ATOMIC_STORE64(p, v) (*(volatile uint64_t *)(p) = (v))\n"
+        "#else\n"
+        "#define RECOMP_LIKELY(x) __builtin_expect(!!(x), 1)\n"
+        "#define RECOMP_ATOMIC_LOAD64(p) __atomic_load_n((p), __ATOMIC_RELAXED)\n"
+        "#define RECOMP_ATOMIC_STORE64(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)\n"
+        "#endif\n"
+        "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
+        "recomp_fn_t recomp_lookup_fn(uint64_t pc) {\n"
+        f"  uint32_t slot = (uint32_t)((pc >> 2) & {mask}U);\n"
+        "  if (RECOMP_LIKELY((pc & 3ULL) == 0ULL && (pc >> 42) == 0ULL)) {\n"
+        "    uint64_t ent = RECOMP_ATOMIC_LOAD64(&recomp_lookup_cache[slot]);\n"
+        "    uint64_t tag = (pc >> 2) << 24;\n"
+        "    if (RECOMP_LIKELY((ent & ~0xFFFFFFULL) == tag && (ent & 0xFFFFFFULL) != 0ULL)) {\n"
+        "      return recomp_dispatch_table[(uint32_t)(ent & 0xFFFFFFULL) - 1U].fn;\n"
+        "    }\n"
+        "  }\n"
+        "  unsigned lo = 0, hi = (unsigned)(sizeof(recomp_dispatch_table) / sizeof(recomp_dispatch_table[0]));\n"
+        "  while (lo < hi) {\n"
+        "    unsigned mid = lo + ((hi - lo) >> 1);\n"
+        "    if (recomp_dispatch_table[mid].pc == pc) {\n"
+        "      if ((pc & 3ULL) == 0ULL && (pc >> 42) == 0ULL && mid < 0xFFFFFFU - 1U) {\n"
+        "        uint64_t packed = ((pc >> 2) << 24) | (uint64_t)(mid + 1U);\n"
+        "        RECOMP_ATOMIC_STORE64(&recomp_lookup_cache[slot], packed);\n"
+        "      }\n"
+        "      return recomp_dispatch_table[mid].fn;\n"
+        "    }\n"
+        "    if (recomp_dispatch_table[mid].pc < pc) lo = mid + 1; else hi = mid;\n"
+        "  }\n"
+        "  return 0;\n"
+        "}\n"
+        "uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp) {\n"
+        "  if (api->snapshot_regs) api->snapshot_regs(x, sp, pc);\n"
+        "  recomp_fn_t f = recomp_lookup_fn(pc);\n"
+        + UNRESOLVED_PC_TRAP_C
+        + "  return f(api, x, sp);\n}"
+    )
+
 
 def lift_arm64_text_to_c(
     text_bytes: bytes,
@@ -4198,6 +4258,15 @@ def lift_arm64_text_to_c(
                 loc_lines.append(ln2)
             body_lines = loc_lines
 
+        body_text = "\n".join(body_lines)
+        uses_vreg = "recomp_v[" in body_text
+        if uses_vreg:
+            body_lines = [ln.replace("recomp_v[", "_rv[") for ln in body_lines]
+            body_text = "\n".join(body_lines)
+        needs_crypto_helpers = any(
+            tok in body_text
+            for tok in ("recomp_aes_", "recomp_pmull", "recomp_sha", "recomp_f16_to_f32")
+        )
         lines = [
             decls if fn_idx == 0 else f"uint64_t recomp_fn_{fn_pcs[0]:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);",
             f"uint64_t recomp_fn_{fn_pc:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp) {{",
@@ -4208,14 +4277,10 @@ def lift_arm64_text_to_c(
                 if used_regs
                 else ["  uint64_t *x = caller_x; /* single shared guest register file */"]
             ),
+            *(["  recomp_vreg_t * const _rv = recomp_v; (void)_rv;"] if uses_vreg else []),
             *(["  int fl_n = 0, fl_z = 0, fl_c = 0, fl_v = 0;",
                "  (void)fl_n; (void)fl_z; (void)fl_c; (void)fl_v;"] if reads_flags else []),
         ]
-        body_text = "\n".join(body_lines)
-        needs_crypto_helpers = any(
-            tok in body_text
-            for tok in ("recomp_aes_", "recomp_pmull", "recomp_sha", "recomp_f16_to_f32")
-        )
         lines.insert(0, "extern __thread recomp_vreg_t recomp_v[32];")
         lines.insert(0, "extern __thread uint64_t recomp_xaddr, recomp_xval, recomp_tpidr_el0;")
         lines.insert(0, (
@@ -4270,25 +4335,7 @@ def lift_arm64_text_to_c(
         f"  return (int)recomp_fn_{entry_pc:010X}(api, init_x, sp);\n"
         "}"
     )
-    entries = ",\n".join(f"  {{0x{pc:X}ULL, recomp_fn_{pc:010X}}}" for pc in sorted(fn_pcs))
-    dispatch = (
-        "\n".join(f"uint64_t recomp_fn_{pc:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);" for pc in fn_pcs)
-        + "\ntypedef uint64_t (*recomp_fn_t)(const RecompHostAPI_v1 *, uint64_t *, uint64_t);\n"
-        "typedef struct { uint64_t pc; recomp_fn_t fn; } recomp_dispatch_ent;\n"
-        f"static const recomp_dispatch_ent recomp_dispatch_table[] = {{\n{entries}\n}};\n"
-        "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
-        "recomp_fn_t recomp_lookup_fn(uint64_t pc) {\n"
-        "  unsigned lo = 0, hi = (unsigned)(sizeof(recomp_dispatch_table) / sizeof(recomp_dispatch_table[0]));\n"
-        "  while (lo < hi) { unsigned mid = (lo + hi) / 2;\n"
-        "    if (recomp_dispatch_table[mid].pc == pc) return recomp_dispatch_table[mid].fn;\n"
-        "    if (recomp_dispatch_table[mid].pc < pc) lo = mid + 1; else hi = mid; }\n"
-        "  return 0;\n}\n"
-        "uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp) {\n"
-        "  if (api->snapshot_regs) api->snapshot_regs(x, sp, pc);\n"
-        "  recomp_fn_t f = recomp_lookup_fn(pc);\n"
-        + UNRESOLVED_PC_TRAP_C +
-        "  return f(api, x, sp);\n}"
-    )
+    dispatch = build_recomp_dispatch_c(fn_pcs)
     c_funcs.append(
         "#ifndef RECOMP_VREG_DEFINED\n"
         "#define RECOMP_VREG_DEFINED\n"
