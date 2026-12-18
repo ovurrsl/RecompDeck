@@ -962,6 +962,31 @@ class OverrideTrampolinePatchTests(unittest.TestCase):
                 self.assertIn("-fno-sanitize=undefined", cmd)
                 self.assertIn("-fno-semantic-interposition", cmd)
 
+    def test_override_dispatch_uses_o1_cache_and_o3(self):
+        from patch_libgame_overrides import _compile_shard, build_override_dispatch_c
+
+        src = build_override_dispatch_c([0x7100000000, 0x7100000040])
+        self.assertIn("recomp_lookup_cache[32768U]", src)
+        self.assertIn("recomp_lookup_fn(uint64_t pc)", src)
+        self.assertIn("RECOMP_UNLIKELY(api->snapshot_regs)", src)
+
+        with tempfile.TemporaryDirectory() as td:
+            d_c = Path(td) / "override_dispatch.c"
+            d_o = Path(td) / "override_dispatch_opt.o"
+            d_c.write_bytes(src.encode("utf-8") + b" " * 2_600_000)
+            cmds = []
+
+            def fake_run(cmd, check=False):
+                cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch("patch_libgame_overrides.subprocess.run", side_effect=fake_run):
+                _compile_shard(("/usr/bin/zig", Path(td), d_c, d_o))
+            self.assertEqual(len(cmds), 1)
+            self.assertIn("-O3", cmds[0])
+            self.assertIn("-fno-sanitize=undefined", cmds[0])
+            self.assertIn("-fno-semantic-interposition", cmds[0])
+
     def test_lift_caches_tpidr_el0_in_leaf_fn(self):
         # MRS X0, TPIDR_EL0; MRS X1, TPIDR_EL0; RET
         code = struct.pack("<3I", 0xD53BD040, 0xD53BD041, 0xD65F03C0)

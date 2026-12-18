@@ -29,6 +29,7 @@ from a64_lifter import (  # noqa: E402
     GUEST_TLS_BASE,
     RECOMP_CRYPTO_HELPERS_C,
     UNRESOLVED_PC_TRAP_C,
+    build_recomp_dispatch_c,
     find_bitops_functions,
     find_crypto_dsp_functions,
     find_fpsimd_functions,
@@ -192,6 +193,16 @@ def build_shard_c_source(fn_defs: Sequence[Tuple[str, str]]) -> str:
         lines.append(body)
         lines.append("")
     return "\n".join(lines)
+
+
+def build_override_dispatch_c(pcs: Sequence[int]) -> str:
+    """Build O(1) direct-mapped `recomp_lookup_fn` + `recomp_call_pc` dispatch TU."""
+    return (
+        '#include "recomp_host_api.h"\n'
+        "#include <stdint.h>\n\n"
+        + build_recomp_dispatch_c(pcs)
+        + "\n"
+    )
 
 
 def build_override_globals_c(emit_tpidr_el0: bool, emit_call_pc: bool) -> str:
@@ -499,9 +510,14 @@ def _compile_shard(args: Tuple[str, Path, Path, Path]) -> Path:
     if o_path.is_file() and o_path.stat().st_size > 0 and o_path.stat().st_mtime >= c_path.stat().st_mtime:
         return o_path
     c_bytes = c_path.stat().st_size
-    # zig cc maps -O1 to Clang -O2, which goes superlinear (>4 min, >1.7 GB RSS)
-    # on giant lifted functions; drop only >2.5 MB shards to -O0 (still no UBSan).
-    opt_flag = "-O0" if c_bytes > 2_500_000 else "-O2"
+    if c_path.name == "override_dispatch.c":
+        # Dispatch table C file can exceed 10 MB of static entries while its two
+        # tiny functions (recomp_lookup_fn / recomp_call_pc) want full -O3.
+        opt_flag = "-O3"
+    else:
+        # zig cc maps -O1 to Clang -O2, which goes superlinear (>4 min, >1.7 GB RSS)
+        # on giant lifted functions; drop only >2.5 MB shards to -O0 (still no UBSan).
+        opt_flag = "-O0" if c_bytes > 2_500_000 else "-O2"
     subprocess.run(
         [
             zig_bin,
@@ -592,19 +608,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     need_tpidr_el0 = "recomp_tpidr_el0" not in all_cached_syms
     emit_call_pc = (not args.no_override_call_pc) and ("recomp_lookup_fn" in all_cached_syms)
-    if emit_call_pc:
-        print("[patch] Including recomp_call_pc override (UNRESOLVED_PC_TRAP_C)")
     if need_tpidr_el0:
         print("[patch] Defining missing TLS global recomp_tpidr_el0")
-
-    include_dir = REPO_ROOT / "native_runner" / "include"
-    compile_tasks: List[Tuple[str, Path, Path, Path]] = []
-
-    if need_tpidr_el0 or emit_call_pc:
         g_c = shard_dir / "override_globals.c"
         g_o = shard_dir / "override_globals_opt.o"
-        _write_text_if_changed(g_c, build_override_globals_c(need_tpidr_el0, emit_call_pc))
+        _write_text_if_changed(g_c, build_override_globals_c(True, False))
         compile_tasks.append((args.zig, include_dir, g_c, g_o))
+
+    if emit_call_pc:
+        dispatch_pcs = [pc for pc in all_pcs if f"recomp_fn_{pc:010X}" in all_cached_syms]
+        print(
+            f"[patch] Including O(1) dispatch override "
+            f"({len(dispatch_pcs)} PCs: recomp_lookup_fn + recomp_call_pc)"
+        )
+        d_c = shard_dir / "override_dispatch.c"
+        d_o = shard_dir / "override_dispatch_opt.o"
+        _write_text_if_changed(d_c, build_override_dispatch_c(dispatch_pcs))
+        compile_tasks.append((args.zig, include_dir, d_c, d_o))
 
     for shard_idx, off in enumerate(range(0, len(all_fn_defs), args.shard_size)):
         batch = all_fn_defs[off : off + args.shard_size]
@@ -622,6 +642,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     override_syms = {sym for sym, _ in all_fn_defs}
     if emit_call_pc:
         override_syms.add("recomp_call_pc")
+        override_syms.add("recomp_lookup_fn")
 
     link_chunks, weakened_count = weaken_colliding_objects(
         chunk_objs,
