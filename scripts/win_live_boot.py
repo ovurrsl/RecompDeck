@@ -162,13 +162,25 @@ def _stage_module_dir(work_dir: Path, mod_name: str, src_nso: Path) -> Path:
     return stage_dir
 
 
+_HORIZON_INIT_PREFIX = (
+    "_init_libc0",
+    "nnosInitialize",
+    "_init_libc1",
+    "nninitInitializeSdkModule",
+    "nninitStartup",
+    "_init_libc2",
+)
+_HORIZON_START_SYMS = frozenset((*_HORIZON_INIT_PREFIX, "nnMain"))
+
+
 def _collect_extra_starts(mod_info, data_bytes: bytes, ti, base: int) -> List[int]:
     starts = set()
     if mod_info.init_pc and 0 < mod_info.init_pc < ti.text_size:
         starts.add(base + mod_info.init_pc)
     for sym in mod_info.syms:
         if sym.shndx != 0 and 0 < sym.value < ti.text_size and (sym.value % 4) == 0:
-            if (sym.info & 0x0F) == 2:  # STT_FUNC
+            sym_type = sym.info & 0x0F
+            if sym_type == 2 or (sym_type == 0 and sym.name in _HORIZON_START_SYMS):
                 starts.add(base + sym.value)
     for r_off, r_type, _sym_idx, _addend in mod_info.rela_entries:
         if r_type in (R_AARCH64_ABS64, R_AARCH64_GLOB_DAT, R_AARCH64_JUMP_SLOT):
@@ -178,6 +190,130 @@ def _collect_extra_starts(mod_info, data_bytes: bytes, ti, base: int) -> List[in
                 if 0 < val < ti.text_size and (val % 4) == 0:
                     starts.add(base + val)
     return sorted(starts)
+
+
+def _collect_exported_symbols(
+    mod0_by_name: Dict[str, Tuple[int, object]],
+) -> Dict[str, int]:
+    """Collect exported symbol VAs across loaded modules (strong > weak > local)."""
+    ordered_names = [name for name, _ in MODULE_LAYOUT if name in mod0_by_name]
+    for name in mod0_by_name:
+        if name not in ordered_names:
+            ordered_names.append(name)
+
+    strong: Dict[str, int] = {}
+    weak: Dict[str, int] = {}
+    local: Dict[str, int] = {}
+    for mod_name in ordered_names:
+        base_va, mod0 = mod0_by_name[mod_name]
+        for sym in mod0.syms:
+            if not sym.name or sym.shndx == 0:
+                continue
+            va = sym.value if sym.shndx == 0xFFF1 else (base_va + sym.value)
+            bind = sym.info >> 4
+            if bind == 1:
+                strong.setdefault(sym.name, va)
+            elif bind == 2:
+                weak.setdefault(sym.name, va)
+            elif bind == 0 and sym.value != 0:
+                local.setdefault(sym.name, va)
+
+    exported = dict(strong)
+    for name, va in weak.items():
+        exported.setdefault(name, va)
+    for name, va in local.items():
+        exported.setdefault(name, va)
+    return exported
+
+
+def _collect_init_arrays(
+    mod0_by_name: Dict[str, Tuple[int, object]],
+) -> List[Dict[str, object]]:
+    """Collect DT_INIT_ARRAY descriptors in dependency order (sdk -> subsdk0 -> main)."""
+    init_arrays: List[Dict[str, object]] = []
+    for name in INIT_ORDER:
+        if name not in mod0_by_name:
+            continue
+        base_va, mod0 = mod0_by_name[name]
+        arr_off, arr_sz = mod0.init_array
+        if arr_off > 0 and arr_sz >= 8:
+            init_arrays.append(
+                {
+                    "module": name,
+                    "va_hex": f"0x{base_va + arr_off:X}",
+                    "count": arr_sz // 8,
+                }
+            )
+    return init_arrays
+
+
+def _build_entry_offs(
+    mod0_by_name: Dict[str, Tuple[int, object]],
+    exported_syms: Dict[str, int],
+    init_arrays: Sequence[Dict[str, object]],
+) -> List[str]:
+    """Build Horizon nn::init::Start entry sequence when available, else DT_INIT fallback."""
+    if "nnosInitialize" in exported_syms and "nnMain" in exported_syms:
+        entry_offs: List[str] = []
+        for sym_name in _HORIZON_INIT_PREFIX:
+            va = exported_syms.get(sym_name)
+            if va:
+                entry_offs.append(f"va:0x{va:X}")
+        for name in INIT_ORDER:
+            if name not in mod0_by_name:
+                continue
+            base_va, mod0 = mod0_by_name[name]
+            if mod0.init_pc:
+                entry_offs.append(f"va:0x{base_va + mod0.init_pc:X}")
+        if init_arrays:
+            entry_offs.append("init_arrays")
+        entry_offs.append(f"va:0x{exported_syms['nnMain']:X}")
+        return entry_offs
+
+    entry_offs = []
+    for name in INIT_ORDER:
+        if name not in mod0_by_name:
+            continue
+        base_va, mod0 = mod0_by_name[name]
+        if mod0.init_pc:
+            entry_offs.append(f"0x{(base_va - MAIN_BASE) + mod0.init_pc:X}")
+    return entry_offs
+
+
+def build_runner_launch_cmd(
+    runner_exe: Path,
+    title_id: str,
+    output_dll: Path,
+    patches_path: Path,
+    manifest: Dict[str, object],
+    save_dir: Path,
+    headless: bool,
+) -> List[str]:
+    """Build the deck-recomp-runner.exe command line from the segments manifest."""
+    cmd = [
+        str(runner_exe),
+        "--title-id",
+        title_id,
+        "--lib",
+        str(output_dll),
+        "--patches",
+        str(patches_path),
+    ]
+    for item in manifest.get("loads", []):
+        cmd.extend(["--load", f"{item['path']}@{item['va_hex']}"])
+    for item in manifest.get("init_arrays", []):
+        cmd.extend(["--init-array", f"{item['va_hex']}:{item['count']}"])
+
+    romfs_resolved = manifest.get("romfs_dir")
+    if isinstance(romfs_resolved, str) and Path(romfs_resolved).is_dir():
+        cmd.extend(["--romfs", romfs_resolved])
+    else:
+        _log("warning: romfs directory not found; launching without --romfs")
+
+    cmd.extend(["--save-dir", str(save_dir)])
+    if not headless:
+        cmd.append("--windowed")
+    return cmd
 
 
 def ensure_win_runner_built(
@@ -276,18 +412,15 @@ def prepare_and_build_modules(
     _write_if_changed(patches_path, rdpa_blob)
     _log(f"[prep] patches.bin: {rdpa_stats}")
 
-    entry_offs: List[str] = []
-    for name in INIT_ORDER:
-        if name not in mod0_by_name:
-            continue
-        base_va, mod0 = mod0_by_name[name]
-        if mod0.init_pc:
-            entry_offs.append(f"0x{(base_va - MAIN_BASE) + mod0.init_pc:X}")
+    exported_syms = _collect_exported_symbols(mod0_by_name)
+    init_arrays = _collect_init_arrays(mod0_by_name)
+    entry_offs = _build_entry_offs(mod0_by_name, exported_syms, init_arrays)
 
     manifest: Dict[str, object] = {
         "title_id": title_id,
         "loads": loads,
         "modules": modules_meta,
+        "init_arrays": init_arrays,
         "entry_offs": ",".join(entry_offs),
         "romfs_dir": str(romfs_dir.resolve()) if romfs_dir.is_dir() else None,
     }
@@ -465,29 +598,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             env.setdefault("RECOMPDECK_SDL3_PATH", str(sdl3_path))
 
-    cmd = [
-        str(runner_exe),
-        "--title-id",
-        title_id,
-        "--lib",
-        str(output_dll),
-        "--patches",
-        str(patches_path),
-    ]
-    for item in manifest.get("loads", []):
-        cmd.extend(["--load", f"{item['path']}@{item['va_hex']}"])
-
-    romfs_resolved = manifest.get("romfs_dir")
-    if isinstance(romfs_resolved, str) and Path(romfs_resolved).is_dir():
-        cmd.extend(["--romfs", romfs_resolved])
-    else:
-        _log("warning: romfs directory not found; launching without --romfs")
-
-    cmd.extend(["--save-dir", str(save_dir)])
     if args.headless:
         env["RECOMPDECK_HEADLESS"] = "1"
-    else:
-        cmd.append("--windowed")
+    cmd = build_runner_launch_cmd(
+        runner_exe=runner_exe,
+        title_id=title_id,
+        output_dll=output_dll,
+        patches_path=patches_path,
+        manifest=manifest,
+        save_dir=save_dir,
+        headless=args.headless,
+    )
 
     _log(f"Launching {runner_exe} (title={title_id}, save={save_dir})...")
     proc = subprocess.run(cmd, env=env)
