@@ -1401,8 +1401,9 @@ int _start(void) {
 
 const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
     { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+    { HLE_GUEST_USER_EXC_VA, HLE_GUEST_USER_EXC_SIZE },
 };
-const size_t GUEST_WINDOWS_COUNT = 1;
+const size_t GUEST_WINDOWS_COUNT = 2;
 
 int main(void) {
     uint64_t arena_sz = HLE_GUEST_STACK_BASE + HLE_GUEST_STACK_REGION_SIZE + 0x10000ULL;
@@ -1411,6 +1412,8 @@ int main(void) {
     if (arena == MAP_FAILED) return 90;
     if (mprotect(arena + HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE,
                  PROT_READ | PROT_WRITE) != 0) return 91;
+    if (mprotect(arena + HLE_GUEST_USER_EXC_VA, HLE_GUEST_USER_EXC_SIZE,
+                 PROT_READ | PROT_WRITE) != 0) return 92;
     hle_kernel_init(arena, arena_sz);
 
     /* Legacy convention: x0 == 6, x1 == 0 */
@@ -1462,6 +1465,7 @@ int main(void) {
         { 14ULL, 0ULL, 0x70000000ULL },
         { 15ULL, 0ULL, HLE_GUEST_STACK_REGION_SIZE },
         { 18ULL, 0ULL, 0x0100000000001000ULL },
+        { 20ULL, 0ULL, HLE_GUEST_USER_EXC_VA },
         { 21ULL, 0ULL, 4ULL * 1024ULL * 1024ULL * 1024ULL },
         { 22ULL, 0ULL, 0x4000000ULL },
         { 23ULL, 0ULL, 1ULL },
@@ -1649,6 +1653,19 @@ int main(void) {
     r[1] = 0x1000ULL;
     r[2] = 0x1000ULL;
     if (hle_svc_dispatch(HLE_SVC_MAP_SHARED_MEMORY, r) == 0ULL) return 78;
+
+    /* UserExceptionContextAddress (id=20) mapped RW page check via svcQueryMemory */
+    uint64_t qbase = 0;
+    uint32_t qperm = 0;
+    memset(r, 0, sizeof(r));
+    r[0] = qinfo; r[2] = HLE_GUEST_USER_EXC_VA + 0x1C0ULL;
+    if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL) return 79;
+    memcpy(&qbase, arena + qinfo + 0, 8);
+    memcpy(&qsz, arena + qinfo + 8, 8);
+    memcpy(&st, arena + qinfo + 16, 4);
+    memcpy(&qperm, arena + qinfo + 24, 4);
+    if (qbase != HLE_GUEST_USER_EXC_VA || qsz != HLE_GUEST_USER_EXC_SIZE ||
+        st != 2u || qperm != 3u) return 80;
 
     munmap(arena, arena_sz);
     printf("SVC_GET_INFO_OK\n");
@@ -2877,5 +2894,182 @@ int main(void) {
             self.assertIn("[LM] sev=2 tid=0x42 mod=core boot.cpp:42 main_init(): hello  world", res.stderr)
             self.assertIn("[LM] sev=1 tid=0x7 sys.c:99: fallback_a", res.stderr)
             self.assertNotIn("\x01", res.stderr)
+
+    def test_svc_get_info_user_exception_context_unit(self):
+        if sys.platform == "win32":
+            zig = _find_windows_zig()
+            if not zig:
+                self.skipTest("zig.exe not available on Windows")
+        else:
+            cc = shutil.which("gcc") or shutil.which("cc")
+            if not cc:
+                self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, 0x100000ULL },
+    { HLE_GUEST_USER_EXC_VA, HLE_GUEST_USER_EXC_SIZE },
+    { HLE_GUEST_TLS_BASE, 0x20000ULL },
+};
+const size_t GUEST_WINDOWS_COUNT = sizeof(GUEST_WINDOWS) / sizeof(GUEST_WINDOWS[0]);
+
+int hle_svc_am_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_fs_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_vi_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_media_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+void hle_svc_am_reset(void) {}
+void hle_fs_reset_state(void) {}
+void hle_vi_reset(void) {}
+void hle_nvdrv_reset(void) {}
+
+int main(void) {
+    if (HLE_GUEST_USER_EXC_VA == 0ULL || (HLE_GUEST_USER_EXC_VA & 0xFFFULL) != 0ULL) return 1;
+    if (HLE_GUEST_USER_EXC_VA + HLE_GUEST_USER_EXC_SIZE > HLE_GUEST_TLS_BASE) return 2;
+
+    const uint64_t arena_sz = HLE_GUEST_STACK_BASE + 0x200000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (arena == MAP_FAILED) return 3;
+
+    for (size_t i = 0; i < GUEST_WINDOWS_COUNT; i++) {
+        if (mprotect(arena + GUEST_WINDOWS[i].base, (size_t)GUEST_WINDOWS[i].size,
+                     PROT_READ | PROT_WRITE) != 0) {
+            return 4;
+        }
+    }
+    memset(arena + HLE_GUEST_USER_EXC_VA, 0, (size_t)HLE_GUEST_USER_EXC_SIZE);
+    for (size_t i = 0; i < (size_t)HLE_GUEST_USER_EXC_SIZE; i++) {
+        if (arena[HLE_GUEST_USER_EXC_VA + i] != 0u) return 5;
+    }
+
+    hle_kernel_init(arena, arena_sz);
+
+    uint64_t r[8];
+    memset(r, 0, sizeof(r));
+    r[0] = HLE_GUEST_STACK_BASE + 0x1000ULL;
+    r[1] = 20ULL; /* UserExceptionContextAddress */
+    r[2] = 0xFFFF8001ULL;
+    r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_GET_INFO, r) != 0ULL || r[0] != 0ULL) return 6;
+    if (r[1] == 0ULL || (r[1] & 0xFFFULL) != 0ULL || r[1] != HLE_GUEST_USER_EXC_VA) return 7;
+
+    if (!hle_is_guest_range_mapped(r[1], HLE_GUEST_USER_EXC_SIZE)) return 8;
+    if (hle_is_guest_range_mapped(r[1], HLE_GUEST_USER_EXC_SIZE + 1ULL)) return 9;
+
+    /* Simulate SetUserExceptionHandler write at [addr + 0x1C0] */
+    uint64_t w0 = 0x1122334455667788ULL;
+    uint64_t w1 = 0x99AABBCCDDEEFF00ULL;
+    memcpy(arena + r[1] + 0x1C0ULL, &w0, 8);
+    memcpy(arena + r[1] + 0x1C8ULL, &w1, 8);
+    uint64_t got0 = 0, got1 = 0;
+    memcpy(&got0, arena + HLE_GUEST_USER_EXC_VA + 0x1C0ULL, 8);
+    memcpy(&got1, arena + HLE_GUEST_USER_EXC_VA + 0x1C8ULL, 8);
+    if (got0 != w0 || got1 != w1) return 10;
+
+    uint64_t qinfo = HLE_GUEST_STACK_BASE + 0x2000ULL;
+    uint64_t qbase = 0, qsize = 0;
+    uint32_t qstate = 0, qperm = 0;
+
+    /* Query exact base and interior offset +0x1C0: both report mapped RW page */
+    const uint64_t query_addrs[2] = { HLE_GUEST_USER_EXC_VA, HLE_GUEST_USER_EXC_VA + 0x1C0ULL };
+    for (size_t i = 0; i < 2; i++) {
+        memset(r, 0, sizeof(r));
+        r[0] = qinfo;
+        r[2] = query_addrs[i];
+        if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL || r[0] != 0ULL) return 11;
+        memcpy(&qbase, arena + qinfo + 0, 8);
+        memcpy(&qsize, arena + qinfo + 8, 8);
+        memcpy(&qstate, arena + qinfo + 16, 4);
+        memcpy(&qperm, arena + qinfo + 24, 4);
+        if (qbase != HLE_GUEST_USER_EXC_VA || qsize != HLE_GUEST_USER_EXC_SIZE ||
+            qstate != 2u || qperm != 3u) {
+            return 12;
+        }
+    }
+
+    /* Compare against HLE_GUEST_TLS_BASE window reporting */
+    uint64_t tls_base = 0, tls_size = 0;
+    uint32_t tls_state = 0, tls_perm = 0;
+    memset(r, 0, sizeof(r));
+    r[0] = qinfo;
+    r[2] = HLE_GUEST_TLS_BASE;
+    if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL) return 13;
+    memcpy(&tls_base, arena + qinfo + 0, 8);
+    memcpy(&tls_size, arena + qinfo + 8, 8);
+    memcpy(&tls_state, arena + qinfo + 16, 4);
+    memcpy(&tls_perm, arena + qinfo + 24, 4);
+    if (tls_base != HLE_GUEST_TLS_BASE || tls_size != 0x20000ULL ||
+        tls_state != qstate || tls_perm != qperm) {
+        return 14;
+    }
+
+    /* Page immediately preceding HLE_GUEST_USER_EXC_VA remains Free */
+    memset(r, 0, sizeof(r));
+    r[0] = qinfo;
+    r[2] = HLE_GUEST_USER_EXC_VA - 0x1000ULL;
+    if (hle_svc_dispatch(HLE_SVC_QUERY_MEMORY, r) != 0ULL) return 15;
+    memcpy(&qbase, arena + qinfo + 0, 8);
+    memcpy(&qsize, arena + qinfo + 8, 8);
+    memcpy(&qstate, arena + qinfo + 16, 4);
+    memcpy(&qperm, arena + qinfo + 24, 4);
+    if (qbase != HLE_GUEST_USER_EXC_VA - 0x1000ULL || qsize != 0x1000ULL ||
+        qstate != 0u || qperm != 0u) {
+        return 16;
+    }
+
+    munmap(arena, (size_t)arena_sz);
+    printf("USER_EXC_CONTEXT_UNIT_OK\n");
+    return 0;
+}
+"""
+        srcs = [
+            str(RUNNER_DIR / "src" / "hle_kernel.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_mem.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_svc_sys.c"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_user_exc_ctx.c"
+            c_file.write_text(harness, encoding="utf-8")
+            if sys.platform == "win32":
+                exe_file = tdp / "test_user_exc_ctx.exe"
+                cmd = [
+                    str(zig), "cc", "-target", "x86_64-windows-gnu",
+                    "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *srcs,
+                    "-lws2_32", "-o", str(exe_file),
+                ]
+                subprocess.check_call(cmd)
+                out = subprocess.check_output([str(exe_file)], text=True).strip()
+            else:
+                bin_file = tdp / "test_user_exc_ctx"
+                cmd = [
+                    cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *srcs,
+                    "-ldl", "-lm", "-o", str(bin_file),
+                ]
+                subprocess.check_call(cmd)
+                out = subprocess.check_output([str(bin_file)], text=True).strip()
+            self.assertIn("USER_EXC_CONTEXT_UNIT_OK", out)
 
 
