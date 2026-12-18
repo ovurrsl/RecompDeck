@@ -100,7 +100,7 @@ async def listen_for_ldn_beacons(
     port: int = 0,
     duration_sec: float = 0.15,
 ) -> List[LdnRoomBeacon]:
-    """Async ldn_mitm-compatible UDP LAN room scanner for Deck-to-Deck / Deck-to-Switch play."""
+    """Async ldn_mitm-compatible UDP LAN room scanner for Deck-to-Deck / Deck-to-console play."""
     loop = asyncio.get_running_loop()
     collector = _LdnBeaconCollector()
     transport, _ = await loop.create_datagram_endpoint(

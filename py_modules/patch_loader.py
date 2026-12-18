@@ -13,7 +13,7 @@ class PatchEntry:
 
 def parse_pchtxt(pchtxt_path: Path) -> List[PatchEntry]:
     """
-    Parse a Switch .pchtxt file into (offset, bytes) entries for runtime patching
+    Parse an ARM64 .pchtxt file into (offset, bytes) entries for runtime patching
     without recompiling libgame.so.
     """
     entries: List[PatchEntry] = []
@@ -108,7 +108,7 @@ def build_patch_script_bytes(entries: List[PatchEntry], base_addr: int) -> bytes
 
 def collect_title_patch_script(mods_dir: Path, base_addr: int) -> Tuple[bytes, int]:
     """
-    Discover *.pchtxt/*.ips mods in <title>/mods/ (Switch mod layout), parse
+    Discover *.pchtxt/*.ips mods in <title>/mods/ (title mod layout), parse
     them, and build one runner patch script. Malformed mod files are skipped
     so a single bad mod can never block launching a working title.
     Returns (script_bytes, mod_files_applied); script is b"" when no mods.

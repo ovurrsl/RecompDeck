@@ -1,4 +1,4 @@
-"""nnrtld (Nintendo SDK runtime loader) metadata parsing for NSO modules.
+"""nnrtld (Horizon SDK runtime loader) metadata parsing for NSO modules.
 
 An NSO ``.text`` starts with three u32 words (the loader header):
 ``version``, ``dynamic_off`` (offset of the MOD0/dynamic metadata inside the
@@ -21,8 +21,8 @@ table live in ``.rodata``.  Their exact offsets are not described by a field
 we could rely on across titles, so they are located structurally: the
 string table is the longest run of symbol-like C strings, and the symbol
 table is the stride-24 run of entries whose name offsets land exactly on
-string starts in that table.  Everything here is verified against the
-retail BOTW ``main`` module (1621 dynamic entries, 510 symbols).
+string starts in that table.  Everything here is verified against a
+large retail ``main`` module (1621 dynamic entries, 510 symbols).
 """
 
 from __future__ import annotations
@@ -256,7 +256,7 @@ def parse_dynamic_entries(
     # Loader header words: [version, mod0_off, dynamic_off].  A small header
     # (1-2 words: a count-like 0x14 word, sometimes a (5, 22) pair) sits
     # between dynamic_off and the first 24-byte entry; the exact gap varies
-    # by module (BOTW main/subsdk0: 4 bytes, sdk: 8 bytes).  Try the
+    # by module (some main/subsdk0 modules: 4 bytes, sdk: 8 bytes).  Try the
     # plausible gaps and keep the longest valid run.
     _version, _mod0_off, dynamic_off = struct.unpack_from("<3I", text, 0)
     data_lo = data_mem_offset

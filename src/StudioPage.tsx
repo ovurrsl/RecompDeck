@@ -101,12 +101,12 @@ export const StudioPage: React.FC = () => {
     <div style={{ padding: "48px 32px", color: "#fff" }}>
       <h1>RecompDeck Studio</h1>
       <p style={{ opacity: 0.8 }}>
-        100% Native Linux ELF Static Recompilation (RADV Vulkan, -Wl,-Bsymbolic, Zero Proton, Firmware-Free Boot).
+        100% Native Linux ELF Static Recompilation (RADV Vulkan, -Wl,-Bsymbolic, Direct SteamOS Execution, Firmware-Free Boot).
       </p>
       {!keysPresent && (
         <div style={{ padding: "12px", background: "#3a2518", borderRadius: "6px", marginBottom: "16px" }}>
           <strong>First-Run Setup:</strong> Place user-provided <code>prod.keys</code> in{" "}
-          <code>/home/deck/homebrew/data/RecompDeck/keys/prod.keys</code> or use 1-Click EmuDeck Import below.
+          <code>/home/deck/homebrew/data/RecompDeck/keys/prod.keys</code> or use 1-Click Local Import below.
         </div>
       )}
 
@@ -138,7 +138,7 @@ export const StudioPage: React.FC = () => {
               });
             }}
           >
-            1-Click Import from EmuDeck / Yuzu / Ryujinx / Eden
+            1-Click Import from Local Emulator Folders
           </ButtonItem>
         </PanelSectionRow>
         {importNote && (

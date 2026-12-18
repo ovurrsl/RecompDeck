@@ -12,9 +12,9 @@ ACHIEVEMENTS_SCHEMA_VERSION = "recomplauncher.achievements.v1"
 
 # Titles with fixed 60Hz physics loops that slow down at 40Hz Gamescope refresh
 KNOWN_FIXED_60HZ_TITLES = {
-    "0100152000022000",  # Mario Kart 8 Deluxe
-    "01006A800016E000",  # Super Smash Bros. Ultimate
-    "0100000000010000",  # Super Mario Odyssey
+    "0100152000022000",  # Fixed-60Hz physics title
+    "01006A800016E000",  # Fixed-60Hz physics title
+    "0100000000010000",  # Fixed-60Hz physics title
 }
 
 
