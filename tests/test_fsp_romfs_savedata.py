@@ -694,7 +694,7 @@ int main(void) {
 #include "hle_kernel.h"
 #include "hle/hle_services.h"
 
-#define CHECK(cond, code) do { if (!(cond)) { fprintf(stderr, "CHECK line %d code %d\n", __LINE__, (code)); return (code); } } while (0)
+#define CHECK(cond, code) do { if (!(cond)) { fprintf(stderr, "CHECK line %d code %d\n", __LINE__, (code)); exit(code); } } while (0)
 
 const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
     { HLE_GUEST_ASLR_BASE, 0x100000ULL },
@@ -800,6 +800,173 @@ int main(void) {
             env = dict(**__import__("os").environ, TEST_PATCH_DIR=str(patch_dir))
             out = subprocess.check_output([str(b_file)], env=env, text=True).strip()
             self.assertEqual(out, "PATCH_ROMFS_OK")
+
+    def test_dlc_data_storage_mount_and_safety(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("POSIX / Linux compiler test")
+        cc = _find_cc()
+        if not cc:
+            self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+#define CHECK(cond, code) do { if (!(cond)) { fprintf(stderr, "CHECK line %d code %d\n", __LINE__, (code)); exit(code); } } while (0)
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_ASLR_BASE, 0x100000ULL },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+static void check_dlc_read(uint8_t *arena, uint32_t h, const char *expected) {
+    size_t elen = strlen(expected);
+    uint8_t tls[0x100] = {0}, pay[64] = {0};
+    size_t pay_sz = 0;
+    uint32_t oh = 0, och = 0, ores = 0;
+    HleCmifCtx ctx;
+
+    /* GetSize(4) */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.handle = h;
+    ctx.cmd_id = 4u;
+    ctx.tls_buf = tls;
+    ctx.tls_len = sizeof(tls);
+    ctx.payload = pay;
+    ctx.payload_sz = &pay_sz;
+    ctx.out_handle = &oh;
+    ctx.out_copy_handle = &och;
+    ctx.out_result = &ores;
+    CHECK(hle_svc_fs_dispatch(&ctx) == 1 && ores == 0u, 20);
+    uint64_t sz = 0;
+    memcpy(&sz, pay, 8);
+    CHECK(sz == (uint64_t)elen, 21);
+
+    /* Read(0) */
+    memset(&ctx, 0, sizeof(ctx));
+    memset(tls, 0, sizeof(tls));
+    uint64_t foff = 0ULL, fsz = (uint64_t)elen;
+    memcpy(tls + 16u, &foff, 8);
+    memcpy(tls + 24u, &fsz, 8);
+    ctx.handle = h;
+    ctx.cmd_id = 0u;
+    ctx.tls_buf = tls;
+    ctx.tls_len = sizeof(tls);
+    ctx.b_bufs[0].addr = HLE_GUEST_ASLR_BASE + 0x1000ULL;
+    ctx.b_bufs[0].size = (uint64_t)elen;
+    ctx.nb = 1u;
+    ctx.payload = pay;
+    ctx.payload_sz = &pay_sz;
+    ctx.out_handle = &oh;
+    ctx.out_copy_handle = &och;
+    ctx.out_result = &ores;
+    CHECK(hle_svc_fs_dispatch(&ctx) == 1 && ores == 0u, 22);
+    CHECK(memcmp(arena + HLE_GUEST_ASLR_BASE + 0x1000ULL, expected, elen) == 0, 23);
+    CHECK(hle_fs_close_handle(h) == 1, 24);
+}
+
+static int open_dlc(uint64_t data_id, uint32_t *out_handle, uint32_t *out_res) {
+    uint8_t tls[0x100] = {0}, pay[64] = {0};
+    size_t pay_sz = 0;
+    uint32_t och = 0;
+    memcpy(tls + 24u, &data_id, 8);
+    HleCmifCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.handle = HLE_HANDLE_FSP_SRV;
+    ctx.cmd_id = 202u; /* OpenDataStorageByDataId */
+    ctx.tls_buf = tls;
+    ctx.tls_len = sizeof(tls);
+    ctx.payload = pay;
+    ctx.payload_sz = &pay_sz;
+    ctx.out_handle = out_handle;
+    ctx.out_copy_handle = &och;
+    ctx.out_result = out_res;
+    return hle_svc_fs_dispatch(&ctx);
+}
+
+int main(void) {
+    const uint64_t arena_sz = 0x20000000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    CHECK(arena != MAP_FAILED, 1);
+    hle_kernel_init(arena, arena_sz);
+
+    uint32_t h = 0, res = 0;
+    /* Unset RECOMPDECK_DLC_DIR & RECOMPDECK_DATA_DIR -> 0x202 */
+    unsetenv("RECOMPDECK_DLC_DIR");
+    unsetenv("RECOMPDECK_DATA_DIR");
+    unsetenv("RECOMPDECK_DLC_BASE_ID");
+    unsetenv("RECOMPDECK_TITLE_ID");
+    CHECK(open_dlc(0x0100000000002001ULL, &h, &res) == 1 && res == 0x202u, 2);
+
+    const char *dlc_dir = getenv("TEST_DLC_DIR");
+    CHECK(dlc_dir != NULL, 3);
+    CHECK(setenv("RECOMPDECK_DLC_DIR", dlc_dir, 1) == 0, 4);
+    CHECK(setenv("RECOMPDECK_DLC_BASE_ID", "0x0100000000003000", 1) == 0, 5);
+
+    /* Out-of-range / below base_id -> 0x202 */
+    CHECK(open_dlc(0x0100000000002FFFULL, &h, &res) == 1 && res == 0x202u, 6);
+    CHECK(open_dlc(0x0100000000020000ULL, &h, &res) == 1 && res == 0x202u, 7);
+
+    /* Missing index -> 0x202 */
+    CHECK(open_dlc(0x0100000000003009ULL, &h, &res) == 1 && res == 0x202u, 8);
+
+    /* DLC 1: 1.bin */
+    h = 0; res = 1u;
+    CHECK(open_dlc(0x0100000000003001ULL, &h, &res) == 1 && res == 0u && h >= 0x5000u, 9);
+    check_dlc_read(arena, h, "DLC_BIN_ONE");
+
+    /* DLC 2: 2/romfs.bin */
+    h = 0; res = 1u;
+    CHECK(open_dlc(0x0100000000003002ULL, &h, &res) == 1 && res == 0u && h >= 0x5000u, 10);
+    check_dlc_read(arena, h, "DLC_DIR_TWO_ROMFS");
+
+    /* DLC 0xA: 0100ABCD00000000_dlc_10/romfs.bin (discovered by suffix scan) */
+    h = 0; res = 1u;
+    CHECK(open_dlc(0x010000000000300AULL, &h, &res) == 1 && res == 0u && h >= 0x5000u, 11);
+    check_dlc_read(arena, h, "DLC_TITLE_PREFIXED_TEN");
+
+    /* Path-traversal env value safely returns 0x202 */
+    CHECK(setenv("RECOMPDECK_TITLE_ID", "../escape", 1) == 0, 12);
+    CHECK(open_dlc(0x0100000000003008ULL, &h, &res) == 1 && res == 0x202u, 13);
+
+    munmap(arena, (size_t)arena_sz);
+    printf("DLC_STORAGE_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            dlc_dir = tdp / "dlc"
+            dlc_dir.mkdir()
+            (dlc_dir / "1.bin").write_bytes(b"DLC_BIN_ONE")
+            (dlc_dir / "2").mkdir()
+            (dlc_dir / "2" / "romfs.bin").write_bytes(b"DLC_DIR_TWO_ROMFS")
+            (dlc_dir / "0100ABCD00000000_dlc_10").mkdir()
+            (dlc_dir / "0100ABCD00000000_dlc_10" / "romfs.bin").write_bytes(b"DLC_TITLE_PREFIXED_TEN")
+
+            c_file = tdp / "test_dlc_fs.c"
+            b_file = tdp / "test_dlc_fs"
+            c_file.write_text(harness, encoding="utf-8")
+            subprocess.check_call([
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                f"-I{RUNNER_DIR / 'include'}",
+                f"-I{RUNNER_DIR / 'deck_hw'}",
+                f"-I{RUNNER_DIR / 'src'}",
+                str(c_file),
+                str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+                *HLE_SRCS,
+                "-o", str(b_file),
+            ])
+            env = dict(**__import__("os").environ, TEST_DLC_DIR=str(dlc_dir))
+            out = subprocess.check_output([str(b_file)], env=env, text=True).strip()
+            self.assertEqual(out, "DLC_STORAGE_OK")
 
 
 if __name__ == "__main__":
