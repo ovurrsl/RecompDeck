@@ -10,6 +10,16 @@ Native `ARM64 -> x86_64` static recompilation engine and **Decky Loader** plugin
 - **Steam Deck OLED (90Hz / HDR):** OLED panel timing, power profile tuning, and high-refresh-rate frame pacing.
 - **Steam Machine (2026):** High-resolution Vulkan scaling and performance profiles for SteamOS living-room/desktop setups.
 
+## Verified Steam Deck Capabilities (`main`)
+- **Performance & Binary Footprint:** Progressed from `8.41 FPS` baseline to **`40.83 FPS` steady / `57.69 FPS` peak** (`24.35 ms` median, `0` errors, `0 svcBreak`) on Steam Deck RADV with `libgame_multi_opt2.so` (`2.5 GB -> 570 MB`, `0` UBSan, `0` TLSGD, `-O3` O(1) lookup cache).
+- **Vulkan & Macro JIT:** Persistent `VkPipelineCache` (`ms_pipe` **`161.9 ms -> 1.7 ms`**) and x86-64 MME Macro JIT via header-only `xbyak` (`FlushPendingMme` **`5.32% -> 1.37%`**, `ApplyMaxwellMethod` **`2.85% -> 1.14%`**).
+- **SteamOS Hardware & UX Integration:**
+  - Live Dual-LRA HD Haptics (Neptune `hidraw`, DualSense `hidraw`, and SDL3 rumble fallback).
+  - Live SDL3 motion/gyro (`SDL_SENSOR_ACCEL` / `SDL_SENSOR_GYRO` -> `npad[8]` `SixAxisSensorState` LIFO).
+  - Live docked `800p <-> 1080p` detection (`/sys/class/drm` HDMI/DP + `RECOMPDECK_FORCE_DOCKED=0|1`) with dynamic `appletOE` `OperationModeChanged` / `PerformanceModeChanged` notifications and built-in P2 demotion.
+  - Rate-limited 1 Hz SteamOS live telemetry (`APU W | °C | Bat% | GPU/CPU MHz`) gated under Developer Mode in the Decky drawer.
+- **Storage, Audio & Font Services:** Crash-safe save flush (`hle_fs_flush_all` + `atomic_save_commit_all` + async-signal-safe `SIGTERM`/`SIGINT`/window-close wakeup), `pl:u` SteamOS TTF font loader, `audren` mix routing / BufferMixer / Biquad / Delay DSP with NaN-safe sink clamping, and `RECOMPDECK_PATCH_ROMFS_DIR` read-only patch RomFS overlay.
+
 ## Repository Layout
 - `native_runner/` — Native C/C++ runtime, Vulkan GPU executor (`gpu_edenvk/`), hardware layer (`deck_hw/`), and OS service bridges (`src/hle/`).
 - `py_modules/` — ARM64-to-C99 lifter, virtual filesystem (`PFS0`/`NSO0`), build pipeline, and Decky backend helpers.
