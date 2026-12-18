@@ -1,0 +1,46 @@
+name: New Task / Feature
+description: Open a development or cleanup task.
+title: "[Task] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+    validations:
+      required: true
+
+  - type: textarea
+    id: tasks
+    attributes:
+      label: Tasks
+      description: List items step by step with file paths.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: Acceptance criteria
+      placeholder: Tests passing, builds on Steam Deck, etc.
+    validations:
+      required: true
+
+  - type: input
+    id: related
+    attributes:
+      label: Related issue / PR
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: rule_checks
+    attributes:
+      label: Rule checks
+      options:
+        - label: Not targeting Windows; SteamOS / Linux only
+          required: true
+        - label: Skills and rule files not modified without asking the user
+          required: true
+        - label: No unused files added to the repository
+          required: true
