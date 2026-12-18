@@ -81,7 +81,14 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "TransitionRtDepthLayout",
             "swizzled_proxies",
             "bool depth_only = false",
-            "rt_cache.size() >= 128u",
+            "rt_cache.size() >= 512u",
+            "vkCreatePipelineCache",
+            "vkDestroyPipelineCache",
+            "compute_tsc_addr",
+            "compute_tic_addr",
+            "compute_tex_cb_index",
+            "VK_FORMAT_B10G11R11_UFLOAT_PACK32",
+            "edenvk_test_compute_qmd_upload_preserves_tex_cache",
             "MapMaxwellCompareToShader",
             "EvaluateRenderEnable",
             "0x056Eu",
@@ -2667,6 +2674,112 @@ int main() {
             subprocess.check_call(cmd)
             out = subprocess.check_output([str(bin_path)], text=True)
             self.assertIn("ZETA_ENABLE_VS_LINE_WIDTH_OK", out)
+
+    def test_compute_qmd_upload_preserves_tex_cache(self) -> None:
+        if sys.platform == "win32":
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "build_win_runner", REPO_ROOT / "scripts" / "build_win_runner.py"
+            )
+            mod = importlib.util.module_from_spec(spec)
+            assert spec.loader is not None
+            spec.loader.exec_module(mod)
+            try:
+                zig_bin = mod.discover_zig()
+            except FileNotFoundError:
+                self.skipTest("Zig not found on Windows")
+            obj_dir = RUNNER_DIR / "build_obj_win"
+        else:
+            cxx = shutil.which("g++") or shutil.which("c++")
+            if not cxx:
+                self.skipTest("No C++ compiler available")
+            obj_dir = RUNNER_DIR / "build_obj"
+
+        if not obj_dir.exists():
+            self.skipTest(f"{obj_dir} not built yet")
+
+        objs = [
+            str(p)
+            for p in sorted(obj_dir.rglob("*.o"))
+            if p.name != "main.o"
+        ]
+        if not objs:
+            self.skipTest(f"No object files in {obj_dir}")
+
+        harness = r"""
+#include <cstdio>
+#include <cstring>
+
+#include "gpu_edenvk.h"
+#include "edenvk_maxwell_gpu.h"
+
+int main() {
+    EdenVkContext vctx{};
+    std::memset(&vctx, 0, sizeof(vctx));
+    if (edenvk_init_device(&vctx) != 0) {
+        return 10;
+    }
+    const int rc = edenvk_test_compute_qmd_upload_preserves_tex_cache(&vctx);
+    edenvk_destroy_device(&vctx);
+    return rc == 0 ? 0 : 11;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cpp_path = tdp / "compute_qmd_tex_cache_test.cpp"
+            cpp_path.write_text(harness, encoding="utf-8")
+
+            if sys.platform == "win32":
+                rsp_path = tdp / "objs.rsp"
+                rsp_path.write_text(
+                    "\n".join(Path(p).as_posix() for p in objs) + "\n",
+                    encoding="utf-8",
+                )
+                bin_path = tdp / "compute_qmd_tex_cache_test.exe"
+                cmd = [
+                    str(zig_bin),
+                    "c++",
+                    "-target", "x86_64-windows-gnu",
+                    "-std=c++20",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-DFMT_HEADER_ONLY",
+                    "-DVK_NO_PROTOTYPES",
+                    "-DWIN32_LEAN_AND_MEAN",
+                    "-DNOMINMAX",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{GPU_DIR}",
+                    str(cpp_path),
+                    f"@{rsp_path.as_posix()}",
+                    "-luser32", "-lkernel32", "-lole32", "-lwinmm", "-luuid", "-lgdi32",
+                    "-o", str(bin_path),
+                ]
+            else:
+                bin_path = tdp / "compute_qmd_tex_cache_test"
+                cmd = [
+                    cxx,
+                    "-std=c++20",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-pthread",
+                    "-DFMT_HEADER_ONLY",
+                    "-DVK_NO_PROTOTYPES",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{GPU_DIR}",
+                    str(cpp_path),
+                    *objs,
+                    "-ldl", "-lm",
+                    "-o", str(bin_path),
+                ]
+            subprocess.check_call(cmd)
+            out = subprocess.check_output([str(bin_path)], text=True)
+            self.assertIn("COMPUTE_QMD_UPLOAD_PRESERVES_TEX_CACHE_OK", out)
 
 
 if __name__ == "__main__":

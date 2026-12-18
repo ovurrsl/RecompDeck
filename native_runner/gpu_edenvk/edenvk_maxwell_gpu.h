@@ -68,6 +68,10 @@ int edenvk_run_maxwell_3d_selftest(EdenVkContext *vk_ctx);
    alpha blending, and back-face culling on AMD RADV. */
 int edenvk_run_maxwell_tex_selftest(EdenVkContext *vk_ctx);
 
+/* Compute QMD Upload Self-test: verifies 0xB1C0 Inline-To-Memory QMD upload and 0x00AF launch
+   preserve dma_generation and cached textures without triggering texture re-upload. */
+int edenvk_test_compute_qmd_upload_preserves_tex_cache(EdenVkContext *vk_ctx);
+
 #ifdef __cplusplus
 }
 #endif
