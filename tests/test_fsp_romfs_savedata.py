@@ -677,6 +677,130 @@ int main(void) {
         self.assertIn("g_signal_stop_efd", main_c)
         self.assertIn("host_flush_saves()", main_c)
 
+    def test_patch_romfs_storage_env_overlay(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("POSIX / Linux compiler test")
+        cc = _find_cc()
+        if not cc:
+            self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+#define CHECK(cond, code) do { if (!(cond)) { fprintf(stderr, "CHECK line %d code %d\n", __LINE__, (code)); return (code); } } while (0)
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_ASLR_BASE, 0x100000ULL },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+int main(void) {
+    const uint64_t arena_sz = 0x20000000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    CHECK(arena != MAP_FAILED, 1);
+    hle_kernel_init(arena, arena_sz);
+
+    uint8_t tls[0x100] = {0};
+    uint8_t pay[64] = {0};
+    size_t pay_sz = 0;
+    uint32_t out_h = 0, out_ch = 0, out_res = 0;
+    HleCmifCtx ctx;
+
+    /* Unset RECOMPDECK_PATCH_ROMFS_DIR -> FS_RESULT_PATH_NOT_FOUND (0x202) */
+    unsetenv("RECOMPDECK_PATCH_ROMFS_DIR");
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.handle = HLE_HANDLE_FSP_SRV;
+    ctx.cmd_id = 203u; /* OpenPatchDataStorageByCurrentProcess */
+    ctx.tls_buf = tls;
+    ctx.tls_len = sizeof(tls);
+    ctx.payload = pay;
+    ctx.payload_sz = &pay_sz;
+    ctx.out_handle = &out_h;
+    ctx.out_copy_handle = &out_ch;
+    ctx.out_result = &out_res;
+    CHECK(hle_svc_fs_dispatch(&ctx) == 1 && out_res == 0x202u, 2);
+
+    /* With RECOMPDECK_PATCH_ROMFS_DIR set -> returns valid read-only IStorage */
+    const char *patch_dir = getenv("TEST_PATCH_DIR");
+    CHECK(patch_dir != NULL, 3);
+    CHECK(setenv("RECOMPDECK_PATCH_ROMFS_DIR", patch_dir, 1) == 0, 4);
+    out_h = 0; out_res = 1u;
+    CHECK(hle_svc_fs_dispatch(&ctx) == 1 && out_res == 0u && out_h >= 0x5000u, 5);
+    uint32_t patch_h = out_h;
+
+    /* GetSize(4) == 20 bytes */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.handle = patch_h;
+    ctx.cmd_id = 4u;
+    ctx.tls_buf = tls;
+    ctx.tls_len = sizeof(tls);
+    ctx.payload = pay;
+    ctx.payload_sz = &pay_sz;
+    ctx.out_handle = &out_h;
+    ctx.out_copy_handle = &out_ch;
+    ctx.out_result = &out_res;
+    CHECK(hle_svc_fs_dispatch(&ctx) == 1 && out_res == 0u, 6);
+    uint64_t psz = 0;
+    memcpy(&psz, pay, 8);
+    CHECK(psz == 20ULL, 7);
+
+    /* Read(0) via b_bufs[0] */
+    memset(&ctx, 0, sizeof(ctx));
+    memset(tls, 0, sizeof(tls));
+    uint64_t foff = 0ULL, fsz = 20ULL;
+    memcpy(tls + 16u, &foff, 8);
+    memcpy(tls + 24u, &fsz, 8);
+    ctx.handle = patch_h;
+    ctx.cmd_id = 0u;
+    ctx.tls_buf = tls;
+    ctx.tls_len = sizeof(tls);
+    ctx.b_bufs[0].addr = HLE_GUEST_ASLR_BASE + 0x1000ULL;
+    ctx.b_bufs[0].size = 20ULL;
+    ctx.nb = 1u;
+    ctx.payload = pay;
+    ctx.payload_sz = &pay_sz;
+    ctx.out_handle = &out_h;
+    ctx.out_copy_handle = &out_ch;
+    ctx.out_result = &out_res;
+    CHECK(hle_svc_fs_dispatch(&ctx) == 1 && out_res == 0u, 8);
+    CHECK(memcmp(arena + HLE_GUEST_ASLR_BASE + 0x1000ULL, "PATCH_ROMFS_TEST_123", 20u) == 0, 9);
+
+    CHECK(hle_fs_close_handle(patch_h) == 1, 10);
+    munmap(arena, (size_t)arena_sz);
+    printf("PATCH_ROMFS_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            patch_dir = tdp / "patch_romfs"
+            patch_dir.mkdir()
+            (patch_dir / "romfs.bin").write_bytes(b"PATCH_ROMFS_TEST_123")
+            c_file = tdp / "test_patch_fs.c"
+            b_file = tdp / "test_patch_fs"
+            c_file.write_text(harness, encoding="utf-8")
+            subprocess.check_call([
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                f"-I{RUNNER_DIR / 'include'}",
+                f"-I{RUNNER_DIR / 'deck_hw'}",
+                f"-I{RUNNER_DIR / 'src'}",
+                str(c_file),
+                str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+                *HLE_SRCS,
+                "-o", str(b_file),
+            ])
+            env = dict(**__import__("os").environ, TEST_PATCH_DIR=str(patch_dir))
+            out = subprocess.check_output([str(b_file)], env=env, text=True).strip()
+            self.assertEqual(out, "PATCH_ROMFS_OK")
+
 
 if __name__ == "__main__":
     unittest.main()

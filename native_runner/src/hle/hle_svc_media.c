@@ -1161,6 +1161,14 @@ typedef struct {
     uint64_t last_wb_va;
 } MediaAudrenVoiceRuntime;
 
+#define MEDIA_AUDREN_MAX_EFFECTS 8u
+#define MEDIA_AUDREN_DELAY_CAP   2400u /* 50 ms stereo @ 48 kHz */
+
+typedef struct {
+    float z1[2];
+    float z2[2];
+} MediaAudrenBiquadState;
+
 typedef struct {
     int in_use;
     uint32_t handle;
@@ -1176,7 +1184,127 @@ typedef struct {
     uint32_t event_rh;
     uint64_t elapsed_frame_count;
     MediaAudrenVoiceRuntime voices[MEDIA_AUDREN_MAX_VOICES];
+    MediaAudrenBiquadState biquad[MEDIA_AUDREN_MAX_EFFECTS];
+    float delay_ring[MEDIA_AUDREN_DELAY_CAP * 2u];
+    uint32_t delay_pos;
 } MediaAudrenInstance;
+
+static float audren_sanitize_f32(float x) {
+    if (!(x == x) || x > 1.0e6f || x < -1.0e6f) return 0.0f;
+    return x;
+}
+
+static float audren_clamp_pcm_f32(float x) {
+    x = audren_sanitize_f32(x);
+    if (x > 1.0f) return 1.0f;
+    if (x < -1.0f) return -1.0f;
+    return x;
+}
+
+static void audren_apply_mix_routing(
+    const uint8_t *in_mem,
+    size_t in_sz,
+    size_t in_mix_off,
+    uint32_t in_mixes_sz,
+    uint32_t sc,
+    float *mix_lr
+) {
+    if (!in_mem || in_mixes_sz < 0x10u || in_mix_off > in_sz || (size_t)in_mixes_sz > in_sz - in_mix_off) {
+        return;
+    }
+    const uint8_t *mptr = in_mem + in_mix_off;
+    uint8_t mix_in_use = mptr[0x04];
+    float mix_vol = media_read_f32(mptr + 0x00u);
+    if (!mix_in_use) return;
+    mix_vol = audren_sanitize_f32(mix_vol);
+    if (mix_vol < 0.0f || mix_vol > 4.0f) return;
+    for (uint32_t i = 0u; i < sc * 2u; i++) {
+        mix_lr[i] = audren_sanitize_f32(mix_lr[i] * mix_vol);
+    }
+}
+
+static void audren_apply_effects(
+    MediaAudrenInstance *inst,
+    const uint8_t *in_mem,
+    size_t in_sz,
+    size_t in_effect_off,
+    uint32_t effect_cnt,
+    size_t effect_stride,
+    uint32_t sc,
+    float *mix_lr
+) {
+    if (!inst || !in_mem || effect_cnt == 0u || effect_stride < 0x38u || in_effect_off > in_sz) {
+        return;
+    }
+    uint32_t limit = (effect_cnt < MEDIA_AUDREN_MAX_EFFECTS) ? effect_cnt : MEDIA_AUDREN_MAX_EFFECTS;
+    for (uint32_t e = 0u; e < limit; e++) {
+        size_t off = in_effect_off + (size_t)e * effect_stride;
+        if (effect_stride > in_sz - off) break;
+        const uint8_t *eptr = in_mem + off;
+        uint8_t type = eptr[0x00];
+        uint8_t enabled = eptr[0x01];
+        if (!enabled) continue;
+
+        if (type == 1u) { /* BufferMixer gain stage */
+            float gain = audren_sanitize_f32(media_read_f32(eptr + 0x20u));
+            if (gain >= 0.0f && gain <= 2.0f) {
+                for (uint32_t i = 0u; i < sc * 2u; i++) {
+                    mix_lr[i] = audren_sanitize_f32(mix_lr[i] * gain);
+                }
+            }
+        } else if (type == 6u) { /* BiquadFilter (Direct Form II Transposed) */
+            float b0 = audren_sanitize_f32(media_read_f32(eptr + 0x20u));
+            float b1 = audren_sanitize_f32(media_read_f32(eptr + 0x24u));
+            float b2 = audren_sanitize_f32(media_read_f32(eptr + 0x28u));
+            float a1 = audren_sanitize_f32(media_read_f32(eptr + 0x2Cu));
+            float a2 = audren_sanitize_f32(media_read_f32(eptr + 0x30u));
+            float mag_a = (a1 < 0.0f ? -a1 : a1) + (a2 < 0.0f ? -a2 : a2);
+            if ((b0 == 0.0f && b1 == 0.0f && b2 == 0.0f) || mag_a >= 4.0f) {
+                continue;
+            }
+            MediaAudrenBiquadState *bq = &inst->biquad[e];
+            for (uint32_t i = 0u; i < sc; i++) {
+                for (uint32_t ch = 0u; ch < 2u; ch++) {
+                    float x = audren_sanitize_f32(mix_lr[i * 2u + ch]);
+                    float y = b0 * x + bq->z1[ch];
+                    float nz1 = b1 * x - a1 * y + bq->z2[ch];
+                    float nz2 = b2 * x - a2 * y;
+                    if (!(y == y) || !(nz1 == nz1) || !(nz2 == nz2) ||
+                        y > 1.0e6f || y < -1.0e6f) {
+                        bq->z1[ch] = 0.0f;
+                        bq->z2[ch] = 0.0f;
+                        y = x;
+                    } else {
+                        bq->z1[ch] = nz1;
+                        bq->z2[ch] = nz2;
+                    }
+                    mix_lr[i * 2u + ch] = y;
+                }
+            }
+        } else if (type == 3u || type == 4u) { /* Delay / Reverb feedback tap */
+            uint32_t d_samples = media_read_u32(eptr + 0x20u);
+            float wet = audren_sanitize_f32(media_read_f32(eptr + 0x24u));
+            float fb = audren_sanitize_f32(media_read_f32(eptr + 0x28u));
+            if (d_samples == 0u) d_samples = 480u;
+            if (d_samples >= MEDIA_AUDREN_DELAY_CAP) d_samples = MEDIA_AUDREN_DELAY_CAP - 1u;
+            if (wet < 0.0f) wet = 0.0f;
+            if (wet > 1.0f) wet = 1.0f;
+            if (fb < 0.0f) fb = 0.0f;
+            if (fb > 0.85f) fb = 0.85f;
+            for (uint32_t i = 0u; i < sc; i++) {
+                uint32_t rpos = (inst->delay_pos + MEDIA_AUDREN_DELAY_CAP - d_samples) % MEDIA_AUDREN_DELAY_CAP;
+                uint32_t wpos = inst->delay_pos;
+                for (uint32_t ch = 0u; ch < 2u; ch++) {
+                    float dry = audren_sanitize_f32(mix_lr[i * 2u + ch]);
+                    float tap = audren_sanitize_f32(inst->delay_ring[rpos * 2u + ch]);
+                    inst->delay_ring[wpos * 2u + ch] = audren_clamp_pcm_f32(dry + tap * fb);
+                    mix_lr[i * 2u + ch] = dry + tap * wet;
+                }
+                inst->delay_pos = (inst->delay_pos + 1u) % MEDIA_AUDREN_DELAY_CAP;
+            }
+        }
+    }
+}
 
 static MediaAudioDeviceSlot g_auddevs[MEDIA_AUDDEV_MAX_SLOTS];
 static MediaAudrenInstance g_audrens[MEDIA_AUDREN_MAX_SLOTS];
@@ -1374,7 +1502,6 @@ static void audren_process_update(
     uint32_t in_mixes_sz = media_read_u32(in_hdr_bytes + 0x18u);
     uint32_t in_sinks_sz = media_read_u32(in_hdr_bytes + 0x1Cu);
     uint32_t in_perf_sz = media_read_u32(in_hdr_bytes + 0x20u);
-    (void)in_mixes_sz;
     (void)in_perf_sz;
 
     uint32_t pool_cnt = in_pools_sz / 0x20u;
@@ -1461,16 +1588,9 @@ static void audren_process_update(
     }
     cursor += (size_t)out_voices_sz;
 
-    if (inst->state == 0u) {
-        int16_t out_pcm[MEDIA_AUDREN_MIX_CAP * 2u];
-        for (uint32_t i = 0u; i < sc * 2u; i++) {
-            float s = mix_lr[i] * 32767.0f;
-            if (s >= 32767.0f) out_pcm[i] = 32767;
-            else if (s <= -32768.0f) out_pcm[i] = -32768;
-            else out_pcm[i] = (int16_t)s;
-        }
-        (void)media_submit_pcm_channels(out_pcm, (size_t)sc, 2u);
-    }
+    size_t in_effect_off = in_voice_off + (size_t)in_voices_sz;
+    size_t in_mix_off = in_effect_off + (size_t)in_effects_sz;
+    size_t in_effect_stride = (effect_cnt > 0u) ? ((size_t)in_effects_sz / (size_t)effect_cnt) : 0u;
 
     /* 3. Effect (out_hdr+0x14, effect_cnt * 0x90 for REV2+, 0x10 for REV1) */
     rem_var = (0x40u + var_cap >= cursor) ? (0x40u + var_cap - cursor) : 0u;
@@ -1495,12 +1615,30 @@ static void audren_process_update(
     uint32_t out_effects_sz = effect_cnt * (uint32_t)effect_stride;
     cursor += (size_t)out_effects_sz;
 
+    if (inst->state == 0u) {
+        audren_apply_mix_routing(in_mem, in_sz, in_mix_off, in_mixes_sz, sc, mix_lr);
+        audren_apply_effects(
+            inst, in_mem, in_sz, in_effect_off, effect_cnt, in_effect_stride, sc, mix_lr
+        );
+    }
+
     /* 4. Sink (out_hdr+0x1C, sink_cnt * 0x20) */
     rem_var = (0x40u + var_cap >= cursor) ? (0x40u + var_cap - cursor) : 0u;
     size_t max_sinks = rem_var / 0x20u;
     if ((size_t)sink_cnt > max_sinks) sink_cnt = (uint32_t)max_sinks;
     uint32_t out_sinks_sz = sink_cnt * 0x20u;
     cursor += (size_t)out_sinks_sz;
+
+    if (inst->state == 0u) {
+        int16_t out_pcm[MEDIA_AUDREN_MIX_CAP * 2u];
+        for (uint32_t i = 0u; i < sc * 2u; i++) {
+            float s = audren_clamp_pcm_f32(mix_lr[i]) * 32767.0f;
+            if (s >= 32767.0f) out_pcm[i] = 32767;
+            else if (s <= -32768.0f) out_pcm[i] = -32768;
+            else out_pcm[i] = (int16_t)s;
+        }
+        (void)media_submit_pcm_channels(out_pcm, (size_t)sc, 2u);
+    }
 
     /* 5. PerformanceMetrics (out_hdr+0x20, always 0x10) */
     uint32_t out_perf_sz = (cursor + 0x10u <= out_cap) ? 0x10u : 0u;
