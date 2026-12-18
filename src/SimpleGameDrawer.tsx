@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
-import { ButtonItem, Navigation, PanelSection, PanelSectionRow, ToggleField } from "@decky/ui";
+import { ButtonItem, DropdownItem, Navigation, PanelSection, PanelSectionRow, ToggleField } from "@decky/ui";
 import { call } from "@decky/api";
 import React, { useEffect, useState } from "react";
 import { DevTelemetryDrawer } from "./DevTelemetryDrawer";
 import { STUDIO_ROUTE } from "./StudioPage";
+
+const FPS_CAP_OPTIONS = [0, 30, 40, 60, 90, 120].map((cap) => ({
+  data: cap,
+  label: cap === 0 ? "Uncapped (0)" : `${cap} FPS`,
+}));
 
 export interface RunnerStatus {
   running: boolean;
@@ -19,6 +24,12 @@ export interface RunnerStatus {
   r5_turbo?: number;
   developer_mode?: boolean;
   telemetry_mode?: number;
+  device_profile?: string;
+  max_refresh_hz?: number;
+  target_fps_cap?: number;
+  vrr_supported?: boolean;
+  dynamic_fps_limiter?: boolean;
+  hdr_supported?: boolean;
 }
 
 export const SimpleGameDrawer: React.FC = () => {
@@ -36,13 +47,28 @@ export const SimpleGameDrawer: React.FC = () => {
     r5_turbo: 1,
     developer_mode: false,
     telemetry_mode: 0,
+    device_profile: "SteamOS / Linux",
+    max_refresh_hz: 60,
+    target_fps_cap: 60,
+    vrr_supported: false,
+    dynamic_fps_limiter: false,
+    hdr_supported: false,
   });
 
-  useEffect(() => {
+  const refreshStatus = () => {
     call<[], RunnerStatus>("get_runner_status")
       .then(setStatus)
       .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshStatus();
   }, []);
+
+  const profileLabel = status.device_profile ?? "SteamOS / Linux";
+  const maxRefreshHz = status.max_refresh_hz ?? 60;
+  const targetFpsCap = status.target_fps_cap ?? 60;
+  const fpsCapLabel = targetFpsCap === 0 ? "Uncapped" : `${targetFpsCap} FPS`;
 
   return (
     <>
@@ -68,6 +94,41 @@ export const SimpleGameDrawer: React.FC = () => {
                 </div>
               </PanelSectionRow>
             )}
+            <PanelSectionRow>
+              <div style={{ fontSize: "12px", opacity: 0.9 }}>
+                <strong>{profileLabel}</strong> · {status.refresh_hz}Hz / {maxRefreshHz}Hz · FPS Cap:{" "}
+                {fpsCapLabel} · VRR: {status.vrr_supported ? "On" : "Off"} · HDR:{" "}
+                {status.hdr_supported ? "On" : "Off"}
+                {status.dynamic_fps_limiter ? " · Dyn" : ""}
+              </div>
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <DropdownItem
+                label="FPS Cap"
+                rgOptions={FPS_CAP_OPTIONS}
+                selectedOption={targetFpsCap}
+                strDefaultLabel={fpsCapLabel}
+                onChange={(opt) => {
+                  const nextCap = Number(opt.data);
+                  setStatus((s) => ({ ...s, target_fps_cap: nextCap }));
+                  call<[number], boolean>("set_fps_cap", nextCap)
+                    .then(refreshStatus)
+                    .catch(() => {});
+                }}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                onClick={() => {
+                  call<[], boolean>("sync_gamescope_perf")
+                    .then(refreshStatus)
+                    .catch(() => {});
+                }}
+              >
+                Sync Gamescope
+              </ButtonItem>
+            </PanelSectionRow>
             {/* Clean 5-item default console menu */}
             <PanelSectionRow>
               <ToggleField
