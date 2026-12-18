@@ -935,6 +935,36 @@ class OverrideTrampolinePatchTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     patch_override_trampolines(so_path, nm_bin="nm")
 
+    def test_compile_shard_uses_o2_nosan_and_no_o0(self):
+        from patch_libgame_overrides import _compile_shard
+
+        with tempfile.TemporaryDirectory() as td:
+            c_path = Path(td) / "override_000.c"
+            o_path = Path(td) / "override_000_opt.o"
+            c_path.write_text("int f(void) { return 0; }\n", encoding="utf-8")
+            cmds = []
+
+            def fake_run(cmd, check=False):
+                cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch("patch_libgame_overrides.subprocess.run", side_effect=fake_run):
+                _compile_shard(("/usr/bin/zig", Path(td), c_path, o_path))
+            self.assertEqual(len(cmds), 1)
+            self.assertIn("-O2", cmds[0])
+            self.assertIn("-fno-sanitize=undefined", cmds[0])
+            self.assertIn("-fno-semantic-interposition", cmds[0])
+            self.assertNotIn("-O0", cmds[0])
+
+    def test_lift_caches_tpidr_el0_in_leaf_fn(self):
+        # MRS X0, TPIDR_EL0; MRS X1, TPIDR_EL0; RET
+        code = struct.pack("<3I", 0xD53BD040, 0xD53BD041, 0xD65F03C0)
+        prog = lift_arm64_text_to_c(code, 0x7100000000)
+        fn0 = prog.c_functions[0]
+        self.assertIn("const uint64_t _tpidr = recomp_tpidr_el0;", fn0)
+        self.assertIn("r0 = _tpidr;", fn0)
+        self.assertIn("r1 = _tpidr;", fn0)
+
 
 if __name__ == "__main__":
     unittest.main()

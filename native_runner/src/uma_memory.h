@@ -23,7 +23,7 @@ typedef struct DeckUmaStats {
 int uma_query_stats(DeckUmaStats *out_stats);
 
 /*
- * Return decommitted Switch guest heap pages back to SteamOS/RADV immediately via
+ * Return decommitted ARM64 guest heap pages back to SteamOS/RADV immediately via
  * madvise(MADV_DONTNEED) while keeping the non-zero guest_base virtual mapping intact.
  */
 int uma_release_guest_pages(uint8_t *guest_base, size_t arena_size, size_t offset, size_t length);

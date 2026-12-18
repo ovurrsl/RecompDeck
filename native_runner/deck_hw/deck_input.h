@@ -37,10 +37,10 @@ typedef struct PipewireAudioInState {
     size_t write_pos;
 } PipewireAudioInState;
 
-/* Map 1280x800 (16:10) Steam Deck touch coordinates to Switch 1280x720 (16:9) */
+/* Map 1280x800 (16:10) Steam Deck touch coordinates to guest 1280x720 (16:9) */
 TouchPoint16x10 deck_calibrate_touch_16x10(uint16_t deck_x, uint16_t deck_y, bool pressed);
 
-/* Synthesize Switch Joy-Con shake impulse when L4/R4 back-grip button is pressed */
+/* Synthesize gamepad shake impulse when L4/R4 back-grip button is pressed */
 void deck_apply_l4_r4_shake(ImuShakeState *imu, bool l4_or_r4_pressed);
 
 /* Integrate raw Steam Deck BMI160/ICM42605 IMU gyroscope + accelerometer into nn::hid::SixAxisSensorState */

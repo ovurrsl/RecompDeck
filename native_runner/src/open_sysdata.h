@@ -27,7 +27,7 @@ typedef struct OpenMiiCharInfo {
 } OpenMiiCharInfo;
 
 /*
- * Resolve Nintendo Private Use Area codepoints (U+E000..U+E0FF) to open-source
+ * Resolve guest Private Use Area codepoints (U+E000..U+E0FF) to open-source
  * human-readable glyph tokens (e.g. "[A]", "[B]", "[ZL]") so prompts never render as boxes.
  * When swap_ab_glyphs is true, swaps [A]<->[B] and [X]<->[Y] hints for Steam Deck layout.
  */

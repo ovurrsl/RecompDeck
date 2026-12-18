@@ -498,6 +498,8 @@ def _compile_shard(args: Tuple[str, Path, Path, Path]) -> Path:
     zig_bin, include_dir, c_path, o_path = args
     if o_path.is_file() and o_path.stat().st_size > 0 and o_path.stat().st_mtime >= c_path.stat().st_mtime:
         return o_path
+    c_bytes = c_path.stat().st_size
+    opt_flag = "-O1" if c_bytes > 8_000_000 else "-O2"
     subprocess.run(
         [
             zig_bin,
@@ -505,7 +507,9 @@ def _compile_shard(args: Tuple[str, Path, Path, Path]) -> Path:
             "-target",
             "x86_64-linux-gnu.2.35",
             "-mcpu=znver2",
-            "-O0",
+            opt_flag,
+            "-fno-sanitize=undefined",
+            "-fno-semantic-interposition",
             "-fPIC",
             "-fno-plt",
             "-Wno-parentheses-equality",
@@ -596,14 +600,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if need_tpidr_el0 or emit_call_pc:
         g_c = shard_dir / "override_globals.c"
-        g_o = shard_dir / "override_globals.o"
+        g_o = shard_dir / "override_globals_opt.o"
         _write_text_if_changed(g_c, build_override_globals_c(need_tpidr_el0, emit_call_pc))
         compile_tasks.append((args.zig, include_dir, g_c, g_o))
 
     for shard_idx, off in enumerate(range(0, len(all_fn_defs), args.shard_size)):
         batch = all_fn_defs[off : off + args.shard_size]
         c_path = shard_dir / f"override_{shard_idx:03d}.c"
-        o_path = shard_dir / f"override_{shard_idx:03d}.o"
+        o_path = shard_dir / f"override_{shard_idx:03d}_opt.o"
         _write_text_if_changed(c_path, build_shard_c_source(batch))
         compile_tasks.append((args.zig, include_dir, c_path, o_path))
 

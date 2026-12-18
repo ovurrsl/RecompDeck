@@ -1315,6 +1315,12 @@ int main(int argc, char **argv) {
         .snapshot_regs = dual_unwinder_snapshot_regs,
         .get_tpidrro_el0 = hle_get_current_tls_va,
     };
+    {
+        const char *crash_trace_env = getenv("RECOMPDECK_CRASH_TRACE");
+        if (!crash_trace_env || strcmp(crash_trace_env, "1") != 0) {
+            api.snapshot_regs = NULL;
+        }
+    }
     hle_set_thread_runtime((hle_lookup_fn_t)dlsym(handle, "recomp_lookup_fn"), &api);
     g_runner_guest_base = guest_base;
     edenvk_set_gmmu_resolver(NULL, host_gmmu_resolve_cb, NULL);
