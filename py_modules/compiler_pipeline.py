@@ -14,6 +14,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 log = logging.getLogger(__name__)
 
 CHUNK_FUNCTION_LIMIT = 2000
+CHUNK_MAX_BODY_BYTES = 12_000_000
 MAX_COMPILE_WORKERS = 6  # Leave 2 threads on 8-thread Zen 2 for SteamOS UI responsiveness
 # Giant TUs (tens of MB of lifted C) can each take multiple GB of compiler
 # RAM; running several at once OOM-kills one of them (observed on a large
@@ -50,9 +51,11 @@ def partition_functions_to_chunks(
     chunk_size: int = CHUNK_FUNCTION_LIMIT,
     header_includes: str = '#include "recomp_host_api.h"\n',
     decl_pcs: Optional[Sequence[int]] = None,
+    max_body_bytes: Optional[int] = CHUNK_MAX_BODY_BYTES,
 ) -> List[Path]:
     """
-    Partition lifted C functions into chunk_000.c ... chunk_N.c (max 2,000 funcs each).
+    Partition lifted C functions into chunk_000.c ... chunk_N.c (capped by both
+    function count and byte budget).
 
     When decl_pcs is given, one declaration block for every lifted function is
     prepended to each chunk file (once per TU, not per function) so cross-chunk
@@ -70,10 +73,26 @@ def partition_functions_to_chunks(
             for pc in decl_pcs
         )
 
-    for idx in range(0, len(functions), chunk_size):
-        chunk_idx = idx // chunk_size
+    batches: List[List[str]] = []
+    cur_batch: List[str] = []
+    cur_bytes = 0
+    for fn in functions:
+        fn_bytes = len(fn)
+        if cur_batch and (
+            len(cur_batch) >= chunk_size
+            or (max_body_bytes is not None and cur_bytes + fn_bytes > max_body_bytes)
+        ):
+            batches.append(cur_batch)
+            cur_batch = []
+            cur_bytes = 0
+        cur_batch.append(fn)
+        cur_bytes += fn_bytes
+    if cur_batch:
+        batches.append(cur_batch)
+
+    for chunk_idx, batch in enumerate(batches):
         chunk_file = out_dir / f"chunk_{chunk_idx:03d}.c"
-        body = header_includes + decl_block + "\n".join(functions[idx : idx + chunk_size]) + "\n"
+        body = header_includes + decl_block + "\n".join(batch) + "\n"
         chunk_file.write_text(body, encoding="utf-8")
         chunk_paths.append(chunk_file)
     return chunk_paths
@@ -483,16 +502,12 @@ async def compile_chunks_to_shared_lib(
     async def _compile_one(chunk_c: Path) -> Path:
         nonlocal completed
         digest = hash_chunk_source(chunk_c)
-        # Oversized TUs (giant lifted functions) make -O3/-O1 superlinear in
-        # both time and RAM (large chunk_006.c: 48 MB, >15 min unfinished at
-        # -O3, >5 min at -O1; -O0 finished in ~6 min). Drop those to -O0;
-        # normal chunks keep full -O3.
+        # Oversized TUs (giant lifted functions) make Clang -O3/-O2 superlinear
+        # in both time and RAM, and zig cc maps -O1 to Clang -O2. Drop >28 MB
+        # chunks to -O0 while always keeping -fno-sanitize=undefined.
         chunk_bytes = chunk_c.stat().st_size
         opt_level = "-O0" if chunk_bytes > BIG_CHUNK_BYTES else "-O3"
-        # zig cc -O0 is Debug mode and instruments every load/store with
-        # UBSan. ARM64 guest code legally uses unaligned STUR/LDR; the
-        # checker aborts those. -O3 (ReleaseFast) does not instrument.
-        # Separate object name so the old sanitized -O0 cache is not reused.
+        # Always pass -fno-sanitize=undefined (zig cc -O0 enables UBSan otherwise).
         obj_tag = ("_win" if is_win_dll else "") + ("_nosan" if opt_level == "-O0" else "")
         obj_path = cache_dir / f"{chunk_c.stem}_{digest[:16]}{obj_tag}.o"
         was_cached = obj_path.is_file()

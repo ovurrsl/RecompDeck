@@ -935,6 +935,168 @@ class OverrideTrampolinePatchTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     patch_override_trampolines(so_path, nm_bin="nm")
 
+    def test_compile_shard_uses_o2_nosan_and_o0_for_huge(self):
+        from patch_libgame_overrides import _compile_shard
+
+        with tempfile.TemporaryDirectory() as td:
+            c_path = Path(td) / "override_000.c"
+            o_path = Path(td) / "override_000_opt.o"
+            c_path.write_text("int f(void) { return 0; }\n", encoding="utf-8")
+            huge_c = Path(td) / "override_026.c"
+            huge_o = Path(td) / "override_026_opt.o"
+            huge_c.write_bytes(b"int f(void) { return 0; }\n" + b" " * 2_600_000)
+            cmds = []
+
+            def fake_run(cmd, check=False, timeout=None):
+                cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch("patch_libgame_overrides.subprocess.run", side_effect=fake_run):
+                _compile_shard(("/usr/bin/zig", Path(td), c_path, o_path))
+                _compile_shard(("/usr/bin/zig", Path(td), huge_c, huge_o))
+            self.assertEqual(len(cmds), 2)
+            self.assertIn("-O2", cmds[0])
+            self.assertNotIn("-O0", cmds[0])
+            self.assertIn("-O0", cmds[1])
+            for cmd in cmds:
+                self.assertIn("-fno-sanitize=undefined", cmd)
+                self.assertIn("-fno-semantic-interposition", cmd)
+                self.assertIn("-ftls-model=initial-exec", cmd)
+
+    def test_override_dispatch_uses_o1_cache_and_o3(self):
+        from patch_libgame_overrides import _compile_shard, build_override_dispatch_c
+
+        src = build_override_dispatch_c([0x7100000000, 0x7100000040])
+        self.assertIn("recomp_lookup_cache[32768U]", src)
+        self.assertIn("recomp_lookup_fn(uint64_t pc)", src)
+        self.assertIn("RECOMP_UNLIKELY(api->snapshot_regs)", src)
+
+        with tempfile.TemporaryDirectory() as td:
+            d_c = Path(td) / "override_dispatch.c"
+            d_o = Path(td) / "override_dispatch_opt.o"
+            d_c.write_bytes(src.encode("utf-8") + b" " * 2_600_000)
+            cmds = []
+
+            def fake_run(cmd, check=False, timeout=None):
+                cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch("patch_libgame_overrides.subprocess.run", side_effect=fake_run):
+                _compile_shard(("/usr/bin/zig", Path(td), d_c, d_o))
+            self.assertEqual(len(cmds), 1)
+            self.assertIn("-O3", cmds[0])
+            self.assertIn("-fno-sanitize=undefined", cmds[0])
+            self.assertIn("-fno-semantic-interposition", cmds[0])
+
+    def test_lift_caches_tpidr_el0_in_leaf_fn(self):
+        # MRS X0, TPIDR_EL0; MRS X1, TPIDR_EL0; RET
+        code = struct.pack("<3I", 0xD53BD040, 0xD53BD041, 0xD65F03C0)
+        prog = lift_arm64_text_to_c(code, 0x7100000000)
+        fn0 = prog.c_functions[0]
+        self.assertIn("const uint64_t _tpidr = recomp_tpidr_el0;", fn0)
+        self.assertIn("r0 = _tpidr;", fn0)
+        self.assertIn("r1 = _tpidr;", fn0)
+
+    def test_upgrade_nosan_chunks_helpers_and_link_excludes_nosan(self):
+        from patch_libgame_overrides import RECOMP_PCS_MAGIC, partition_fn_defs_by_bytes
+        import upgrade_nosan_chunks as unc
+
+        pcs = unc.extract_recomp_pcs_from_symbol_map(
+            {
+                Path("chunk_064_nosan.o"): {"recomp_fn_7100000040", "recomp_lookup_fn"},
+                Path("chunk_000_nosan.o"): {"recomp_fn_7100000000"},
+            }
+        )
+        self.assertEqual(pcs, [0x7100000000, 0x7100000040])
+
+        shards = partition_fn_defs_by_bytes(
+            [("a", "x" * 600), ("b", "y" * 600), ("big", "z" * 1500), ("c", "w" * 200)],
+            max_shard_bytes=1000,
+        )
+        self.assertEqual([[s for s, _ in b] for b in shards], [["a"], ["b"], ["big"], ["c"]])
+
+        g_src = unc.build_upgrade_globals_c(
+            emit_tpidr_el0=True,
+            emit_vregs=True,
+            emit_xregs=True,
+            entry_pc=0x7100000000,
+        )
+        self.assertIn("recomp_module_entry", g_src)
+        self.assertIn("recomp_fn_7100000000(api, init_x, sp)", g_src)
+        self.assertIn("__thread recomp_vreg_t recomp_v[32];", g_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache_dir = root / "cache"
+            work_dir = root / "work"
+            out_so = root / "libgame_multi_opt.so"
+            pcs_path = root / "test.recomp_pcs"
+            nso_path = root / "main"
+            cache_dir.mkdir()
+            nso_path.write_bytes(b"NSO0")
+            pcs_blob = struct.pack("<II", RECOMP_PCS_MAGIC, 2) + struct.pack(
+                "<QQQQ", 0, 0x7100000000, 1, 0x7100000040
+            )
+            pcs_path.write_bytes(pcs_blob)
+            kept_o = cache_dir / "chunk_001_aaaa.o"
+            nosan_o = cache_dir / "chunk_064_bbbb_nosan.o"
+            kept_o.write_bytes(b"O3")
+            nosan_o.write_bytes(b"O0")
+
+            def fake_scan(objs, nm_bin="nm"):
+                out = {}
+                for p in objs:
+                    if p == nosan_o:
+                        out[p] = {
+                            "recomp_fn_7100000040",
+                            "recomp_lookup_fn",
+                            "recomp_call_pc",
+                            "recomp_module_entry",
+                            "recomp_tpidr_el0",
+                            "recomp_v",
+                            "recomp_xaddr",
+                            "recomp_xval",
+                        }
+                    else:
+                        out[p] = {"recomp_fn_7100000000"}
+                return out
+
+            link_cmds = []
+
+            def fake_compile(args_tuple):
+                _, _, _, o_path = args_tuple
+                o_path.write_bytes(b"OBJ")
+                return o_path
+
+            def fake_run(cmd, check=False):
+                link_cmds.append(list(cmd))
+                out_so.write_bytes(b"SO")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch.object(unc, "scan_defined_global_symbols", side_effect=fake_scan), \
+                 mock.patch.object(
+                     unc,
+                     "lift_selected_pcs_for_module",
+                     return_value=[("recomp_fn_7100000040", "uint64_t recomp_fn_7100000040(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp) { return 0; }")],
+                 ), \
+                 mock.patch.object(unc, "_compile_shard", side_effect=fake_compile), \
+                 mock.patch.object(unc, "weaken_colliding_objects", return_value=([kept_o], 0)), \
+                 mock.patch.object(unc, "patch_override_trampolines", return_value=[]), \
+                 mock.patch.object(unc, "patch_ubsan_handlers", return_value=[]), \
+                 mock.patch("subprocess.run", side_effect=fake_run):
+                rc = unc.main([
+                    "--module", f"name=main,nso={nso_path},base=0x7100000000",
+                    "--recomp-pcs", str(pcs_path),
+                    "--cache-dir", str(cache_dir),
+                    "--work-dir", str(work_dir),
+                    "--output-so", str(out_so),
+                    "--override-modes", "",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(link_cmds), 1)
+            self.assertIn(str(kept_o), link_cmds[0])
+            self.assertNotIn(str(nosan_o), link_cmds[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -193,6 +193,14 @@ class TestPhase1MVP(unittest.TestCase):
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             self.assertIn("libgame.so executed via RecompHostAPI_v1", res.stderr)
 
+    def test_partition_chunks_respects_max_body_bytes(self) -> None:
+        functions = ["/* " + ("x" * 90) + " */" for _ in range(5)]
+        with tempfile.TemporaryDirectory() as td:
+            chunks = partition_functions_to_chunks(
+                functions, Path(td), chunk_size=100, max_body_bytes=200
+            )
+            self.assertGreaterEqual(len(chunks), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
