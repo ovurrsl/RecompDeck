@@ -1,0 +1,46 @@
+name: Yeni İş / Görev
+description: Geliştirme veya düzenleme görevi açın.
+title: "[İş] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: amac
+    attributes:
+      label: Amaç
+    validations:
+      required: true
+
+  - type: textarea
+    id: yapacaklar
+    attributes:
+      label: Yapılacaklar
+      description: Dosya yollarıyla madde madde yazın.
+    validations:
+      required: true
+
+  - type: textarea
+    id: kabul_olcutu
+    attributes:
+      label: Kabul ölçütü
+      placeholder: Testler geçiyor, Steam Deck'te derleniyor vb.
+    validations:
+      required: true
+
+  - type: input
+    id: ilgili
+    attributes:
+      label: İlgili issue / PR
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: kural_kontrolu
+    attributes:
+      label: Kural kontrolü
+      options:
+        - label: Windows hedeflenmiyor; yalnızca Steam Deck/Linux
+          required: true
+        - label: Skill ve kural dosyaları kullanıcıya sorulmadan değiştirilmedi
+          required: true
+        - label: Depoda işe yaramayan dosya eklenmedi
+          required: true

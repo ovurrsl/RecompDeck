@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Güvenlik Açığı Bildirimi
+    url: https://github.com/ovurrsl/RecompDeck/blob/main/SECURITY.md
+    about: Güvenlik açıklarını açık issue yerine SECURITY.md üzerinden bildirin.
+  - name: Soru-Cevap (Tartışmalar)
+    url: https://github.com/ovurrsl/RecompDeck/discussions/categories/soru-cevap
+    about: Soru sormak için Tartışmalar'ı kullan.

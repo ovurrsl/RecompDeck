@@ -1,0 +1,63 @@
+name: Hata Bildirimi
+description: SteamOS / Linux üzerinde karşılaştığınız bir hatayı bildirin.
+title: "[Hata] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: sorun_ozeti
+    attributes:
+      label: Sorun özeti
+      description: Karşılaştığınız hatayı kısa ve açık şekilde özetleyin.
+    validations:
+      required: true
+
+  - type: textarea
+    id: tekrarlama_adimlari
+    attributes:
+      label: Tekrarlama adımları
+      description: Sorunu yeniden oluşturmak için izlenen adımları yazın.
+    validations:
+      required: true
+
+  - type: textarea
+    id: beklenen_gorulen
+    attributes:
+      label: Beklenen ve görülen davranış
+    validations:
+      required: false
+
+  - type: dropdown
+    id: cihaz
+    attributes:
+      label: Cihaz
+      options:
+        - Steam Deck LCD
+        - Steam Deck OLED
+        - Steam Machine (2026)
+    validations:
+      required: true
+
+  - type: input
+    id: steamos_surumu
+    attributes:
+      label: SteamOS sürümü
+      placeholder: Örn. SteamOS 3.6
+    validations:
+      required: false
+
+  - type: input
+    id: recompdeck_surumu
+    attributes:
+      label: RecompDeck sürümü
+      value: "0.0.1"
+    validations:
+      required: false
+
+  - type: textarea
+    id: gunluk
+    attributes:
+      label: Günlük / çıktı
+      description: İlgili günlük veya uçbirim çıktısını ekleyin (varsa).
+      render: shell
+    validations:
+      required: false
