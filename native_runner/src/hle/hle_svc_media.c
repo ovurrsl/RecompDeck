@@ -44,6 +44,11 @@ __attribute__((weak)) extern void lra_build_steamdeck_hid_packet(
     const struct LraActuatorFrame *frame,
     uint8_t out_report[64]
 );
+__attribute__((weak)) extern bool lra_submit_live_vibration(
+    const struct NnHidVibrationValue *left,
+    const struct NnHidVibrationValue *right,
+    uint8_t out_last_report[64]
+);
 
 __attribute__((weak)) extern bool deck_audio_out_init(uint32_t sample_rate_hz, uint32_t channels);
 __attribute__((weak)) extern size_t deck_audio_out_submit_channels(
@@ -273,12 +278,19 @@ static void media_vib_dispatch_lra(
     const struct NnHidVibrationValue *left_v,
     const struct NnHidVibrationValue *right_v
 ) {
+    uint8_t report[64];
+    if (lra_submit_live_vibration != NULL) {
+        (void)lra_submit_live_vibration(left_v, right_v, report);
+        pthread_mutex_lock(&g_media_mtx);
+        memcpy(g_hid.last_hid_report, report, sizeof(report));
+        pthread_mutex_unlock(&g_media_mtx);
+        return;
+    }
     if (lra_process_vibration == NULL) return;
     struct LraActuatorFrame frame;
     memset(&frame, 0, sizeof(frame));
     lra_process_vibration(left_v, right_v, false, &frame);
     if (lra_build_steamdeck_hid_packet != NULL) {
-        uint8_t report[64];
         lra_build_steamdeck_hid_packet(&frame, report);
         pthread_mutex_lock(&g_media_mtx);
         memcpy(g_hid.last_hid_report, report, sizeof(report));
@@ -587,6 +599,11 @@ static int media_handle_hid(HleCmifCtx *ctx) {
             pthread_mutex_lock(&g_media_mtx);
             g_hid.vibration_permitted = permit ? 1u : 0u;
             pthread_mutex_unlock(&g_media_mtx);
+            if (!permit) {
+                struct NnHidVibrationValue zero;
+                memset(&zero, 0, sizeof(zero));
+                media_vib_dispatch_lra(&zero, &zero);
+            }
         }
         return 1;
 
@@ -639,6 +656,11 @@ static int media_handle_hid(HleCmifCtx *ctx) {
         pthread_mutex_lock(&g_media_mtx);
         g_hid.vib_session_active = 0;
         pthread_mutex_unlock(&g_media_mtx);
+        {
+            struct NnHidVibrationValue zero;
+            memset(&zero, 0, sizeof(zero));
+            media_vib_dispatch_lra(&zero, &zero);
+        }
         return 1;
 
     case 211u: { /* IsVibrationDeviceMounted */

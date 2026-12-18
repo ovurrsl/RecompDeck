@@ -15,6 +15,8 @@
 
 static pthread_mutex_t g_edenvk_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_edenvk_input_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_edenvk_gamepad_mtx = PTHREAD_MUTEX_INITIALIZER;
+static EdenVkContext *g_active_edenvk_ctx = NULL;
 
 void edenvk_config_init(EdenVkConfig *cfg, uint32_t requested_shader_threads) {
     if (!cfg) return;
@@ -180,6 +182,7 @@ typedef void *(*pfn_SDL_OpenGamepad)(uint32_t instance_id);
 typedef void (*pfn_SDL_CloseGamepad)(void *gamepad);
 typedef bool (*pfn_SDL_GetGamepadButton)(void *gamepad, int button);
 typedef int16_t (*pfn_SDL_GetGamepadAxis)(void *gamepad, int axis);
+typedef bool (*pfn_SDL_RumbleGamepad)(void *gamepad, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms);
 #ifdef _WIN32
 typedef const bool *(*pfn_SDL_GetKeyboardState)(int *numkeys);
 #endif
@@ -199,6 +202,7 @@ typedef struct EdenVkSdlSyms {
     pfn_SDL_CloseGamepad close_gamepad;
     pfn_SDL_GetGamepadButton get_gamepad_button;
     pfn_SDL_GetGamepadAxis get_gamepad_axis;
+    pfn_SDL_RumbleGamepad rumble_gamepad;
 #ifdef _WIN32
     pfn_SDL_GetKeyboardState get_keyboard_state;
 #endif
@@ -253,6 +257,8 @@ static EdenVkSdlSyms *edenvk_ensure_sdl_syms(EdenVkContext *ctx) {
                     sizeof(s->get_gamepad_button));
     edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepadAxis", &s->get_gamepad_axis,
                     sizeof(s->get_gamepad_axis));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_RumbleGamepad", &s->rumble_gamepad,
+                    sizeof(s->rumble_gamepad));
 #ifdef _WIN32
     edenvk_load_sym(ctx->sdl_lib, "SDL_GetKeyboardState", &s->get_keyboard_state,
                     sizeof(s->get_keyboard_state));
@@ -807,6 +813,9 @@ int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int wi
         edenvk_destroy_device(ctx);
         return -1;
     }
+    pthread_mutex_lock(&g_edenvk_gamepad_mtx);
+    g_active_edenvk_ctx = ctx;
+    pthread_mutex_unlock(&g_edenvk_gamepad_mtx);
     return 0;
 }
 
@@ -1010,21 +1019,30 @@ static int edenvk_poll_events_unlocked(
                 win_h = (ph > 0) ? (uint32_t)ph : 0u;
                 has_win_size = 1;
                 resize_needed = 1u;
-            } else if (ev_type == 0x650u && !ctx->sdl_gamepad && syms->open_gamepad) {
+            } else if (ev_type == 0x650u && syms->open_gamepad) {
                 /* SDL_EVENT_GAMEPAD_ADDED */
                 uint32_t which = 0;
                 memcpy(&which, ev.bytes + 8, 4);
                 if (which != 0u) {
-                    ctx->sdl_gamepad = syms->open_gamepad(which);
+                    pthread_mutex_lock(&g_edenvk_gamepad_mtx);
+                    if (!ctx->sdl_gamepad) {
+                        ctx->sdl_gamepad = syms->open_gamepad(which);
+                    }
+                    pthread_mutex_unlock(&g_edenvk_gamepad_mtx);
                 }
-            } else if (ev_type == 0x651u && ctx->sdl_gamepad) {
+            } else if (ev_type == 0x651u) {
                 /* SDL_EVENT_GAMEPAD_REMOVED */
-                if (syms->close_gamepad) syms->close_gamepad(ctx->sdl_gamepad);
+                pthread_mutex_lock(&g_edenvk_gamepad_mtx);
+                if (ctx->sdl_gamepad && syms->close_gamepad) {
+                    syms->close_gamepad(ctx->sdl_gamepad);
+                }
                 ctx->sdl_gamepad = NULL;
+                pthread_mutex_unlock(&g_edenvk_gamepad_mtx);
             }
         }
     }
 
+    pthread_mutex_lock(&g_edenvk_gamepad_mtx);
     if (!ctx->sdl_gamepad && syms->get_gamepads && syms->open_gamepad) {
         int cnt = 0;
         uint32_t *ids = syms->get_gamepads(&cnt);
@@ -1033,6 +1051,7 @@ static int edenvk_poll_events_unlocked(
             if (syms->sdl_free) syms->sdl_free(ids);
         }
     }
+    pthread_mutex_unlock(&g_edenvk_gamepad_mtx);
 
     uint64_t mask = 0;
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
@@ -1191,6 +1210,18 @@ int edenvk_poll_events_and_gamepad(
 
 void edenvk_destroy_device(EdenVkContext *ctx) {
     if (!ctx) return;
+    pthread_mutex_lock(&g_edenvk_gamepad_mtx);
+    if (g_active_edenvk_ctx == ctx) {
+        g_active_edenvk_ctx = NULL;
+    }
+    if (ctx->sdl_lib && ctx->sdl_gamepad) {
+        EdenVkSdlSyms *gp_syms = edenvk_ensure_sdl_syms(ctx);
+        if (gp_syms && gp_syms->close_gamepad) {
+            gp_syms->close_gamepad(ctx->sdl_gamepad);
+        }
+        ctx->sdl_gamepad = NULL;
+    }
+    pthread_mutex_unlock(&g_edenvk_gamepad_mtx);
     pthread_mutex_lock(&g_edenvk_mtx);
     if (ctx->vk_lib && ctx->instance) {
         VkInstance inst = (VkInstance)ctx->instance;
@@ -1211,9 +1242,6 @@ void edenvk_destroy_device(EdenVkContext *ctx) {
     }
     if (ctx->sdl_lib) {
         EdenVkSdlSyms *syms = edenvk_ensure_sdl_syms(ctx);
-        if (ctx->sdl_gamepad && syms && syms->close_gamepad) {
-            syms->close_gamepad(ctx->sdl_gamepad);
-        }
         if (ctx->sdl_window && syms && syms->destroy_window) {
             syms->destroy_window(ctx->sdl_window);
         }
@@ -1226,4 +1254,22 @@ void edenvk_destroy_device(EdenVkContext *ctx) {
     }
     memset(ctx, 0, sizeof(*ctx));
     pthread_mutex_unlock(&g_edenvk_mtx);
+}
+
+bool edenvk_rumble_active_gamepad(
+    uint16_t low_freq_rumble,
+    uint16_t high_freq_rumble,
+    uint32_t duration_ms
+) {
+    bool ok = false;
+    pthread_mutex_lock(&g_edenvk_gamepad_mtx);
+    EdenVkContext *ctx = g_active_edenvk_ctx;
+    if (ctx && ctx->sdl_lib && ctx->sdl_gamepad) {
+        EdenVkSdlSyms *syms = (EdenVkSdlSyms *)ctx->sdl_syms;
+        if (syms && syms->rumble_gamepad) {
+            ok = syms->rumble_gamepad(ctx->sdl_gamepad, low_freq_rumble, high_freq_rumble, duration_ms);
+        }
+    }
+    pthread_mutex_unlock(&g_edenvk_gamepad_mtx);
+    return ok;
 }
