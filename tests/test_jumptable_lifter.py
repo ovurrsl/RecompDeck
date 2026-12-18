@@ -519,6 +519,323 @@ class JumpTableLifterTests(unittest.TestCase):
         self.assertEqual(len(prog_split.c_functions[:-3]), 3)
         self.assertIn(f"recomp_fn_{cold1_pc:010X}(const RecompHostAPI_v1", prog_split.c_functions[1])
 
+    def test_sibling_and_mask_self_update_and_dual_projection(self):
+        base = GUEST_TEXT_BASE
+        ro_base = base + 0x10000
+
+        def _and_imm32(rd: int, rn: int, imms: int) -> int:
+            return 0x12000000 | ((imms & 0x3F) << 10) | ((rn & 0x1F) << 5) | (rd & 0x1F)
+
+        def _and_imm64(rd: int, rn: int, imms: int) -> int:
+            return 0x92400000 | ((imms & 0x3F) << 10) | ((rn & 0x1F) << 5) | (rd & 0x1F)
+
+        # Case A: and w9, w8, #0xffff; cmp w9, #3; b.hi; ...; and x8, x8, #0xffff; ldrb w10, [x25, x8]
+        tbl_a = 0x20
+        adr_a = base + 10 * 4
+        arms_a = [base + (10 + k) * 4 for k in range(4)]
+        def_a = base + 14 * 4
+        words_a = [
+            _and_imm32(9, 8, 15),               # 0: and w9, w8, #0xffff
+            _cmp_imm32(9, 3),                   # 1: cmp w9, #3
+            _bcond(base + 8, def_a, 8),         # 2: b.hi default
+            _adrp(25, base + 12, ro_base),      # 3
+            _add_imm64(25, 25, tbl_a),          # 4
+            _and_imm64(8, 8, 15),               # 5: and x8, x8, #0xffff (in-place self-update)
+            _adr(10, base + 24, adr_a),         # 6
+            _ldrb_reg(11, 25, 8),               # 7: ldrb w11, [x25, x8]
+            _add_lsl(10, 10, 11, 2),            # 8
+            _br(10),                            # 9: br x10
+        ] + [_movz64(0, k + 1) for k in range(4)] + [_ret]
+        ro_a = bytearray(0x100)
+        ro_a[tbl_a : tbl_a + 4] = bytes((a - adr_a) // 4 for a in arms_a)
+        jt_a = find_jumptable_targets(struct.pack(f"<{len(words_a)}I", *words_a), base, bytes(ro_a), ro_base)
+        self.assertEqual(jt_a.get(base + 9 * 4), arms_a)
+
+        # Clobbering w8 between sibling AND and self-update must reject the match (beyond 16-insn straight-line window).
+        words_a_clob = (
+            [
+                _and_imm32(9, 8, 15),               # 0
+                _cmp_imm32(9, 3),                   # 1
+                _bcond(base + 8, base + 32 * 4, 8), # 2
+                _movz64(8, 1),                      # 3: clobbers x8
+            ]
+            + [_nop] * 17                           # 4..20: push load_at - p_at > 16
+            + [
+                _adrp(25, base + 21 * 4, ro_base),  # 21
+                _add_imm64(25, 25, tbl_a),          # 22
+                _and_imm64(8, 8, 15),               # 23
+                _adr(10, base + 24 * 4, base + 28 * 4),  # 24
+                _ldrb_reg(11, 25, 8),               # 25
+                _add_lsl(10, 10, 11, 2),            # 26
+                _br(10),                            # 27
+            ]
+            + [_movz64(0, k + 1) for k in range(4)]
+            + [_ret]
+        )
+        self.assertNotIn(
+            base + 27 * 4,
+            find_jumptable_targets(struct.pack(f"<{len(words_a_clob)}I", *words_a_clob), base, bytes(ro_a), ro_base),
+        )
+        # Replacing the clobber with NOP must recover via sibling AND across the >16-insn gap.
+        words_a_clean = list(words_a_clob)
+        words_a_clean[3] = _nop
+        self.assertEqual(
+            find_jumptable_targets(struct.pack(f"<{len(words_a_clean)}I", *words_a_clean), base, bytes(ro_a), ro_base).get(base + 27 * 4),
+            [base + (28 + k) * 4 for k in range(4)],
+        )
+
+        # Case B: and w12, w9, #0xff; and x11, x9, #0xff; cmp w12, #0xe; b.hi; ldrb [x25, x11]
+        tbl_b = 0x40
+        adr_b = base + 10 * 4
+        arms_b = [base + (10 + k) * 4 for k in range(15)]
+        def_b = base + 25 * 4
+        words_b = [
+            _and_imm32(12, 9, 7),               # 0: and w12, w9, #0xff
+            _and_imm64(11, 9, 7),               # 1: and x11, x9, #0xff
+            _cmp_imm32(12, 0xE),                # 2: cmp w12, #0xe (15 arms)
+            _bcond(base + 12, def_b, 8),        # 3: b.hi default
+            _adrp(25, base + 16, ro_base),      # 4
+            _add_imm64(25, 25, tbl_b),          # 5
+            _adr(10, base + 24, adr_b),         # 6
+            _ldrb_reg(13, 25, 11),              # 7: ldrb w13, [x25, x11]
+            _add_lsl(10, 10, 13, 2),            # 8
+            _br(10),                            # 9
+        ] + [_movz64(0, k + 1) for k in range(15)] + [_ret]
+        ro_b = bytearray(0x100)
+        ro_b[tbl_b : tbl_b + 15] = bytes((a - adr_b) // 4 for a in arms_b)
+        jt_b = find_jumptable_targets(struct.pack(f"<{len(words_b)}I", *words_b), base, bytes(ro_b), ro_base)
+        self.assertEqual(jt_b.get(base + 9 * 4), arms_b)
+
+    def test_nondestructive_subs_bounds_check_and_rejects_destructive_subs(self):
+        base = GUEST_TEXT_BASE
+        ro_base = base + 0x10000
+        tbl_off = 0x30
+        table_va = ro_base + tbl_off
+
+        def _subs_imm32(rd: int, rn: int, imm12: int) -> int:
+            return 0x71000000 | ((imm12 & 0xFFF) << 10) | ((rn & 0x1F) << 5) | (rd & 0x1F)
+
+        arms = [base + (7 + k) * 4 for k in range(6)]
+        default_pc = base + 13 * 4
+        words = [
+            _subs_imm32(20, 19, 5),             # 0: subs w20, w19, #5 (non-destructive)
+            _bcond(base + 4, default_pc, 8),    # 1: b.hi default
+            _adrp(9, base + 8, ro_base),        # 2
+            _add_imm64(9, 9, tbl_off),          # 3
+            _ldrsw_insn(8, 9, 19, option=3),    # 4: ldrsw x8, [x9, x19, lsl #2]
+            _add_lsl(8, 8, 9, 0),               # 5
+            _br(8),                             # 6
+        ] + [_movz64(0, k + 1) for k in range(6)] + [_ret]
+        rodata = bytearray(0x100)
+        struct.pack_into("<6i", rodata, tbl_off, *[a - table_va for a in arms])
+
+        jt = find_jumptable_targets(struct.pack(f"<{len(words)}I", *words), base, bytes(rodata), ro_base)
+        self.assertEqual(jt.get(base + 6 * 4), arms)
+
+        # Destructive subs w19, w19, #5 overwrites w19 and must NOT match as cmp.
+        dest_words = list(words)
+        dest_words[0] = _subs_imm32(19, 19, 5)
+        self.assertNotIn(
+            base + 6 * 4,
+            find_jumptable_targets(struct.pack(f"<{len(dest_words)}I", *dest_words), base, bytes(rodata), ro_base),
+        )
+
+    def test_wide_32_insn_gap_between_cmp_and_bcond(self):
+        base = GUEST_TEXT_BASE
+        ro_base = base + 0x10000
+        tbl_off = 0x20
+        table_va = ro_base + tbl_off
+
+        gap = 32
+        bcond_idx = 1 + gap
+        br_idx = bcond_idx + 5
+        arms = [base + (br_idx + 1 + k) * 4 for k in range(4)]
+        default_pc = base + (br_idx + 5) * 4
+        words = (
+            [_cmp_imm32(8, 3)]
+            + [_nop] * gap
+            + [
+                _bcond(base + bcond_idx * 4, default_pc, 8),
+                _adrp(9, base + (bcond_idx + 1) * 4, ro_base),
+                _add_imm64(9, 9, tbl_off),
+                _ldrsw_insn(8, 9, 8, option=3),
+                _add_lsl(8, 8, 9, 0),
+                _br(8),
+            ]
+            + [_movz64(0, k + 1) for k in range(4)]
+            + [_ret]
+        )
+        rodata = bytearray(0x100)
+        struct.pack_into("<4i", rodata, tbl_off, *[a - table_va for a in arms])
+
+        jt = find_jumptable_targets(struct.pack(f"<{len(words)}I", *words), base, bytes(rodata), ro_base)
+        self.assertEqual(jt.get(base + br_idx * 4), arms)
+
+    def test_straight_line_adjacent_cmp_guard_on_hoisted_index(self):
+        base = GUEST_TEXT_BASE
+        ro_base = base + 0x10000
+        tbl_off = 0x20
+        adr_anchor = base + 8 * 4
+        arms = [base + (8 + k) * 4 for k in range(4)]
+        default_pc = base + 12 * 4
+
+        words = [
+            _cmp_imm32(19, 3),                  # 0: cmp w19, #3 (guard on unrelated reg)
+            _bcond(base + 4, default_pc, 8),    # 1: b.hi default_pc (> BR PC)
+            _adrp(25, base + 8, ro_base),       # 2
+            _add_imm64(25, 25, tbl_off),        # 3
+            _adr(10, base + 16, adr_anchor),    # 4
+            _ldrb_reg(11, 25, 26),              # 5: ldrb w11, [x25, x26] (hoisted idx x26)
+            _add_lsl(10, 10, 11, 2),            # 6
+            _br(10),                            # 7
+        ] + [_movz64(0, k + 1) for k in range(4)] + [_ret]
+        rodata = bytearray(0x100)
+        rodata[tbl_off : tbl_off + 4] = bytes((a - adr_anchor) // 4 for a in arms)
+
+        jt = find_jumptable_targets(struct.pack(f"<{len(words)}I", *words), base, bytes(rodata), ro_base)
+        self.assertEqual(jt.get(base + 7 * 4), arms)
+
+        # An intervening branch between b.hi and load_at must block the fallback.
+        adr_anchor_b = base + 9 * 4
+        arms_b = [base + (9 + k) * 4 for k in range(4)]
+        default_b = base + 13 * 4
+        blocked_words = [
+            _cmp_imm32(19, 3),
+            _bcond(base + 4, default_b, 8),
+            0x34000000 | ((((default_b - (base + 8)) >> 2) & 0x7FFFF) << 5),
+            _adrp(25, base + 12, ro_base),
+            _add_imm64(25, 25, tbl_off),
+            _adr(10, base + 20, adr_anchor_b),
+            _ldrb_reg(11, 25, 26),
+            _add_lsl(10, 10, 11, 2),
+            _br(10),
+        ] + [_movz64(0, k + 1) for k in range(4)] + [_ret]
+        ro_b = bytearray(0x100)
+        ro_b[tbl_off : tbl_off + 4] = bytes((a - adr_anchor_b) // 4 for a in arms_b)
+        self.assertNotIn(
+            base + 8 * 4,
+            find_jumptable_targets(struct.pack(f"<{len(blocked_words)}I", *blocked_words), base, bytes(ro_b), ro_base),
+        )
+
+        # A tight bitmask (< 256) on idx_reg must not be truncated by an unrelated earlier cmp.
+        adr_m = base + 9 * 4
+        arms_m = [base + (9 + k) * 4 for k in range(4)]
+        default_m = base + 13 * 4
+        masked_words = [
+            _cmp_imm32(8, 1),                       # 0: unrelated cmp w8, #1 (2 arms)
+            _bcond(base + 4, default_m, 8),         # 1: b.hi
+            0x12000409,                             # 2: and w9, w0, #0x3 (4-arm tight mask)
+            _adrp(25, base + 12, ro_base),          # 3
+            _add_imm64(25, 25, tbl_off),            # 4
+            _adr(10, base + 20, adr_m),             # 5
+            _ldrb_reg(11, 25, 9),                   # 6: ldrb w11, [x25, x9]
+            _add_lsl(10, 10, 11, 2),                # 7
+            _br(10),                                # 8
+        ] + [_movz64(0, k + 1) for k in range(4)] + [_ret]
+        ro_m = bytearray(0x100)
+        ro_m[tbl_off : tbl_off + 4] = bytes((a - adr_m) // 4 for a in arms_m)
+        self.assertEqual(
+            find_jumptable_targets(struct.pack(f"<{len(masked_words)}I", *masked_words), base, bytes(ro_m), ro_base).get(base + 8 * 4),
+            arms_m,
+        )
+
+    def test_resolve_table_va_skips_early_return_epilogue_restore(self):
+        base = GUEST_TEXT_BASE
+        ro_base = base + 0x10000
+        tbl_off = 0x30
+        table_va = ro_base + tbl_off
+
+        # ldp x28, x27, [sp, #0x60] (0xA9466FFC)
+        ldp_x28_x27_sp_60 = 0xA9400000 | (12 << 15) | (27 << 10) | (31 << 5) | 28
+        cbz_w0_early = 0x34000000 | (2 << 5) | 0  # cbz w0, idx 3
+
+        # Place early-ret epilogue restore between add x28 and ldrsw [x28, ...], AND another between adrp and add.
+        arms = [base + (15 + k) * 4 for k in range(3)]
+        default_pc = base + 18 * 4
+        words = [
+            _adrp(28, base, ro_base),           # 0: adrp x28, ro_base
+            cbz_w0_early,                       # 1 -> idx 3
+            _b_uncond(base + 8, base + 5 * 4),  # 2: jump over early_ret1 to idx 5
+            ldp_x28_x27_sp_60,                  # 3: early_ret1 (before add_at)
+            _ret,                               # 4
+            _add_imm64(28, 28, tbl_off),        # 5: add x28, x28, #tbl_off (add_at)
+            _b_uncond(base + 24, base + 9 * 4), # 6: jump over early_ret2 to idx 9
+            ldp_x28_x27_sp_60,                  # 7: early_ret2 (between add_at and load_at)
+            _ret,                               # 8
+            _cmp_imm32(8, 2),                   # 9: cmp w8, #2
+            _bcond(base + 40, default_pc, 8),   # 10: b.hi default
+            _ldrsw_insn(9, 28, 8, option=3),    # 11: ldrsw x9, [x28, x8, lsl #2]
+            _add_lsl(9, 9, 28, 0),              # 12
+            _br(9),                             # 13
+            _nop,                               # 14
+        ] + [_movz64(0, k + 1) for k in range(3)] + [_ret]
+        rodata = bytearray(0x100)
+        struct.pack_into("<3i", rodata, tbl_off, *[a - table_va for a in arms])
+
+        jt = find_jumptable_targets(struct.pack(f"<{len(words)}I", *words), base, bytes(rodata), ro_base)
+        self.assertEqual(jt.get(base + 13 * 4), arms)
+
+    def test_unchecked_form_a_eh_frame_and_adjacent_next_tva(self):
+        base = GUEST_TEXT_BASE
+        ro_base = base + 0x10000
+        tbl_u = 0x10
+        tbl_c = 0x14  # Adjacent next_tva immediately after 4-byte unchecked table
+
+        adr_u = base + 6 * 4
+        arms_u = [base + 6 * 4, base + 8 * 4, base + 10 * 4, base + 12 * 4]
+        adr_c = base + 22 * 4
+        arms_c = [base + 22 * 4, base + 24 * 4]
+        default_c = base + 26 * 4
+        words = [
+            _adrp(9, base, ro_base),            # 0
+            _add_imm64(9, 9, tbl_u),            # 1
+            _adr(10, base + 8, adr_u),          # 2
+            _ldrb_reg(11, 9, 8),                # 3: unchecked ldrb w11, [x9, x8]
+            _add_lsl(10, 10, 11, 2),            # 4
+            _br(10),                            # 5: unchecked BR
+            _movz64(0, 1),                      # 6: arm_u0 (tgt == base_tgt)
+            _ret,                               # 7
+            _movz64(0, 2),                      # 8: arm_u1 (preceded by RET)
+            _ret,                               # 9
+            _movz64(0, 3),                      # 10: arm_u2 (preceded by RET)
+            _ret,                               # 11
+            _movz64(0, 4),                      # 12: arm_u3 (preceded by RET)
+            _ret,                               # 13
+            _cmp_imm32(8, 1),                   # 14: checked jump table
+            _bcond(base + 15 * 4, default_c, 8),# 15
+            _adrp(9, base + 16 * 4, ro_base),   # 16
+            _add_imm64(9, 9, tbl_c),            # 17
+            _adr(10, base + 18 * 4, adr_c),     # 18
+            _ldrb_reg(11, 9, 8),                # 19
+            _add_lsl(10, 10, 11, 2),            # 20
+            _br(10),                            # 21: checked BR
+            _movz64(0, 10),                     # 22: arm_c0
+            _ret,                               # 23
+            _movz64(0, 20),                     # 24: arm_c1
+            _ret,                               # 25
+            _ret,                               # 26: default_c
+        ]
+        text = struct.pack(f"<{len(words)}I", *words)
+
+        # Minimal valid .eh_frame at rodata offset 0x40 covering [base, base + len(text)).
+        eh_off = 0x40
+        eh_vaddr = ro_base + eh_off
+        cie_body = bytearray(struct.pack("<I", 0) + bytes([1]) + b"zR\x00" + bytes([4, 0x78, 30, 1, 0x1B]))
+        cie_rec = struct.pack("<I", len(cie_body)) + cie_body
+        fde_off = len(cie_rec)
+        rel = base - (eh_vaddr + fde_off + 8)
+        fde_body = struct.pack("<Iii", fde_off + 4, rel, len(text))
+        eh_bytes = cie_rec + struct.pack("<I", len(fde_body)) + fde_body + struct.pack("<I", 0)
+
+        rodata = bytearray(0x100)
+        rodata[tbl_u : tbl_u + 4] = bytes((a - adr_u) // 4 for a in arms_u)
+        rodata[tbl_c : tbl_c + 2] = bytes((a - adr_c) // 4 for a in arms_c)
+        rodata[eh_off : eh_off + len(eh_bytes)] = eh_bytes
+
+        jt = find_jumptable_targets(text, base, bytes(rodata), ro_base)
+        self.assertEqual(jt.get(base + 5 * 4), arms_u)
+        self.assertEqual(jt.get(base + 21 * 4), arms_c)
+
 
 if __name__ == "__main__":
     unittest.main()
