@@ -74,6 +74,10 @@ const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
 const size_t GUEST_WINDOWS_COUNT = sizeof(GUEST_WINDOWS) / sizeof(GUEST_WINDOWS[0]);
 
 static volatile sig_atomic_t g_should_exit = 0;
+#ifndef _WIN32
+static volatile sig_atomic_t g_signal_stop_efd = -1;
+#endif
+static pthread_mutex_t g_save_flush_mtx = PTHREAD_MUTEX_INITIALIZER;
 static char g_save_dir[512] = {0};
 
 /* Lock-free Live HLE/SVC Spoof Table (Mode 2 real-time return-code override) */
@@ -110,10 +114,21 @@ static void handle_signal(int sig) {
         _exit(128 + sig);
     }
     g_should_exit = 1;
+#ifndef _WIN32
+    int efd = (int)g_signal_stop_efd;
+    if (efd >= 0) {
+        uint64_t one = 1ULL;
+        ssize_t w = write(efd, &one, sizeof(one));
+        (void)w;
+    }
+#endif
 }
 
 static int host_flush_saves(void) {
+    pthread_mutex_lock(&g_save_flush_mtx);
+    (void)hle_fs_flush_all();
     if (g_save_dir[0] == '\0') {
+        pthread_mutex_unlock(&g_save_flush_mtx);
         return 0;
     }
     /* Commit every journaled staged save (including nested save subdirectories)
@@ -126,6 +141,7 @@ static int host_flush_saves(void) {
         close(dir_fd);
     }
 #endif
+    pthread_mutex_unlock(&g_save_flush_mtx);
     return 0;
 }
 
@@ -261,6 +277,9 @@ static void *input_pump_thread_main(void *arg) {
     while (!g_input_pump_stop && !g_should_exit) {
         uint64_t btns = 0;
         int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+        EdenVkSixAxisSample sixaxis;
+        memset(&sixaxis, 0, sizeof(sixaxis));
+        sixaxis.accel_g[2] = -1.0f;
         int poll_rc = 0;
         bool have_win = false;
 
@@ -269,13 +288,27 @@ static void *input_pump_thread_main(void *arg) {
         if (have_win) {
             poll_rc = edenvk_poll_events(&g_guest_vk_ctx);
             (void)edenvk_get_gamepad_state(&g_guest_vk_ctx, &btns, &lx, &ly, &rx, &ry);
+            (void)edenvk_get_sixaxis_state(&g_guest_vk_ctx, &sixaxis);
         }
         pthread_mutex_unlock(&g_guest_gpu_mtx);
 
         if (have_win) {
             hle_hid_write_buttons(btns, lx, ly, rx, ry);
+            hle_hid_write_sixaxis(
+                sixaxis.gyro_turns_per_sec,
+                sixaxis.accel_g,
+                sixaxis.timestamp_ns,
+                sixaxis.valid
+            );
             if (poll_rc != 0) {
                 g_should_exit = 1;
+                (void)host_flush_saves();
+                hle_threads_shutdown();
+                if (g_signal_stop_efd >= 0) {
+                    uint64_t one = 1ULL;
+                    ssize_t w = write((int)g_signal_stop_efd, &one, sizeof(one));
+                    (void)w;
+                }
                 break;
             }
         }
@@ -370,6 +403,9 @@ int hle_vi_get_last_queued_meta(
 static int host_nvn_present_frame(uint32_t swapchain_idx) {
     uint64_t btns = 0;
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+    EdenVkSixAxisSample sixaxis;
+    memset(&sixaxis, 0, sizeof(sixaxis));
+    sixaxis.accel_g[2] = -1.0f;
     int poll_rc = 0;
     bool poll_here = false;
 
@@ -391,6 +427,7 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
     poll_here = g_guest_vk_ready && g_guest_vk_ctx.sdl_window != NULL && !g_input_pump_running;
     if (poll_here) {
         poll_rc = edenvk_poll_events_and_gamepad(&g_guest_vk_ctx, &btns, &lx, &ly, &rx, &ry);
+        (void)edenvk_get_sixaxis_state(&g_guest_vk_ctx, &sixaxis);
     }
     int rc = 0;
     if (g_guest_maxwell_gpu) {
@@ -440,8 +477,15 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
 
     if (poll_here) {
         hle_hid_write_buttons(btns, lx, ly, rx, ry);
+        hle_hid_write_sixaxis(
+            sixaxis.gyro_turns_per_sec,
+            sixaxis.accel_g,
+            sixaxis.timestamp_ns,
+            sixaxis.valid
+        );
         if (poll_rc != 0) {
             g_should_exit = 1;
+            (void)host_flush_saves();
         }
     }
     if (rc == 0 && g_live_ipc_ctx != NULL && !g_should_exit) {
@@ -684,6 +728,10 @@ static void *ipc_epoll_thread_main(void *arg) {
         }
         for (int i = 0; i < n; i++) {
             if (events[i].data.fd == ctx->stop_efd) {
+                if (g_should_exit) {
+                    (void)host_flush_saves();
+                    hle_threads_shutdown();
+                }
                 return NULL;
             }
             if (events[i].data.fd == ctx->ipc_fd) {
@@ -1067,8 +1115,18 @@ int main(int argc, char **argv) {
         }
         uint64_t btns = 0;
         int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+        EdenVkSixAxisSample sixaxis;
+        memset(&sixaxis, 0, sizeof(sixaxis));
+        sixaxis.accel_g[2] = -1.0f;
         (void)edenvk_poll_events_and_gamepad(&vctx, &btns, &lx, &ly, &rx, &ry);
+        (void)edenvk_get_sixaxis_state(&vctx, &sixaxis);
         hle_hid_write_buttons(btns, lx, ly, rx, ry);
+        hle_hid_write_sixaxis(
+            sixaxis.gyro_turns_per_sec,
+            sixaxis.accel_g,
+            sixaxis.timestamp_ns,
+            sixaxis.valid
+        );
         int prc = edenvk_present_solid_color(&vctx, 0.1f, 0.4f, 0.8f);
         edenvk_destroy_device(&vctx);
         return prc == 0 ? 0 : 1;
@@ -1376,11 +1434,22 @@ int main(int argc, char **argv) {
                 while (!__atomic_load_n(&g_guest_done, __ATOMIC_ACQUIRE) && !g_should_exit) {
                     uint64_t btns = 0;
                     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+                    EdenVkSixAxisSample sixaxis;
+                    memset(&sixaxis, 0, sizeof(sixaxis));
+                    sixaxis.accel_g[2] = -1.0f;
                     int poll_rc = edenvk_poll_events(&g_guest_vk_ctx);
                     (void)edenvk_get_gamepad_state(&g_guest_vk_ctx, &btns, &lx, &ly, &rx, &ry);
+                    (void)edenvk_get_sixaxis_state(&g_guest_vk_ctx, &sixaxis);
                     hle_hid_write_buttons(btns, lx, ly, rx, ry);
+                    hle_hid_write_sixaxis(
+                        sixaxis.gyro_turns_per_sec,
+                        sixaxis.accel_g,
+                        sixaxis.timestamp_ns,
+                        sixaxis.valid
+                    );
                     if (poll_rc != 0) {
                         g_should_exit = 1;
+                        (void)host_flush_saves();
                         break;
                     }
                     nanosleep(&ts, NULL);
@@ -1422,6 +1491,7 @@ int main(int argc, char **argv) {
         epoll_ctl(ipc_ctx.ep_fd, EPOLL_CTL_ADD, ipc_ctx.stop_efd, &ev_stop);
         if (pthread_create(&ipc_thread, NULL, ipc_epoll_thread_main, &ipc_ctx) == 0) {
             ipc_thread_started = true;
+            g_signal_stop_efd = ipc_ctx.stop_efd;
         }
     }
 
@@ -1461,6 +1531,7 @@ int main(int argc, char **argv) {
     deck_audio_out_shutdown();
 
 #ifndef _WIN32
+    g_signal_stop_efd = -1;
     if (ipc_thread_started) {
         uint64_t one = 1ULL;
         ssize_t w = write(ipc_ctx.stop_efd, &one, sizeof(one));

@@ -67,6 +67,7 @@ static ssize_t fs_win32_pwrite(int fd, const void *src, size_t len, uint64_t off
 /* Forward declarations for symbols introduced alongside kernel-author's integration. */
 void hle_fs_set_save_root(const char *save_dir);
 int hle_fs_close_handle(uint32_t handle);
+int hle_fs_flush_all(void);
 
 /* Horizon FS (module 2) Result codes. */
 #define FS_RESULT_OK                    0u
@@ -1151,6 +1152,9 @@ static FsHandleSlot *fs_alloc_slot_locked(FsObjKind kind) {
 static void fs_free_slot_locked(FsHandleSlot *s) {
     if (!s || !s->active) return;
     if (s->fd >= 0) {
+        if (s->kind == FS_OBJ_FILE && (s->open_mode & 2u) != 0u) {
+            (void)fsync(s->fd);
+        }
         close(s->fd);
         s->fd = -1;
     }
@@ -1196,6 +1200,35 @@ void hle_fs_set_save_root(const char *save_dir) {
         snprintf(g_save_root, sizeof(g_save_root), "%s", save_dir);
     }
     pthread_mutex_unlock(&g_fs_mtx);
+}
+
+int hle_fs_flush_all(void) {
+    int rc = 0;
+    char save_root[512];
+    pthread_mutex_lock(&g_fs_mtx);
+    snprintf(save_root, sizeof(save_root), "%s", g_save_root);
+    for (size_t i = 0; i < FS_MAX_HANDLES; i++) {
+        FsHandleSlot *s = &g_fs_handles[i];
+        if (!s->active || s->kind != FS_OBJ_FILE || s->fd < 0 || (s->open_mode & 2u) == 0u) {
+            continue;
+        }
+        if (fsync(s->fd) != 0 && errno != EINVAL) {
+            rc = -1;
+        }
+    }
+    pthread_mutex_unlock(&g_fs_mtx);
+#ifndef _WIN32
+    if (save_root[0] != '\0') {
+        int dfd = open(save_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) {
+            if (fsync(dfd) != 0 && errno != EINVAL) {
+                rc = -1;
+            }
+            close(dfd);
+        }
+    }
+#endif
+    return rc;
 }
 
 int hle_fs_close_handle(uint32_t handle) {
@@ -1684,6 +1717,7 @@ static void fs_dispatch_filesystem(HleCmifCtx *ctx, const char *fs_root, int rea
         case 10u: {
             /* Commit */
             if (read_only) { *ctx->out_result = FS_RESULT_TARGET_LOCKED; return; }
+            (void)hle_fs_flush_all();
 #ifndef _WIN32
             int dfd = open(fs_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (dfd >= 0) {
@@ -2003,15 +2037,7 @@ static void fs_dispatch_commit_mgr(HleCmifCtx *ctx) {
     }
     if (ctx->cmd_id == 1u) {
         /* Commit */
-#ifndef _WIN32
-        char save_root[512];
-        fs_resolve_save_root(save_root, sizeof(save_root));
-        int dfd = open(save_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dfd >= 0) {
-            fsync(dfd);
-            close(dfd);
-        }
-#endif
+        (void)hle_fs_flush_all();
         *ctx->out_result = FS_RESULT_OK;
         return;
     }

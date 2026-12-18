@@ -12,6 +12,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
+
+#define EDENVK_SDL_INIT_BASE   0x00002020u /* SDL_INIT_VIDEO | SDL_INIT_GAMEPAD */
+#define EDENVK_SDL_INIT_SENSOR 0x00008000u /* SDL_INIT_SENSOR */
+#define EDENVK_SDL_SENSOR_ACCEL 1
+#define EDENVK_SDL_SENSOR_GYRO  2
 
 static pthread_mutex_t g_edenvk_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_edenvk_input_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -183,6 +189,9 @@ typedef void (*pfn_SDL_CloseGamepad)(void *gamepad);
 typedef bool (*pfn_SDL_GetGamepadButton)(void *gamepad, int button);
 typedef int16_t (*pfn_SDL_GetGamepadAxis)(void *gamepad, int axis);
 typedef bool (*pfn_SDL_RumbleGamepad)(void *gamepad, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms);
+typedef bool (*pfn_SDL_GamepadHasSensor)(void *gamepad, int type);
+typedef bool (*pfn_SDL_SetGamepadSensorEnabled)(void *gamepad, int type, bool enabled);
+typedef bool (*pfn_SDL_GetGamepadSensorData)(void *gamepad, int type, float *data, int num_values);
 #ifdef _WIN32
 typedef const bool *(*pfn_SDL_GetKeyboardState)(int *numkeys);
 #endif
@@ -203,6 +212,9 @@ typedef struct EdenVkSdlSyms {
     pfn_SDL_GetGamepadButton get_gamepad_button;
     pfn_SDL_GetGamepadAxis get_gamepad_axis;
     pfn_SDL_RumbleGamepad rumble_gamepad;
+    pfn_SDL_GamepadHasSensor gamepad_has_sensor;
+    pfn_SDL_SetGamepadSensorEnabled set_gamepad_sensor_enabled;
+    pfn_SDL_GetGamepadSensorData get_gamepad_sensor_data;
 #ifdef _WIN32
     pfn_SDL_GetKeyboardState get_keyboard_state;
 #endif
@@ -259,6 +271,12 @@ static EdenVkSdlSyms *edenvk_ensure_sdl_syms(EdenVkContext *ctx) {
                     sizeof(s->get_gamepad_axis));
     edenvk_load_sym(ctx->sdl_lib, "SDL_RumbleGamepad", &s->rumble_gamepad,
                     sizeof(s->rumble_gamepad));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_GamepadHasSensor", &s->gamepad_has_sensor,
+                    sizeof(s->gamepad_has_sensor));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_SetGamepadSensorEnabled", &s->set_gamepad_sensor_enabled,
+                    sizeof(s->set_gamepad_sensor_enabled));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepadSensorData", &s->get_gamepad_sensor_data,
+                    sizeof(s->get_gamepad_sensor_data));
 #ifdef _WIN32
     edenvk_load_sym(ctx->sdl_lib, "SDL_GetKeyboardState", &s->get_keyboard_state,
                     sizeof(s->get_keyboard_state));
@@ -644,6 +662,68 @@ int edenvk_init_device(EdenVkContext *ctx) {
     return 0;
 }
 
+static bool edenvk_init_sdl_subsystems(EdenVkSdlSyms *syms) {
+    if (!syms || !syms->init) return false;
+    if (syms->init(EDENVK_SDL_INIT_BASE | EDENVK_SDL_INIT_SENSOR)) {
+        return true;
+    }
+    return syms->init(EDENVK_SDL_INIT_BASE);
+}
+
+static uint64_t edenvk_monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void edenvk_enable_gamepad_sensors_locked(EdenVkSdlSyms *syms, EdenVkContext *ctx) {
+    ctx->has_accel_sensor = false;
+    ctx->has_gyro_sensor = false;
+    if (!syms || !ctx || !ctx->sdl_gamepad) return;
+    if (syms->gamepad_has_sensor && syms->set_gamepad_sensor_enabled) {
+        if (syms->gamepad_has_sensor(ctx->sdl_gamepad, EDENVK_SDL_SENSOR_ACCEL)) {
+            ctx->has_accel_sensor = syms->set_gamepad_sensor_enabled(
+                ctx->sdl_gamepad, EDENVK_SDL_SENSOR_ACCEL, true);
+        }
+        if (syms->gamepad_has_sensor(ctx->sdl_gamepad, EDENVK_SDL_SENSOR_GYRO)) {
+            ctx->has_gyro_sensor = syms->set_gamepad_sensor_enabled(
+                ctx->sdl_gamepad, EDENVK_SDL_SENSOR_GYRO, true);
+        }
+    }
+}
+
+void edenvk_convert_sdl_sensor_to_horizon(
+    const float sdl_accel_ms2[3],
+    const float sdl_gyro_rad_s[3],
+    float out_accel_g[3],
+    float out_gyro_tps[3]
+) {
+    static const float k_gravity_ms2 = 9.80665f;
+    static const float k_two_pi = 6.28318530718f;
+    if (out_accel_g) {
+        if (sdl_accel_ms2) {
+            out_accel_g[0] = -sdl_accel_ms2[0] / k_gravity_ms2;
+            out_accel_g[1] = sdl_accel_ms2[2] / k_gravity_ms2;
+            out_accel_g[2] = -sdl_accel_ms2[1] / k_gravity_ms2;
+        } else {
+            out_accel_g[0] = 0.0f;
+            out_accel_g[1] = 0.0f;
+            out_accel_g[2] = -1.0f;
+        }
+    }
+    if (out_gyro_tps) {
+        if (sdl_gyro_rad_s) {
+            out_gyro_tps[0] = sdl_gyro_rad_s[0] / k_two_pi;
+            out_gyro_tps[1] = -sdl_gyro_rad_s[2] / k_two_pi;
+            out_gyro_tps[2] = sdl_gyro_rad_s[1] / k_two_pi;
+        } else {
+            out_gyro_tps[0] = 0.0f;
+            out_gyro_tps[1] = 0.0f;
+            out_gyro_tps[2] = 0.0f;
+        }
+    }
+}
+
 int edenvk_create_window_surface(EdenVkContext *ctx, const char *title, int width, int height) {
     if (!ctx || !ctx->instance || width <= 0 || height <= 0) return -1;
     void *sdl = edenvk_open_sdl3();
@@ -652,7 +732,7 @@ int edenvk_create_window_surface(EdenVkContext *ctx, const char *title, int widt
     ctx->sdl_lib = sdl;
     EdenVkSdlSyms *syms = edenvk_ensure_sdl_syms(ctx);
     if (!syms || !syms->init || !syms->create_window || !syms->vk_create_surface ||
-        !syms->init(0x00002020u)) {
+        !edenvk_init_sdl_subsystems(syms)) {
         free(ctx->sdl_syms);
         ctx->sdl_syms = NULL;
         ctx->sdl_lib = NULL;
@@ -697,7 +777,7 @@ int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int wi
     ctx->sdl_lib = sdl;
     EdenVkSdlSyms *syms = edenvk_ensure_sdl_syms(ctx);
     if (!syms || !syms->init || !syms->create_window || !syms->vk_get_instance_extensions ||
-        !syms->vk_create_surface || !syms->init(0x00002020u)) {
+        !syms->vk_create_surface || !edenvk_init_sdl_subsystems(syms)) {
         free(ctx->sdl_syms);
         ctx->sdl_syms = NULL;
         ctx->sdl_lib = NULL;
@@ -1027,6 +1107,9 @@ static int edenvk_poll_events_unlocked(
                     pthread_mutex_lock(&g_edenvk_gamepad_mtx);
                     if (!ctx->sdl_gamepad) {
                         ctx->sdl_gamepad = syms->open_gamepad(which);
+                        if (ctx->sdl_gamepad) {
+                            edenvk_enable_gamepad_sensors_locked(syms, ctx);
+                        }
                     }
                     pthread_mutex_unlock(&g_edenvk_gamepad_mtx);
                 }
@@ -1037,6 +1120,8 @@ static int edenvk_poll_events_unlocked(
                     syms->close_gamepad(ctx->sdl_gamepad);
                 }
                 ctx->sdl_gamepad = NULL;
+                ctx->has_accel_sensor = false;
+                ctx->has_gyro_sensor = false;
                 pthread_mutex_unlock(&g_edenvk_gamepad_mtx);
             }
         }
@@ -1047,7 +1132,12 @@ static int edenvk_poll_events_unlocked(
         int cnt = 0;
         uint32_t *ids = syms->get_gamepads(&cnt);
         if (ids) {
-            if (cnt > 0) ctx->sdl_gamepad = syms->open_gamepad(ids[0]);
+            if (cnt > 0) {
+                ctx->sdl_gamepad = syms->open_gamepad(ids[0]);
+                if (ctx->sdl_gamepad) {
+                    edenvk_enable_gamepad_sensors_locked(syms, ctx);
+                }
+            }
             if (syms->sdl_free) syms->sdl_free(ids);
         }
     }
@@ -1080,6 +1170,30 @@ static int edenvk_poll_events_unlocked(
             if (syms->get_gamepad_axis(ctx->sdl_gamepad, 5) > 8192) mask |= (1ULL << 9);
         }
     }
+
+    float accel_g[3] = {0.0f, 0.0f, -1.0f};
+    float gyro_tps[3] = {0.0f, 0.0f, 0.0f};
+    bool sensor_valid = false;
+    pthread_mutex_lock(&g_edenvk_gamepad_mtx);
+    if (ctx->sdl_gamepad && syms->get_gamepad_sensor_data &&
+        (ctx->has_accel_sensor || ctx->has_gyro_sensor)) {
+        float raw_accel[3] = {0.0f, 9.80665f, 0.0f};
+        float raw_gyro[3] = {0.0f, 0.0f, 0.0f};
+        bool ok_a = ctx->has_accel_sensor &&
+                    syms->get_gamepad_sensor_data(ctx->sdl_gamepad, EDENVK_SDL_SENSOR_ACCEL, raw_accel, 3);
+        bool ok_g = ctx->has_gyro_sensor &&
+                    syms->get_gamepad_sensor_data(ctx->sdl_gamepad, EDENVK_SDL_SENSOR_GYRO, raw_gyro, 3);
+        if (ok_a || ok_g) {
+            edenvk_convert_sdl_sensor_to_horizon(
+                ok_a ? raw_accel : NULL,
+                ok_g ? raw_gyro : NULL,
+                accel_g,
+                gyro_tps
+            );
+            sensor_valid = true;
+        }
+    }
+    pthread_mutex_unlock(&g_edenvk_gamepad_mtx);
 #ifdef _WIN32
     if (syms->get_keyboard_state) {
         int numkeys = 0;
@@ -1136,6 +1250,10 @@ static int edenvk_poll_events_unlocked(
     ctx->last_ly = ly;
     ctx->last_rx = rx;
     ctx->last_ry = ry;
+    memcpy(ctx->last_accel_g, accel_g, sizeof(accel_g));
+    memcpy(ctx->last_gyro_tps, gyro_tps, sizeof(gyro_tps));
+    ctx->last_sensor_ns = edenvk_monotonic_ns();
+    ctx->last_sensor_valid = sensor_valid;
     pthread_mutex_unlock(&g_edenvk_input_mtx);
 
     if (out_buttons) *out_buttons = mask;
@@ -1186,6 +1304,26 @@ int edenvk_get_gamepad_state(
     if (out_ly) *out_ly = ctx->last_ly;
     if (out_rx) *out_rx = ctx->last_rx;
     if (out_ry) *out_ry = ctx->last_ry;
+    pthread_mutex_unlock(&g_edenvk_input_mtx);
+    return 0;
+}
+
+int edenvk_get_sixaxis_state(EdenVkContext *ctx, EdenVkSixAxisSample *out_sample) {
+    if (!out_sample) return -1;
+    memset(out_sample, 0, sizeof(*out_sample));
+    out_sample->accel_g[2] = -1.0f;
+    if (!ctx) return -1;
+
+    pthread_mutex_lock(&g_edenvk_input_mtx);
+    if (ctx->last_sensor_valid) {
+        memcpy(out_sample->gyro_turns_per_sec, ctx->last_gyro_tps, sizeof(out_sample->gyro_turns_per_sec));
+        memcpy(out_sample->accel_g, ctx->last_accel_g, sizeof(out_sample->accel_g));
+        out_sample->timestamp_ns = ctx->last_sensor_ns;
+        out_sample->valid = true;
+    } else {
+        out_sample->timestamp_ns = ctx->last_sensor_ns;
+        out_sample->valid = false;
+    }
     pthread_mutex_unlock(&g_edenvk_input_mtx);
     return 0;
 }

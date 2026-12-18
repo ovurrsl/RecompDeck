@@ -517,6 +517,166 @@ int main(void) {
             self.assertEqual(out, "FSP_ROMFS_SAVEDATA_OK")
             self.assertTrue((save_dir / "0" / "game_data_v2.sav").is_file())
 
+    def test_save_flush_all_and_signal_shutdown_wiring(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("Posix mmap/fd harness executes on Linux target")
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_ASLR_BASE, 0x200000ULL },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+int main(void) {
+    const uint64_t arena_sz = 0x20000000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+    hle_kernel_init(arena, arena_sz);
+
+    const char *save_dir = getenv("TEST_SAVE_DIR");
+    if (!save_dir) return 2;
+    hle_fs_set_save_root(save_dir);
+
+    /* Open save filesystem, create & write a save file, keep fd open, flush via hle_fs_flush_all */
+    uint8_t tls[0x100];
+    uint32_t out_h = 0u, out_copy_h = 0u, out_res = 1u;
+    uint8_t out_pay[64];
+    size_t out_pay_sz = 0u;
+    HleCmifCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.handle = HLE_HANDLE_FSP_SRV;
+    ctx.cmd_id = 51u; /* OpenSaveDataFileSystem */
+    ctx.tls_buf = tls;
+    ctx.tls_len = sizeof(tls);
+    ctx.off = 0u;
+    ctx.payload = out_pay;
+    ctx.payload_sz = &out_pay_sz;
+    ctx.out_handle = &out_h;
+    ctx.out_copy_handle = &out_copy_h;
+    ctx.out_result = &out_res;
+    if (hle_svc_fs_dispatch(&ctx) != 1 || out_res != 0u || out_h == 0u) return 3;
+
+    uint32_t fs_h = out_h;
+    const char *rel = "/flush_slot.sav";
+    memcpy(arena + HLE_GUEST_ASLR_BASE + 0x1000u, rel, strlen(rel) + 1u);
+    memset(&ctx, 0, sizeof(ctx));
+    memset(tls, 0, sizeof(tls));
+    uint64_t fsz = 16ULL;
+    memcpy(tls + 24u, &fsz, 8);
+    ctx.handle = fs_h;
+    ctx.cmd_id = 0u; /* CreateFile */
+    ctx.tls_buf = tls;
+    ctx.tls_len = sizeof(tls);
+    ctx.x_bufs[0].addr = HLE_GUEST_ASLR_BASE + 0x1000u;
+    ctx.x_bufs[0].size = 0x301u;
+    ctx.nx = 1u;
+    ctx.payload = out_pay;
+    ctx.payload_sz = &out_pay_sz;
+    ctx.out_handle = &out_h;
+    ctx.out_copy_handle = &out_copy_h;
+    ctx.out_result = &out_res;
+    if (hle_svc_fs_dispatch(&ctx) != 1 || out_res != 0u) return 4;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(tls, 0, sizeof(tls));
+    uint32_t open_rw = 3u;
+    memcpy(tls + 16u, &open_rw, 4);
+    ctx.handle = fs_h;
+    ctx.cmd_id = 8u; /* OpenFile */
+    ctx.tls_buf = tls;
+    ctx.tls_len = sizeof(tls);
+    ctx.x_bufs[0].addr = HLE_GUEST_ASLR_BASE + 0x1000u;
+    ctx.x_bufs[0].size = 0x301u;
+    ctx.nx = 1u;
+    ctx.payload = out_pay;
+    ctx.payload_sz = &out_pay_sz;
+    ctx.out_handle = &out_h;
+    ctx.out_copy_handle = &out_copy_h;
+    ctx.out_result = &out_res;
+    if (hle_svc_fs_dispatch(&ctx) != 1 || out_res != 0u || out_h == 0u) return 5;
+    uint32_t file_h = out_h;
+
+    const char *magic = "CRASH_SAFE_FLUSH";
+    memcpy(arena + HLE_GUEST_ASLR_BASE + 0x2000u, magic, 16u);
+    memset(&ctx, 0, sizeof(ctx));
+    memset(tls, 0, sizeof(tls));
+    int64_t wr_off = 0, wr_sz = 16;
+    memcpy(tls + 24u, &wr_off, 8);
+    memcpy(tls + 32u, &wr_sz, 8);
+    ctx.handle = file_h;
+    ctx.cmd_id = 1u; /* Write */
+    ctx.tls_buf = tls;
+    ctx.tls_len = sizeof(tls);
+    ctx.a_bufs[0].addr = HLE_GUEST_ASLR_BASE + 0x2000u;
+    ctx.a_bufs[0].size = 16ULL;
+    ctx.na = 1u;
+    ctx.payload = out_pay;
+    ctx.payload_sz = &out_pay_sz;
+    ctx.out_handle = &out_h;
+    ctx.out_copy_handle = &out_copy_h;
+    ctx.out_result = &out_res;
+    if (hle_svc_fs_dispatch(&ctx) != 1 || out_res != 0u) return 6;
+
+    /* Flush all open writable descriptors before close */
+    if (hle_fs_flush_all() != 0) return 7;
+
+    /* Commit on fs_h also invokes hle_fs_flush_all */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.handle = fs_h;
+    ctx.cmd_id = 10u; /* Commit */
+    ctx.tls_buf = tls;
+    ctx.tls_len = sizeof(tls);
+    ctx.payload = out_pay;
+    ctx.payload_sz = &out_pay_sz;
+    ctx.out_handle = &out_h;
+    ctx.out_copy_handle = &out_copy_h;
+    ctx.out_result = &out_res;
+    if (hle_svc_fs_dispatch(&ctx) != 1 || out_res != 0u) return 8;
+
+    munmap(arena, (size_t)arena_sz);
+    printf("SAVE_FLUSH_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            save_dir = tdp / "saves"
+            save_dir.mkdir()
+            c_file = tdp / "test_flush.c"
+            bin_file = tdp / "test_flush"
+            c_file.write_text(harness, encoding="utf-8")
+            subprocess.check_call([
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                f"-I{RUNNER_DIR / 'include'}",
+                f"-I{RUNNER_DIR / 'deck_hw'}",
+                f"-I{RUNNER_DIR / 'src'}",
+                str(c_file),
+                str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+                *HLE_SRCS,
+                "-o", str(bin_file),
+            ])
+            env = dict(**__import__("os").environ, TEST_SAVE_DIR=str(save_dir))
+            out = subprocess.check_output([str(bin_file)], env=env, text=True).strip()
+            self.assertEqual(out, "SAVE_FLUSH_OK")
+            self.assertEqual((save_dir / "flush_slot.sav").read_bytes(), b"CRASH_SAFE_FLUSH")
+
+        main_c = (RUNNER_DIR / "src" / "main.c").read_text(encoding="utf-8")
+        self.assertIn("hle_fs_flush_all()", main_c)
+        self.assertIn("g_signal_stop_efd", main_c)
+        self.assertIn("host_flush_saves()", main_c)
+
 
 if __name__ == "__main__":
     unittest.main()

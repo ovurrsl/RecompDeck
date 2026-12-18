@@ -2,6 +2,7 @@
 #ifndef RECOMP_HLE_KERNEL_H
 #define RECOMP_HLE_KERNEL_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -168,8 +169,14 @@ uint32_t hle_service_lookup(const char *name);
 uint64_t hle_get_current_tls_va(void);
 uint8_t *hle_get_hid_shared_mem(void);
 
-/* Minimal HidSharedMemory (0x40000) writer: npad[0] FullKey common state. */
+/* Minimal HidSharedMemory (0x40000) writer: npad[8] Handheld common + SixAxis state. */
 void hle_hid_write_buttons(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);
+void hle_hid_write_sixaxis(
+    const float gyro_tps[3],
+    const float accel_g[3],
+    uint64_t timestamp_ns,
+    bool connected
+);
 
 /* Parse a Horizon CMIF SFCI request in tls_buf and serialize an SFCO response. */
 int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len);
@@ -178,6 +185,7 @@ int hle_ipc_handle_cmif(uint32_t handle, uint8_t *tls_buf, size_t tls_len);
 void hle_fs_set_romfs_root(const char *root_dir);
 void hle_fs_set_save_root(const char *save_dir);
 int64_t hle_fs_read_file(const char *rel_path, void *dst, uint64_t offset, size_t size);
+int hle_fs_flush_all(void);
 
 /* Host-internal thread runtime hooks for guest svcCreateThread / svcStartThread. */
 typedef uint64_t (*hle_guest_fn_t)(const void *api, uint64_t *caller_x, uint64_t sp);
