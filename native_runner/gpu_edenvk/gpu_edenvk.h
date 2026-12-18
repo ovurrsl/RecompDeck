@@ -86,7 +86,20 @@ typedef struct EdenVkContext {
     int32_t last_ry;
     uint32_t win_w;
     uint32_t win_h;
+    bool has_gyro_sensor;
+    bool has_accel_sensor;
+    float last_gyro_tps[3];
+    float last_accel_g[3];
+    uint64_t last_sensor_ns;
+    bool last_sensor_valid;
 } EdenVkContext;
+
+typedef struct EdenVkSixAxisSample {
+    float gyro_turns_per_sec[3];
+    float accel_g[3];
+    uint64_t timestamp_ns;
+    bool valid;
+} EdenVkSixAxisSample;
 
 int edenvk_init_device(EdenVkContext *ctx);
 int edenvk_create_window_surface(EdenVkContext *ctx, const char *title, int width, int height);
@@ -102,6 +115,13 @@ int edenvk_get_gamepad_state(
     int32_t *out_rx,
     int32_t *out_ry
 );
+void edenvk_convert_sdl_sensor_to_horizon(
+    const float sdl_accel_ms2[3],
+    const float sdl_gyro_rad_s[3],
+    float out_accel_g[3],
+    float out_gyro_tps[3]
+);
+int edenvk_get_sixaxis_state(EdenVkContext *ctx, EdenVkSixAxisSample *out_sample);
 int edenvk_poll_events_and_gamepad(
     EdenVkContext *ctx,
     uint64_t *out_buttons,

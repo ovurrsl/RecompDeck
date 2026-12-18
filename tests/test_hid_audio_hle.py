@@ -959,6 +959,159 @@ int main(void) {
             self.assertIn("DECK_AUDIO_FULL_OK", p2.stdout.strip())
             self.assertIn("[deck-audio] shutdown summary: underrun_events=", p2.stderr)
 
+    def test_sixaxis_sdl_sensor_and_hid_shmem_unit(self):
+        if sys.platform == "win32":
+            zig = _find_windows_zig()
+            if not zig:
+                self.skipTest("zig.exe not available on Windows")
+        else:
+            cc = shutil.which("gcc") or shutil.which("cc")
+            if not cc:
+                self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "gpu_edenvk.h"
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+int hle_svc_am_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_fs_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_sys_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_vi_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+void hle_svc_am_reset(void) {}
+void hle_fs_reset_state(void) {}
+void hle_vi_reset(void) {}
+void hle_nvdrv_reset(void) {}
+
+static float get_f32(const uint8_t *p) { float v = 0.0f; memcpy(&v, p, 4); return v; }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+static uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; memcpy(&v, p, 8); return v; }
+static int64_t get_i64(const uint8_t *p) { int64_t v = 0; memcpy(&v, p, 8); return v; }
+
+int main(void) {
+    /* 1. Verify SDL3 sensor -> Horizon SixAxis unit & axis conversion */
+    float sdl_accel[3] = { 0.0f, 9.80665f, 0.0f };
+    float sdl_gyro[3] = { 6.28318530718f, 0.0f, -3.14159265359f };
+    float accel_g[3] = {0}, gyro_tps[3] = {0};
+    edenvk_convert_sdl_sensor_to_horizon(sdl_accel, sdl_gyro, accel_g, gyro_tps);
+    if (fabsf(accel_g[0]) > 1e-4f || fabsf(accel_g[1]) > 1e-4f || fabsf(accel_g[2] + 1.0f) > 1e-4f) return 1;
+    if (fabsf(gyro_tps[0] - 1.0f) > 1e-4f || fabsf(gyro_tps[1] - 0.5f) > 1e-4f || fabsf(gyro_tps[2]) > 1e-4f) return 2;
+
+    /* Null ctx / empty sensor defaults */
+    EdenVkSixAxisSample sample;
+    if (edenvk_get_sixaxis_state(NULL, &sample) != -1 || sample.valid || fabsf(sample.accel_g[2] + 1.0f) > 1e-4f) {
+        return 3;
+    }
+
+    /* 2. Verify HID shared memory SixAxis LIFO layout at npad[8] + 0x1E60 */
+    const uint64_t arena_sz = 0x20000000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (arena == MAP_FAILED) return 4;
+    hle_kernel_init(arena, arena_sz);
+
+    uint8_t *shmem = hle_get_hid_shared_mem();
+    if (!shmem) return 5;
+
+    float g0[3] = { 0.25f, 0.0f, 0.0f };
+    float a0[3] = { 0.0f, 0.0f, -1.0f };
+    hle_hid_write_sixaxis(g0, a0, 1000000000ULL, true);
+    hle_hid_write_sixaxis(g0, a0, 1100000000ULL, true); /* +0.1s -> rot.x = 0.025 turns */
+
+    const uint8_t *npad8 = shmem + 0x9A00u + (8u * 0x5000u);
+    const uint8_t *lifo = npad8 + 0x1E60u;
+    if (get_u64(lifo + 0x08u) != 17ULL) return 6; /* buffer_count */
+    if (get_u64(lifo + 0x10u) != 1ULL) return 7;  /* tail slot 1 */
+    if (get_u64(lifo + 0x18u) != 2ULL) return 8;  /* entry count 2 */
+
+    const uint8_t *slot1 = lifo + 0x20u + 1u * 0x68u;
+    if (get_u64(slot1 + 0x00u) != (2ULL << 1)) return 9; /* commit seqlock */
+    const uint8_t *st = slot1 + 0x08u;
+    if (get_i64(st + 0x00u) != 100000000LL) return 10; /* delta_time == 100ms */
+    if (get_i64(st + 0x08u) != 2LL) return 11;         /* sampling_number == 2 */
+    if (fabsf(get_f32(st + 0x18u) + 1.0f) > 1e-4f) return 12; /* accel.z == -1.0g */
+    if (fabsf(get_f32(st + 0x1Cu) - 0.25f) > 1e-4f) return 13; /* gyro.x == 0.25 tps */
+    if (fabsf(get_f32(st + 0x28u) - 0.025f) > 1e-4f) return 14; /* rotation.x == 0.025 turns */
+    if (get_u32(st + 0x58u) != 1u) return 15;          /* is_connected */
+
+    /* Orientation matrix first row length should stay unit (1.0) */
+    float r0x = get_f32(st + 0x34u), r0y = get_f32(st + 0x38u), r0z = get_f32(st + 0x3Cu);
+    float r0len = sqrtf(r0x * r0x + r0y * r0y + r0z * r0z);
+    if (fabsf(r0len - 1.0f) > 1e-3f) return 16;
+
+    munmap(arena, (size_t)arena_sz);
+    printf("SIXAXIS_SDL_HID_OK\n");
+    return 0;
+}
+"""
+        srcs = [
+            str(RUNNER_DIR / "gpu_edenvk" / "gpu_edenvk.c"),
+            str(RUNNER_DIR / "third_party" / "volk" / "volk.c"),
+            str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+            str(RUNNER_DIR / "deck_hw" / "lra_haptics.c"),
+            str(RUNNER_DIR / "src" / "hle_kernel.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_mem.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_svc_media.c"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_sixaxis.c"
+            c_file.write_text(harness, encoding="utf-8")
+            if sys.platform == "win32":
+                exe_file = tdp / "test_sixaxis.exe"
+                cmd = [
+                    str(zig), "cc", "-target", "x86_64-windows-gnu",
+                    "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DVK_NO_PROTOTYPES",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'gpu_edenvk'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    f"-isystem{RUNNER_DIR / 'third_party'}",
+                    str(c_file),
+                    *srcs,
+                    "-lws2_32", "-lm", "-o", str(exe_file),
+                ]
+                subprocess.check_call(cmd)
+                out = subprocess.check_output([str(exe_file)], text=True).strip()
+            else:
+                bin_file = tdp / "test_sixaxis"
+                cmd = [
+                    cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    "-DVK_NO_PROTOTYPES",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'gpu_edenvk'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    f"-isystem{RUNNER_DIR / 'third_party'}",
+                    str(c_file),
+                    *srcs,
+                    "-ldl", "-lm", "-o", str(bin_file),
+                ]
+                subprocess.check_call(cmd)
+                out = subprocess.check_output([str(bin_file)], text=True).strip()
+            self.assertEqual(out, "SIXAXIS_SDL_HID_OK")
+
+        gpu_c = (RUNNER_DIR / "gpu_edenvk" / "gpu_edenvk.c").read_text(encoding="utf-8")
+        main_c = (RUNNER_DIR / "src" / "main.c").read_text(encoding="utf-8")
+        for sym in ("SDL_GamepadHasSensor", "SDL_SetGamepadSensorEnabled", "SDL_GetGamepadSensorData", "edenvk_get_sixaxis_state"):
+            self.assertIn(sym, gpu_c)
+        self.assertIn("edenvk_get_sixaxis_state", main_c)
+        self.assertIn("hle_hid_write_sixaxis", main_c)
+
 
 if __name__ == "__main__":
     unittest.main()

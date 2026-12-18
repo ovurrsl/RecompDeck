@@ -126,6 +126,10 @@ static pthread_mutex_t g_arb_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_ipc_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_hid_write_mtx = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_hid_sampling = 0ULL;
+static uint64_t g_hid_sixaxis_sampling = 0ULL;
+static uint64_t g_hid_sixaxis_last_ns = 0ULL;
+static float g_hid_sixaxis_rot[3] = {0.0f, 0.0f, 0.0f};
+static float g_hid_sixaxis_quat[4] = {1.0f, 0.0f, 0.0f, 0.0f}; /* w, x, y, z */
 static pthread_cond_t g_wait_cv;
 static pthread_cond_t g_arb_cv;
 static pthread_cond_t g_vsync_cv;
@@ -364,6 +368,15 @@ void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     /* Keep g_hid_write_mtx unnested from g_mem_mtx/g_sched_mtx/g_arb_mtx/g_ipc_mtx. */
     pthread_mutex_lock(&g_hid_write_mtx);
     g_hid_sampling = 0ULL;
+    g_hid_sixaxis_sampling = 0ULL;
+    g_hid_sixaxis_last_ns = 0ULL;
+    g_hid_sixaxis_rot[0] = 0.0f;
+    g_hid_sixaxis_rot[1] = 0.0f;
+    g_hid_sixaxis_rot[2] = 0.0f;
+    g_hid_sixaxis_quat[0] = 1.0f;
+    g_hid_sixaxis_quat[1] = 0.0f;
+    g_hid_sixaxis_quat[2] = 0.0f;
+    g_hid_sixaxis_quat[3] = 0.0f;
     memset(g_hid_shmem_fallback, 0, sizeof(g_hid_shmem_fallback));
     pthread_mutex_unlock(&g_hid_write_mtx);
 }
@@ -437,14 +450,26 @@ enum {
     HLE_HID_NPAD_FULLKEY_LIFO  = 0x028,
     HLE_HID_NPAD_HANDHELD_LIFO = 0x378,
     HLE_HID_NPAD_JOYDUAL_LIFO  = 0x6C8,
+    HLE_HID_NPAD_SIXAXIS_FULLKEY_LIFO  = 0x1758,
+    HLE_HID_NPAD_SIXAXIS_HANDHELD_LIFO = 0x1E60,
     HLE_HID_LIFO_HEADER_SIZE   = 0x20,
     HLE_HID_NPAD_STATE_SIZE    = 0x30,
+    HLE_HID_SIXAXIS_STATE_SIZE = 0x68,
     HLE_HID_LIFO_COUNT         = 17,
     HLE_HID_STYLE_FULLKEY      = 1u << 0,
     HLE_HID_STYLE_HANDHELD     = 1u << 1,
     HLE_HID_STYLE_JOY_DUAL     = 1u << 2,
     HLE_HID_ATTR_IS_CONNECTED  = 1u << 0
 };
+
+static float hle_hid_sqrtf(float x) {
+    if (x <= 0.0f) return 0.0f;
+    float g = x;
+    for (int i = 0; i < 6; i++) {
+        g = 0.5f * (g + x / g);
+    }
+    return g;
+}
 
 static void hle_hid_write_lifo(
     uint8_t *lifo,
@@ -507,6 +532,117 @@ void hle_hid_write_buttons(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx,
 
     memcpy(npad8 + HLE_HID_NPAD_STYLE_OFF, &style8, sizeof(style8));
     hle_hid_write_lifo(npad8 + HLE_HID_NPAD_HANDHELD_LIFO, sampling, slot, buttons, lx, ly, rx, ry);
+    pthread_mutex_unlock(&g_hid_write_mtx);
+}
+
+void hle_hid_write_sixaxis(
+    const float gyro_tps[3],
+    const float accel_g[3],
+    uint64_t timestamp_ns,
+    bool connected
+) {
+    uint8_t *shmem = hle_hid_shmem_ptr();
+    pthread_mutex_lock(&g_hid_write_mtx);
+    uint8_t *npad8 = shmem + HLE_HID_NPAD_OFF + (size_t)HLE_HID_NPAD_HANDHELD_IDX * (size_t)HLE_HID_NPAD_ENTRY_SIZE;
+    uint8_t *lifo = npad8 + HLE_HID_NPAD_SIXAXIS_HANDHELD_LIFO;
+
+    uint64_t sampling = ++g_hid_sixaxis_sampling;
+    size_t slot = (size_t)((sampling - 1ULL) % (uint64_t)HLE_HID_LIFO_COUNT);
+    uint64_t buf_count = (uint64_t)HLE_HID_LIFO_COUNT;
+    uint64_t count = (sampling < buf_count) ? sampling : buf_count;
+    int64_t delta_ns = 5000000LL;
+    bool have_dt = false;
+    if (timestamp_ns != 0ULL && g_hid_sixaxis_last_ns != 0ULL && timestamp_ns > g_hid_sixaxis_last_ns) {
+        uint64_t diff = timestamp_ns - g_hid_sixaxis_last_ns;
+        if (diff <= 250000000ULL) {
+            delta_ns = (int64_t)diff;
+            have_dt = true;
+        }
+    }
+    if (timestamp_ns != 0ULL) {
+        g_hid_sixaxis_last_ns = timestamp_ns;
+    }
+
+    float accel[3] = {0.0f, 0.0f, -1.0f};
+    float gyro[3] = {0.0f, 0.0f, 0.0f};
+    if (connected) {
+        if (accel_g) {
+            accel[0] = accel_g[0];
+            accel[1] = accel_g[1];
+            accel[2] = accel_g[2];
+        }
+        if (gyro_tps) {
+            gyro[0] = gyro_tps[0];
+            gyro[1] = gyro_tps[1];
+            gyro[2] = gyro_tps[2];
+        }
+        float dt_sec = have_dt ? ((float)delta_ns / 1000000000.0f) : 0.0f;
+        if (dt_sec > 0.0f && dt_sec < 0.25f) {
+            static const float k_two_pi = 6.28318530718f;
+            g_hid_sixaxis_rot[0] += gyro[0] * dt_sec;
+            g_hid_sixaxis_rot[1] += gyro[1] * dt_sec;
+            g_hid_sixaxis_rot[2] += gyro[2] * dt_sec;
+            float wx = gyro[0] * k_two_pi;
+            float wy = gyro[1] * k_two_pi;
+            float wz = gyro[2] * k_two_pi;
+            float w = g_hid_sixaxis_quat[0];
+            float x = g_hid_sixaxis_quat[1];
+            float y = g_hid_sixaxis_quat[2];
+            float z = g_hid_sixaxis_quat[3];
+            float half_dt = 0.5f * dt_sec;
+            float nw = w + (-x * wx - y * wy - z * wz) * half_dt;
+            float nx = x + ( w * wx + y * wz - z * wy) * half_dt;
+            float ny = y + ( w * wy - x * wz + z * wx) * half_dt;
+            float nz = z + ( w * wz + x * wy - y * wx) * half_dt;
+            float norm = hle_hid_sqrtf(nw * nw + nx * nx + ny * ny + nz * nz);
+            if (norm > 1e-6f) {
+                g_hid_sixaxis_quat[0] = nw / norm;
+                g_hid_sixaxis_quat[1] = nx / norm;
+                g_hid_sixaxis_quat[2] = ny / norm;
+                g_hid_sixaxis_quat[3] = nz / norm;
+            }
+        }
+    }
+
+    float qw = g_hid_sixaxis_quat[0];
+    float qx = g_hid_sixaxis_quat[1];
+    float qy = g_hid_sixaxis_quat[2];
+    float qz = g_hid_sixaxis_quat[3];
+    float orient[9] = {
+        1.0f - 2.0f * (qy * qy + qz * qz), 2.0f * (qx * qy - qw * qz),        2.0f * (qx * qz + qw * qy),
+        2.0f * (qx * qy + qw * qz),        1.0f - 2.0f * (qx * qx + qz * qz), 2.0f * (qy * qz - qw * qx),
+        2.0f * (qx * qz - qw * qy),        2.0f * (qy * qz + qw * qx),        1.0f - 2.0f * (qx * qx + qy * qy)
+    };
+    uint32_t attr = connected ? HLE_HID_ATTR_IS_CONNECTED : 0u;
+    uint32_t reserved = 0u;
+    int64_t sampling_i64 = (int64_t)sampling;
+
+    uint8_t *entry = lifo + HLE_HID_LIFO_HEADER_SIZE + slot * (size_t)HLE_HID_SIXAXIS_STATE_SIZE;
+    uint64_t *seq_word = (uint64_t *)(entry + 0x00u);
+    uint64_t commit_seq = sampling << 1;
+    uint64_t odd_seq = commit_seq - 1ULL;
+
+    __atomic_store_n(seq_word, odd_seq, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_ACQ_REL);
+
+    uint8_t *st = entry + 0x08u;
+    memcpy(st + 0x00u, &delta_ns, 8);
+    memcpy(st + 0x08u, &sampling_i64, 8);
+    memcpy(st + 0x10u, accel, 12);
+    memcpy(st + 0x1Cu, gyro, 12);
+    memcpy(st + 0x28u, g_hid_sixaxis_rot, 12);
+    memcpy(st + 0x34u, orient, 36);
+    memcpy(st + 0x58u, &attr, 4);
+    memcpy(st + 0x5Cu, &reserved, 4);
+
+    __atomic_store_n(seq_word, commit_seq, __ATOMIC_RELEASE);
+
+    uint64_t unused = 0ULL;
+    uint64_t tail = (uint64_t)slot;
+    __atomic_store_n((uint64_t *)(lifo + 0x00u), unused, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t *)(lifo + 0x08u), buf_count, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t *)(lifo + 0x10u), tail, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t *)(lifo + 0x18u), count, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_hid_write_mtx);
 }
 
