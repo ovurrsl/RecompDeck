@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
 #include "hle_services.h"
@@ -195,6 +198,7 @@ static uint32_t fs_errno_to_result(int err) {
     }
 }
 
+#ifdef _WIN32
 static int fs_remove_children_recursive(const char *dir_path) {
     DIR *d = opendir(dir_path);
     if (!d) return -1;
@@ -210,11 +214,7 @@ static int fs_remove_children_recursive(const char *dir_path) {
             continue;
         }
         struct stat st;
-#ifdef _WIN32
         if (stat(child, &st) != 0) {
-#else
-        if (lstat(child, &st) != 0) {
-#endif
             rc = -1;
             continue;
         }
@@ -231,6 +231,43 @@ static int fs_remove_children_recursive(const char *dir_path) {
     closedir(d);
     return rc;
 }
+#else
+static int fs_remove_children_recursive_fd(int dir_fd) {
+    DIR *d = fdopendir(dir_fd);
+    if (!d) {
+        close(dir_fd);
+        return -1;
+    }
+
+    int rc = 0;
+    int dfd = dirfd(d);
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        int sub_fd = openat(dfd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (sub_fd >= 0) {
+            if (fs_remove_children_recursive_fd(sub_fd) != 0 ||
+                unlinkat(dfd, ent->d_name, AT_REMOVEDIR) != 0) {
+                rc = -1;
+            }
+        } else if (errno == ENOTDIR || errno == ELOOP) {
+            if (unlinkat(dfd, ent->d_name, 0) != 0) {
+                rc = -1;
+            }
+        } else {
+            rc = -1;
+        }
+    }
+    closedir(d);
+    return rc;
+}
+
+static int fs_remove_children_recursive(const char *dir_path) {
+    int dir_fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) return -1;
+    return fs_remove_children_recursive_fd(dir_fd);
+}
+#endif
 
 static void fs_resolve_save_root(char *out, size_t cap) {
     pthread_mutex_lock(&g_fs_mtx);
@@ -760,30 +797,43 @@ static int romfs_ensure_loaded(void) {
         return -1;
     }
 
-    struct stat st;
-    if (stat(root_copy, &st) != 0) {
-        g_romfs_dirty = 0;
-        pthread_mutex_unlock(&g_fs_mtx);
-        return -1;
-    }
-
     int rc = -1;
-    if (S_ISREG(st.st_mode)) {
-        int fd = open(root_copy, O_RDONLY | O_CLOEXEC | O_BINARY);
-        if (fd >= 0) {
-            g_romfs_img.mode = ROMFS_BACKING_BIN;
-            g_romfs_img.bin_fd = fd;
-            g_romfs_img.bin_size = (uint64_t)st.st_size;
-            snprintf(g_romfs_img.root_path, sizeof(g_romfs_img.root_path), "%s", root_copy);
-            rc = 0;
-        }
-    } else if (S_ISDIR(st.st_mode)) {
-        if (romfs_build_from_dir(root_copy, &g_romfs_img) == 0) {
-            rc = 0;
+    int fd = open(root_copy, O_RDONLY | O_CLOEXEC | O_BINARY);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0) {
+            if (S_ISREG(st.st_mode)) {
+                g_romfs_img.mode = ROMFS_BACKING_BIN;
+                g_romfs_img.bin_fd = fd;
+                g_romfs_img.bin_size = (uint64_t)st.st_size;
+                snprintf(g_romfs_img.root_path, sizeof(g_romfs_img.root_path), "%s", root_copy);
+                rc = 0;
+            } else if (S_ISDIR(st.st_mode)) {
+                close(fd);
+                if (romfs_build_from_dir(root_copy, &g_romfs_img) == 0) {
+                    rc = 0;
+                } else {
+                    romfs_image_unload_locked();
+                }
+            } else {
+                close(fd);
+            }
         } else {
-            romfs_image_unload_locked();
+            close(fd);
         }
     }
+#ifdef _WIN32
+    else {
+        struct stat st;
+        if (stat(root_copy, &st) == 0 && S_ISDIR(st.st_mode)) {
+            if (romfs_build_from_dir(root_copy, &g_romfs_img) == 0) {
+                rc = 0;
+            } else {
+                romfs_image_unload_locked();
+            }
+        }
+    }
+#endif
     g_romfs_dirty = 0;
     pthread_mutex_unlock(&g_fs_mtx);
     return rc;
@@ -1448,11 +1498,13 @@ static void fs_dispatch_filesystem(HleCmifCtx *ctx, const char *fs_root, int rea
                 *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
                 return;
             }
+#ifdef _WIN32
             struct stat st;
             if (stat(full_src, &st) != 0 || !S_ISDIR(st.st_mode)) {
                 *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
                 return;
             }
+#endif
             if (fs_remove_children_recursive(full_src) != 0 || rmdir(full_src) != 0) {
                 *ctx->out_result = fs_errno_to_result(errno);
                 return;
@@ -1474,8 +1526,8 @@ static void fs_dispatch_filesystem(HleCmifCtx *ctx, const char *fs_root, int rea
                 *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
                 return;
             }
-            struct stat st;
 #ifdef _WIN32
+            struct stat st;
             if (stat(full_src, &st) != 0) {
                 *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
                 return;
@@ -1484,20 +1536,16 @@ static void fs_dispatch_filesystem(HleCmifCtx *ctx, const char *fs_root, int rea
                 *ctx->out_result = FS_RESULT_PATH_ALREADY_EXISTS;
                 return;
             }
-#else
-            if (lstat(full_src, &st) != 0) {
-                *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
-                return;
-            }
-            if (lstat(full_dst, &st) == 0) {
-                *ctx->out_result = FS_RESULT_PATH_ALREADY_EXISTS;
-                return;
-            }
-#endif
             if (rename(full_src, full_dst) != 0) {
                 *ctx->out_result = fs_errno_to_result(errno);
                 return;
             }
+#else
+            if (renameat2(AT_FDCWD, full_src, AT_FDCWD, full_dst, RENAME_NOREPLACE) != 0) {
+                *ctx->out_result = fs_errno_to_result(errno);
+                return;
+            }
+#endif
             *ctx->out_result = FS_RESULT_OK;
             return;
         }
@@ -1532,15 +1580,16 @@ static void fs_dispatch_filesystem(HleCmifCtx *ctx, const char *fs_root, int rea
                 *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
                 return;
             }
-            struct stat st;
-            if (stat(full_src, &st) != 0 || S_ISDIR(st.st_mode)) {
-                *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
-                return;
-            }
             int oflags = ((mode & 3u) == 3u) ? O_RDWR : ((mode & 2u) ? O_WRONLY : O_RDONLY);
             int fd = open(full_src, oflags | O_CLOEXEC | O_BINARY);
             if (fd < 0) {
                 *ctx->out_result = fs_errno_to_result(errno);
+                return;
+            }
+            struct stat st;
+            if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode)) {
+                close(fd);
+                *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
                 return;
             }
 
@@ -1669,11 +1718,13 @@ static void fs_dispatch_filesystem(HleCmifCtx *ctx, const char *fs_root, int rea
                 *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
                 return;
             }
+#ifdef _WIN32
             struct stat st;
             if (stat(full_src, &st) != 0 || !S_ISDIR(st.st_mode)) {
                 *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
                 return;
             }
+#endif
             if (fs_remove_children_recursive(full_src) != 0) {
                 *ctx->out_result = fs_errno_to_result(errno);
                 return;
