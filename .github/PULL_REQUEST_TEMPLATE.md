@@ -1,6 +1,6 @@
-## Ne Değişti?
+## What Changed?
 - 
 
-## Doğrulama
-- [ ] Steam Deck üzerinde derleme ve testler çalıştırıldı
-- [ ] Hassas/özel dosya veya harici ikili eklenmedi
+## Verification
+- [ ] Build and tests verified on Steam Deck / SteamOS
+- [ ] No sensitive/proprietary files or external binaries added
