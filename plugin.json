@@ -5,7 +5,7 @@
   "api_version": 1,
   "publish": {
     "tags": ["emulation", "recompilation", "arm64", "vulkan"],
-    "description": "Native static recompilation engine and launcher for Steam Deck (100% Native Linux ELF, RADV Vulkan, zero Proton).",
+    "description": "Native ARM64-to-x86_64 static recompilation engine and Decky Loader plugin for SteamOS (Steam Deck LCD, Steam Deck OLED, and Steam Machine 2026) — native Linux ELF with RADV Vulkan.",
     "image": ""
   }
 }
