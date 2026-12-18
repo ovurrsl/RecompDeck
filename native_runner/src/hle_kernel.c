@@ -462,10 +462,10 @@ static void hle_hid_write_lifo(
     uint32_t reserved = 0u;
     uint8_t *state = lifo + HLE_HID_LIFO_HEADER_SIZE + slot * (size_t)HLE_HID_NPAD_STATE_SIZE;
     uint64_t *seq_word = (uint64_t *)(state + 0x00u);
-    uint64_t prev_seq = __atomic_load_n(seq_word, __ATOMIC_RELAXED);
-    uint64_t odd_seq = (prev_seq & ~1ULL) + 1ULL;
+    uint64_t commit_seq = sampling << 1;
+    uint64_t odd_seq = commit_seq - 1ULL;
 
-    /* AtomicStorage<HidNpadCommonState> seqlock: bit 0 is 1 while writing, 0 when committed. */
+    /* AtomicStorage<HidNpadCommonState> seqlock: bit 0 is 1 while writing, commit_seq = sampling << 1. */
     __atomic_store_n(seq_word, odd_seq, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_ACQ_REL);
 
@@ -479,7 +479,7 @@ static void hle_hid_write_lifo(
     memcpy(state + 0x28u, &attributes, 4);
     memcpy(state + 0x2Cu, &reserved, 4);
 
-    __atomic_store_n(seq_word, odd_seq + 1ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(seq_word, commit_seq, __ATOMIC_RELEASE);
 
     /* HidCommonLifoHeader: unused, buffer_count, tail, count published after slot commit. */
     __atomic_store_n((uint64_t *)(lifo + 0x00u), unused, __ATOMIC_RELEASE);

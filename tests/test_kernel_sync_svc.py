@@ -898,8 +898,7 @@ static int check_lifo_get_npad_states(
         uint64_t seq2 = __atomic_load_n((uint64_t *)(state + 0x00u), __ATOMIC_ACQUIRE);
         if (seq2 != seq1) return -4;
 
-        uint64_t exp_wraps = (expected_total - 1ULL - k) / 17ULL + 1ULL;
-        if (seq1 != exp_wraps * 2ULL) return -5;
+        if (seq1 != ((expected_total - k) << 1)) return -5;
         if (sampling != expected_total - k) return -6;
         if (k > 0ULL && (newer_sampling - sampling) != 1ULL) return -7;
         if (attrs != 1u || reserved != 0u) return -8;
