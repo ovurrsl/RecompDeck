@@ -1,9 +1,17 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #define _POSIX_C_SOURCE 200809L
 #include "hle_services.h"
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#define HLE_AOC_MAX_INDICES   256u
+#define HLE_AOC_MAX_DIR_SCAN  4096u
+#define HLE_AOC_PATH_CAP      512u
 
 static const uint64_t g_default_user_uid[2] = {
     HLE_DEFAULT_USER_UID_LO,
@@ -184,6 +192,139 @@ static void sys_log_lm_packet(const HleCmifCtx *ctx) {
     fflush(stderr);
 }
 
+/*
+ * Supported DLC entry names inside RECOMPDECK_DLC_DIR (or <RECOMPDECK_DATA_DIR>/dlc):
+ *   - Decimal index: "1", "2", "0003"
+ *   - Hex index: "0x1", "0x0A"
+ *   - Title-prefixed: "<title_id>_dlc_<idx>" (e.g. "01007EF00011E000_dlc_1" or "..._dlc_0x2")
+ */
+static int aoc_parse_uint_token(const char *s, int32_t *out_idx) {
+    if (!s || s[0] == '\0' || !out_idx) return 0;
+    if (s[0] == '+' || s[0] == '-' || isspace((unsigned char)s[0])) return 0;
+    int base = 10;
+    const char *p = s;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        base = 16;
+        p += 2;
+        if (p[0] == '\0' || !isxdigit((unsigned char)p[0])) return 0;
+    } else if (!isdigit((unsigned char)p[0])) {
+        return 0;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long val = strtoul(p, &end, base);
+    if (errno != 0 || end == p || *end != '\0' || val > 0x7FFFFFFFUL) {
+        return 0;
+    }
+    *out_idx = (int32_t)val;
+    return 1;
+}
+
+static int aoc_parse_dlc_index(const char *name, int32_t *out_idx) {
+    if (!name || name[0] == '\0' || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return 0;
+    }
+    if (aoc_parse_uint_token(name, out_idx)) {
+        return 1;
+    }
+    for (const char *p = name + 1; *p != '\0'; p++) {
+        if (p[0] == '_' &&
+            (p[1] == 'd' || p[1] == 'D') &&
+            (p[2] == 'l' || p[2] == 'L') &&
+            (p[3] == 'c' || p[3] == 'C') &&
+            p[4] == '_') {
+            if (aoc_parse_uint_token(p + 5, out_idx)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int aoc_cmp_i32(const void *a, const void *b) {
+    int32_t va = *(const int32_t *)a;
+    int32_t vb = *(const int32_t *)b;
+    return (va > vb) - (va < vb);
+}
+
+static int aoc_resolve_dlc_dir(char *out, size_t cap) {
+    if (!out || cap == 0u) return 0;
+    const char *dlc_dir = getenv("RECOMPDECK_DLC_DIR");
+    if (dlc_dir && dlc_dir[0] != '\0') {
+        int n = snprintf(out, cap, "%s", dlc_dir);
+        return (n > 0 && (size_t)n < cap) ? 1 : 0;
+    }
+    const char *data_dir = getenv("RECOMPDECK_DATA_DIR");
+    if (data_dir && data_dir[0] != '\0') {
+        int n = snprintf(out, cap, "%s/dlc", data_dir);
+        return (n > 0 && (size_t)n < cap) ? 1 : 0;
+    }
+    return 0;
+}
+
+static uint32_t aoc_scan_dlc_indices(int32_t *out_indices, uint32_t max_out) {
+    char dlc_dir[HLE_AOC_PATH_CAP];
+    if (!aoc_resolve_dlc_dir(dlc_dir, sizeof(dlc_dir))) {
+        return 0u;
+    }
+    DIR *d = opendir(dlc_dir);
+    if (!d) {
+        return 0u;
+    }
+    int32_t tmp[HLE_AOC_MAX_INDICES];
+    uint32_t count = 0u;
+    uint32_t scanned = 0u;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && scanned < HLE_AOC_MAX_DIR_SCAN) {
+        scanned++;
+        int32_t idx = 0;
+        if (!aoc_parse_dlc_index(ent->d_name, &idx)) {
+            continue;
+        }
+        int dup = 0;
+        for (uint32_t i = 0u; i < count; i++) {
+            if (tmp[i] == idx) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup && count < HLE_AOC_MAX_INDICES) {
+            tmp[count++] = idx;
+        }
+    }
+    closedir(d);
+    if (count > 1u) {
+        qsort(tmp, count, sizeof(tmp[0]), aoc_cmp_i32);
+    }
+    uint32_t copy_n = (out_indices && max_out > 0u) ? ((count < max_out) ? count : max_out) : 0u;
+    for (uint32_t i = 0u; i < copy_n; i++) {
+        out_indices[i] = tmp[i];
+    }
+    return count;
+}
+
+static uint64_t aoc_resolve_base_id(void) {
+    const char *env_base = getenv("RECOMPDECK_DLC_BASE_ID");
+    if (env_base && env_base[0] != '\0') {
+        errno = 0;
+        char *end = NULL;
+        unsigned long long v = strtoull(env_base, &end, 0);
+        if (errno == 0 && end != env_base && *end == '\0' && v != 0ULL) {
+            return (uint64_t)v;
+        }
+    }
+    const char *env_tid = getenv("RECOMPDECK_TITLE_ID");
+    if (env_tid && env_tid[0] != '\0') {
+        errno = 0;
+        char *end = NULL;
+        unsigned long long tid = strtoull(env_tid, &end, 16);
+        if (errno == 0 && end != env_tid && *end == '\0' && tid != 0ULL) {
+            return ((uint64_t)tid & ~0xFFFULL) + 0x1000ULL;
+        }
+    }
+    return 0x0100000000002000ULL;
+}
+
 /* System CMIF services (apm, time, aoc, pctl, set, acc, lm, nifm, pl, nfp, psc). */
 int hle_svc_sys_dispatch(HleCmifCtx *ctx) {
     uint32_t handle = ctx->handle;
@@ -276,12 +417,37 @@ int hle_svc_sys_dispatch(HleCmifCtx *ctx) {
     }
 
     if (handle == HLE_HANDLE_AOC) {
-        if (cmd_id <= 3u) {
-            int32_t zero = 0;
-            memcpy(payload, &zero, 4);
+        if (cmd_id == 0u || cmd_id == 2u) {
+            /* CountAddOnContentByCurrentProcess / CountAddOnContent */
+            int32_t count = (int32_t)aoc_scan_dlc_indices(NULL, 0u);
+            memcpy(payload, &count, 4);
+            *ctx->payload_sz = 4u;
+        } else if (cmd_id == 1u || cmd_id == 3u) {
+            /* ListAddOnContentByCurrentProcess / ListAddOnContent(u32 offset, u32 count) */
+            uint32_t offset = 0u;
+            uint32_t req_count = 0u;
+            if (ctx->off + 24u <= ctx->raw_end && ctx->off + 24u <= ctx->tls_len) {
+                memcpy(&offset, ctx->tls_buf + ctx->off + 16u, 4);
+                memcpy(&req_count, ctx->tls_buf + ctx->off + 20u, 4);
+            }
+            int32_t indices[HLE_AOC_MAX_INDICES];
+            uint32_t total = aoc_scan_dlc_indices(indices, HLE_AOC_MAX_INDICES);
+            const HleIpcBuf *ob = sys_first_out_buf(ctx);
+            uint32_t buf_cap = (ob && ob->size >= 4ULL)
+                ? (uint32_t)((ob->size / 4ULL) > HLE_AOC_MAX_INDICES ? HLE_AOC_MAX_INDICES : (ob->size / 4ULL))
+                : 0u;
+            uint32_t written = 0u;
+            if (offset < total && req_count > 0u && buf_cap > 0u) {
+                uint32_t avail = total - offset;
+                written = (avail < req_count) ? avail : req_count;
+                if (written > buf_cap) written = buf_cap;
+                (void)hle_ipc_buf_write(ob, &indices[offset], (size_t)written * sizeof(int32_t));
+            }
+            memcpy(payload, &written, 4);
             *ctx->payload_sz = 4u;
         } else if (cmd_id == 4u || cmd_id == 5u) {
-            uint64_t base_id = 0x0100000000002000ULL;
+            /* GetAddOnContentBaseIdByCurrentProcess / GetAddOnContentBaseId */
+            uint64_t base_id = aoc_resolve_base_id();
             memcpy(payload, &base_id, 8);
             *ctx->payload_sz = 8u;
         } else if (cmd_id == 8u || cmd_id == 10u) {
