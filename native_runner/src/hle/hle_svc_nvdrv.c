@@ -752,6 +752,14 @@ static uint32_t nv_ioctl_ctrl_gpu(uint32_t nr, uint8_t *buf, size_t sz, const Hl
     }
 }
 
+static uint64_t nv_align_up_page(uint64_t avail, uint64_t page) {
+    if (page >= 0x1000ULL && (page & (page - 1ULL)) == 0ULL &&
+        avail <= UINT64_MAX - (page - 1ULL)) {
+        return (avail + page - 1ULL) & ~(page - 1ULL);
+    }
+    return avail;
+}
+
 static uint32_t nv_ioctl_as_gpu_locked(
     size_t fidx,
     HleNvFile *f,
@@ -830,13 +838,14 @@ static uint32_t nv_ioctl_as_gpu_locked(
             wr64(buf, sz, 32u, 0ULL);
             return HLE_NV_EVAL;
         }
+        uint64_t page = page_arg ? page_arg : (m->align ? m->align : 0x1000ULL);
         uint64_t max_avail = (uint64_t)m->size - buffer_offset;
+        uint64_t max_avail_aligned = nv_align_up_page(max_avail, page);
         uint64_t size = map_sz_arg ? map_sz_arg : max_avail;
-        if (size == 0ULL || size > max_avail) {
+        if (size == 0ULL || size > max_avail_aligned) {
             wr64(buf, sz, 32u, 0ULL);
             return HLE_NV_EVAL;
         }
-        uint64_t page = page_arg ? page_arg : (m->align ? m->align : 0x1000ULL);
         const HleNvAsRegion *rg = (page == regions[1].page) ? &regions[1] : &regions[0];
         uint64_t va = 0ULL;
 
@@ -936,7 +945,12 @@ static uint32_t nv_ioctl_as_gpu_locked(
             }
             if (mem_handle != 0u) {
                 HleNvMapObj *m = nv_find_map_locked(mem_handle);
-                if (!m || buf_off > (uint64_t)m->size || map_sz > (uint64_t)m->size - buf_off) {
+                if (!m || buf_off > (uint64_t)m->size) {
+                    return HLE_NV_EVAL;
+                }
+                uint64_t max_avail = (uint64_t)m->size - buf_off;
+                uint64_t max_avail_aligned = nv_align_up_page(max_avail, pg);
+                if (map_sz > max_avail_aligned) {
                     return HLE_NV_EVAL;
                 }
                 uint64_t cpu_va = (m->addr != 0ULL) ? (m->addr + buf_off) : 0ULL;

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #define _POSIX_C_SOURCE 200809L
 #include "hle_services.h"
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 
@@ -71,6 +72,116 @@ static void fill_calendar_from_posix(int64_t posix_sec, uint8_t out32[32]) {
     memcpy(out32 + 16, "UTC\0\0\0\0\0", 8);
     memcpy(out32 + 24, &is_dst, 4);
     memcpy(out32 + 28, &utc_offset, 4);
+}
+
+static int lm_read_uleb128(const uint8_t *buf, size_t end, size_t *pos, uint64_t *out) {
+    uint64_t val = 0ULL;
+    uint32_t shift = 0u;
+    size_t p = *pos;
+    while (p < end) {
+        uint8_t byte = buf[p++];
+        if (shift < 64u) {
+            uint64_t bits = (uint64_t)(byte & 0x7Fu);
+            if (shift == 63u && bits > 1ULL) {
+                *pos = p;
+                return 0;
+            }
+            val |= (bits << shift);
+        }
+        if ((byte & 0x80u) == 0u) {
+            *pos = p;
+            *out = val;
+            return 1;
+        }
+        shift += 7u;
+        if (shift >= 70u) {
+            *pos = p;
+            return 0;
+        }
+    }
+    *pos = p;
+    return 0;
+}
+
+static void lm_copy_sanitized(char *dst, size_t cap, const uint8_t *src, size_t len) {
+    if (cap == 0u) return;
+    size_t n = (len < cap - 1u) ? len : (cap - 1u);
+    for (size_t i = 0u; i < n; i++) {
+        uint8_t c = src[i];
+        dst[i] = (c >= 0x20u && c <= 0x7Eu) ? (char)c : ' ';
+    }
+    dst[n] = '\0';
+}
+
+static void sys_log_lm_packet(const HleCmifCtx *ctx) {
+    const HleIpcBuf *in_buf = NULL;
+    if (ctx->nx > 0u && ctx->x_bufs[0].addr != 0ULL && ctx->x_bufs[0].size > 0ULL) {
+        in_buf = &ctx->x_bufs[0];
+    } else if (ctx->na > 0u && ctx->a_bufs[0].addr != 0ULL && ctx->a_bufs[0].size > 0ULL) {
+        in_buf = &ctx->a_bufs[0];
+    }
+    if (!in_buf) return;
+
+    uint8_t pkt[1024];
+    size_t got = hle_ipc_buf_read(in_buf, pkt, sizeof(pkt));
+    if (got <= 24u) return;
+
+    uint64_t tid = 0ULL;
+    uint32_t payload_size = 0u;
+    memcpy(&tid, pkt + 8u, 8u);
+    uint8_t severity = pkt[18];
+    memcpy(&payload_size, pkt + 20u, 4u);
+
+    size_t end = got;
+    if (payload_size > 0u && (size_t)payload_size <= got - 24u) {
+        end = 24u + (size_t)payload_size;
+    }
+
+    char msg[512] = "";
+    char file[128] = "";
+    char func[128] = "";
+    char mod[128] = "";
+    uint32_t line = 0u;
+    int has_line = 0;
+
+    size_t pos = 24u;
+    while (pos < end) {
+        uint64_t key = 0ULL, flen = 0ULL;
+        if (!lm_read_uleb128(pkt, end, &pos, &key)) break;
+        if (!lm_read_uleb128(pkt, end, &pos, &flen)) break;
+        if (flen > (uint64_t)(end - pos)) break;
+        const uint8_t *fdata = pkt + pos;
+        pos += (size_t)flen;
+        if (key == 0ULL && flen == 0ULL) break;
+
+        if (key == 2ULL) {
+            lm_copy_sanitized(msg, sizeof(msg), fdata, (size_t)flen);
+        } else if (key == 3ULL) {
+            if (flen >= 4u) {
+                memcpy(&line, fdata, 4u);
+                has_line = 1;
+            }
+        } else if (key == 4ULL) {
+            lm_copy_sanitized(file, sizeof(file), fdata, (size_t)flen);
+        } else if (key == 5ULL) {
+            lm_copy_sanitized(func, sizeof(func), fdata, (size_t)flen);
+        } else if (key == 6ULL) {
+            lm_copy_sanitized(mod, sizeof(mod), fdata, (size_t)flen);
+        }
+    }
+
+    fprintf(stderr, "[LM] sev=%u tid=0x%llx", (unsigned)severity, (unsigned long long)tid);
+    if (mod[0] != '\0') fprintf(stderr, " mod=%s", mod);
+    if (file[0] != '\0') {
+        if (has_line) fprintf(stderr, " %s:%u", file, (unsigned)line);
+        else fprintf(stderr, " %s", file);
+    } else if (has_line) {
+        fprintf(stderr, " line=%u", (unsigned)line);
+    }
+    if (func[0] != '\0') fprintf(stderr, " %s()", func);
+    if (msg[0] != '\0') fprintf(stderr, ": %s", msg);
+    fputc('\n', stderr);
+    fflush(stderr);
 }
 
 /* System CMIF services (apm, time, aoc, pctl, set, acc, lm, nifm, pl, nfp, psc). */
@@ -263,6 +374,13 @@ int hle_svc_sys_dispatch(HleCmifCtx *ctx) {
 
     if (handle == HLE_HANDLE_LM) {
         if (cmd_id == 0u) *ctx->out_handle = HLE_HANDLE_LM_LOGGER;
+        return 1;
+    }
+
+    if (handle == HLE_HANDLE_LM_LOGGER) {
+        if (cmd_id == 0u) {
+            sys_log_lm_packet(ctx);
+        }
         return 1;
     }
 
