@@ -240,6 +240,8 @@ def build_runner(
         "third_party/fmt",
         "-isystem",
         "third_party/boost",
+        "-isystem",
+        "third_party/xbyak",
     ]
     tp_cxx_flags = [
         str(zig_bin),

@@ -22,6 +22,9 @@
 #include "shader_recompiler/runtime_info.h"
 
 #include "edenvk_maxwell_gpu.h"
+#if defined(__x86_64__) && !defined(_WIN32)
+#include <xbyak/xbyak.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -579,6 +582,11 @@ struct TicDecodedFormat {
 
 } // namespace
 
+struct MmeJitCache;
+struct MmeJitCacheDeleter {
+    void operator()(MmeJitCache *ptr) const noexcept;
+};
+
 struct EdenVkMaxwellGpu {
     EdenVkContext *vk_ctx = nullptr;
     uint8_t *guest_base = nullptr;
@@ -859,6 +867,9 @@ struct EdenVkMaxwellGpu {
     int32_t mme_active_macro = -1;
     std::vector<uint32_t> mme_pending_args;
     std::vector<uint32_t> mme_exec_args;
+    uint64_t mme_epoch = 1ULL;
+    bool mme_jit_enabled = true;
+    std::unique_ptr<MmeJitCache, MmeJitCacheDeleter> mme_jit_cache{};
     std::array<uint32_t, 0x1000> mme_shadow_regs{};
     uint32_t shadow_ram_control = 0u; /* 0=Track, 1=TrackWithFilter, 2=Passthrough, 3=Replay */
     std::array<uint32_t, 0x1000> shadow_ram{};
@@ -11112,6 +11123,253 @@ uint32_t MmeAlu(uint32_t op, uint32_t a, uint32_t b) noexcept {
     }
 }
 
+struct MmeCoalescedDraw {
+    bool active = false;
+    bool in_begin = false;
+    bool indexed = false;
+    bool got_count = false;
+    uint32_t topology = 0u;
+    uint32_t index_first = 0u;
+    uint32_t index_count = 0u;
+    uint32_t vertex_first = 0u;
+    uint32_t vertex_count = 0u;
+    uint32_t instances = 0u;
+    uint32_t start_offset = 0u;
+};
+
+int MmeFlushCoalesced(EdenVkMaxwellGpu *gpu, MmeCoalescedDraw &coal) {
+    if (!coal.active || coal.instances == 0u) {
+        coal = {};
+        return 0;
+    }
+    const uint32_t prev_inst_cnt = gpu->instance_count;
+    gpu->draw_topology = coal.topology;
+    gpu->draw_instance_offset = coal.start_offset;
+    gpu->instance_count = coal.instances;
+    gpu->draw_begin_active = false;
+    gpu->draw_indexed_in_begin = false;
+    if (coal.indexed) {
+        gpu->index_first = coal.index_first;
+        gpu->index_count = coal.index_count;
+    } else {
+        gpu->vertex_first = coal.vertex_first;
+        gpu->vertex_count = coal.vertex_count;
+    }
+    const int rc = ExecuteRenderPass(gpu, true, coal.indexed);
+    gpu->instance_count = prev_inst_cnt;
+    gpu->draw_instance_offset = coal.start_offset + coal.instances - 1u;
+    coal = {};
+    return rc;
+}
+
+int MmeSendMethod(
+    EdenVkMaxwellGpu *gpu,
+    MmeCoalescedDraw &coal,
+    uint32_t m,
+    uint32_t val,
+    uint32_t &emitted_here,
+    bool trace_on
+) {
+    if (trace_on) {
+        gpu->trace.mme_emitted_methods++;
+        emitted_here++;
+    }
+
+    auto fallback_from_begin = [&]() -> int {
+        const uint32_t saved_topo = coal.topology;
+        const bool had_insts = (coal.instances > 0u);
+        const uint32_t saved_dio = coal.start_offset + coal.instances;
+        if (int rc = MmeFlushCoalesced(gpu, coal); rc != 0) {
+            return rc;
+        }
+        gpu->draw_topology = saved_topo;
+        gpu->draw_begin_active = true;
+        gpu->draw_indexed_in_begin = false;
+        gpu->draw_instance_offset = had_insts ? saved_dio : gpu->draw_instance_offset;
+        return 0;
+    };
+
+    if (m == 0x0586u) {
+        const uint32_t topo = val & 0xFFFFu;
+        const bool inst_next = ((val >> 26) & 1u) != 0u;
+        const bool inst_cont = ((val >> 27) & 1u) != 0u;
+        if (coal.active && !coal.in_begin && inst_next && topo == coal.topology) {
+            coal.in_begin = true;
+            coal.got_count = false;
+            return 0;
+        }
+        if (int rc = MmeFlushCoalesced(gpu, coal); rc != 0) {
+            return rc;
+        }
+        const uint32_t next_dio = inst_next
+            ? (gpu->draw_instance_offset + 1u)
+            : (inst_cont ? gpu->draw_instance_offset : 0u);
+        coal = {};
+        coal.active = true;
+        coal.in_begin = true;
+        coal.topology = topo;
+        coal.start_offset = next_dio;
+        gpu->draw_topology = topo;
+        gpu->draw_instance_offset = next_dio;
+        return 0;
+    }
+
+    if (coal.active && coal.in_begin) {
+        if (m == 0x05F7u) {
+            if (coal.instances == 0u) {
+                coal.index_first = val;
+                gpu->index_first = val;
+                return 0;
+            }
+            if (coal.indexed && val == coal.index_first) {
+                return 0;
+            }
+            if (int rc = fallback_from_begin(); rc != 0) {
+                return rc;
+            }
+            return ApplyMaxwellMethod(gpu, m, val);
+        }
+        if (m == 0x05F8u) {
+            if (coal.instances == 0u && !coal.got_count) {
+                coal.indexed = true;
+                coal.index_first = gpu->index_first;
+                coal.index_count = val;
+                coal.got_count = true;
+                gpu->index_count = val;
+                if (trace_on) {
+                    gpu->trace.draw_idx_calls++;
+                }
+                return 0;
+            }
+            if (coal.indexed && !coal.got_count &&
+                val == coal.index_count && gpu->index_first == coal.index_first) {
+                coal.got_count = true;
+                if (trace_on) {
+                    gpu->trace.draw_idx_calls++;
+                }
+                return 0;
+            }
+            if (int rc = fallback_from_begin(); rc != 0) {
+                return rc;
+            }
+            return ApplyMaxwellMethod(gpu, m, val);
+        }
+        if (m == 0x035Du) {
+            if (coal.instances == 0u) {
+                coal.vertex_first = val;
+                gpu->vertex_first = val;
+                return 0;
+            }
+            if (!coal.indexed && val == coal.vertex_first) {
+                return 0;
+            }
+            if (int rc = fallback_from_begin(); rc != 0) {
+                return rc;
+            }
+            return ApplyMaxwellMethod(gpu, m, val);
+        }
+        if (m == 0x035Eu) {
+            if (coal.instances == 0u && !coal.got_count) {
+                coal.indexed = false;
+                coal.vertex_first = gpu->vertex_first;
+                coal.vertex_count = val;
+                coal.got_count = true;
+                gpu->vertex_count = val;
+                return 0;
+            }
+            if (!coal.indexed && !coal.got_count &&
+                val == coal.vertex_count && gpu->vertex_first == coal.vertex_first) {
+                coal.got_count = true;
+                return 0;
+            }
+            if (int rc = fallback_from_begin(); rc != 0) {
+                return rc;
+            }
+            return ApplyMaxwellMethod(gpu, m, val);
+        }
+        if (m == 0x0585u) {
+            if (trace_on) {
+                gpu->trace.draw_end_calls++;
+            }
+            coal.in_begin = false;
+            if (coal.got_count) {
+                coal.instances++;
+                coal.got_count = false;
+                return 0;
+            }
+            if (!coal.indexed &&
+                (coal.instances == 0u
+                     ? (gpu->vertex_count > 0u)
+                     : (gpu->vertex_count == coal.vertex_count &&
+                        gpu->vertex_first == coal.vertex_first))) {
+                if (coal.instances == 0u) {
+                    coal.vertex_first = gpu->vertex_first;
+                    coal.vertex_count = gpu->vertex_count;
+                }
+                coal.instances++;
+                return 0;
+            }
+            return MmeFlushCoalesced(gpu, coal);
+        }
+    }
+
+    if (coal.active) {
+        if (coal.in_begin) {
+            if (int rc = fallback_from_begin(); rc != 0) {
+                return rc;
+            }
+        } else {
+            if (int rc = MmeFlushCoalesced(gpu, coal); rc != 0) {
+                return rc;
+            }
+        }
+    }
+    return ApplyMaxwellMethod(gpu, m, val);
+}
+
+void RecordMmeEntryTrace(EdenVkMaxwellGpu *gpu, uint32_t macro_id) {
+    gpu->trace.mme_calls++;
+    bool seen = false;
+    for (uint32_t ui = 0u; ui < gpu->trace.mme_unique_cnt && ui < 16u; ui++) {
+        if (gpu->trace.first_mme_macros[ui] == macro_id) {
+            seen = true;
+            break;
+        }
+    }
+    if (!seen && gpu->trace.mme_unique_cnt < 16u) {
+        gpu->trace.first_mme_macros[gpu->trace.mme_unique_cnt++] = macro_id;
+    }
+}
+
+int FinishMmeMacro(
+    EdenVkMaxwellGpu *gpu,
+    MmeCoalescedDraw &coal,
+    uint32_t macro_id,
+    uint32_t start_pc,
+    size_t arg_cnt,
+    uint32_t emitted_here,
+    bool trace_on,
+    int rc
+) {
+    if (rc == 0 && coal.active) {
+        rc = MmeFlushCoalesced(gpu, coal);
+    }
+    if (trace_on && gpu->trace.logged_mme_calls < 5u) {
+        gpu->trace.logged_mme_calls++;
+        std::fprintf(
+            stderr,
+            "[GPU_TRACE] mme#%u macro=0x%x start_pc=%u args=%zu emitted=%u rc=%d\n",
+            gpu->trace.logged_mme_calls,
+            macro_id,
+            start_pc,
+            arg_cnt,
+            emitted_here,
+            rc
+        );
+    }
+    return rc;
+}
+
 int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<uint32_t> &args) {
     if (!gpu || macro_id >= gpu->mme_start_addrs.size() || args.empty()) {
         return 0;
@@ -11127,17 +11385,7 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
     const uint32_t start_pc = pc;
     uint32_t emitted_here = 0u;
     if (trace_on) {
-        gpu->trace.mme_calls++;
-        bool seen = false;
-        for (uint32_t ui = 0u; ui < gpu->trace.mme_unique_cnt && ui < 16u; ui++) {
-            if (gpu->trace.first_mme_macros[ui] == macro_id) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen && gpu->trace.mme_unique_cnt < 16u) {
-            gpu->trace.first_mme_macros[gpu->trace.mme_unique_cnt++] = macro_id;
-        }
+        RecordMmeEntryTrace(gpu, macro_id);
     }
 
     std::array<uint32_t, 8> regs{};
@@ -11160,224 +11408,16 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
         mme_inc = (val >> 12) & 0x3Fu;
     };
 
-    struct MmeCoalescedDraw {
-        bool active = false;
-        bool in_begin = false;
-        bool indexed = false;
-        bool got_count = false;
-        uint32_t topology = 0u;
-        uint32_t index_first = 0u;
-        uint32_t index_count = 0u;
-        uint32_t vertex_first = 0u;
-        uint32_t vertex_count = 0u;
-        uint32_t instances = 0u;
-        uint32_t start_offset = 0u;
-    };
     MmeCoalescedDraw coal{};
-
-    auto flush_coalesced = [&]() -> int {
-        if (!coal.active || coal.instances == 0u) {
-            coal = {};
-            return 0;
-        }
-        const uint32_t prev_inst_cnt = gpu->instance_count;
-        gpu->draw_topology = coal.topology;
-        gpu->draw_instance_offset = coal.start_offset;
-        gpu->instance_count = coal.instances;
-        gpu->draw_begin_active = false;
-        gpu->draw_indexed_in_begin = false;
-        if (coal.indexed) {
-            gpu->index_first = coal.index_first;
-            gpu->index_count = coal.index_count;
-        } else {
-            gpu->vertex_first = coal.vertex_first;
-            gpu->vertex_count = coal.vertex_count;
-        }
-        const int rc = ExecuteRenderPass(gpu, true, coal.indexed);
-        gpu->instance_count = prev_inst_cnt;
-        gpu->draw_instance_offset = coal.start_offset + coal.instances - 1u;
-        coal = {};
-        return rc;
-    };
 
     auto send_method = [&](uint32_t val) -> int {
         const uint32_t m = mme_method;
         mme_method = (mme_method + mme_inc) & 0xFFFu;
-        if (trace_on) {
-            gpu->trace.mme_emitted_methods++;
-            emitted_here++;
-        }
-
-        auto fallback_from_begin = [&]() -> int {
-            const uint32_t saved_topo = coal.topology;
-            const bool had_insts = (coal.instances > 0u);
-            const uint32_t saved_dio = coal.start_offset + coal.instances;
-            if (int rc = flush_coalesced(); rc != 0) {
-                return rc;
-            }
-            gpu->draw_topology = saved_topo;
-            gpu->draw_begin_active = true;
-            gpu->draw_indexed_in_begin = false;
-            gpu->draw_instance_offset = had_insts ? saved_dio : gpu->draw_instance_offset;
-            return 0;
-        };
-
-        if (m == 0x0586u) {
-            const uint32_t topo = val & 0xFFFFu;
-            const bool inst_next = ((val >> 26) & 1u) != 0u;
-            const bool inst_cont = ((val >> 27) & 1u) != 0u;
-            if (coal.active && !coal.in_begin && inst_next && topo == coal.topology) {
-                coal.in_begin = true;
-                coal.got_count = false;
-                return 0;
-            }
-            if (int rc = flush_coalesced(); rc != 0) {
-                return rc;
-            }
-            const uint32_t next_dio = inst_next
-                ? (gpu->draw_instance_offset + 1u)
-                : (inst_cont ? gpu->draw_instance_offset : 0u);
-            coal = {};
-            coal.active = true;
-            coal.in_begin = true;
-            coal.topology = topo;
-            coal.start_offset = next_dio;
-            gpu->draw_topology = topo;
-            gpu->draw_instance_offset = next_dio;
-            return 0;
-        }
-
-        if (coal.active && coal.in_begin) {
-            if (m == 0x05F7u) {
-                if (coal.instances == 0u) {
-                    coal.index_first = val;
-                    gpu->index_first = val;
-                    return 0;
-                }
-                if (coal.indexed && val == coal.index_first) {
-                    return 0;
-                }
-                if (int rc = fallback_from_begin(); rc != 0) {
-                    return rc;
-                }
-                return ApplyMaxwellMethod(gpu, m, val);
-            }
-            if (m == 0x05F8u) {
-                if (coal.instances == 0u && !coal.got_count) {
-                    coal.indexed = true;
-                    coal.index_first = gpu->index_first;
-                    coal.index_count = val;
-                    coal.got_count = true;
-                    gpu->index_count = val;
-                    if (trace_on) {
-                        gpu->trace.draw_idx_calls++;
-                    }
-                    return 0;
-                }
-                if (coal.indexed && !coal.got_count &&
-                    val == coal.index_count && gpu->index_first == coal.index_first) {
-                    coal.got_count = true;
-                    if (trace_on) {
-                        gpu->trace.draw_idx_calls++;
-                    }
-                    return 0;
-                }
-                if (int rc = fallback_from_begin(); rc != 0) {
-                    return rc;
-                }
-                return ApplyMaxwellMethod(gpu, m, val);
-            }
-            if (m == 0x035Du) {
-                if (coal.instances == 0u) {
-                    coal.vertex_first = val;
-                    gpu->vertex_first = val;
-                    return 0;
-                }
-                if (!coal.indexed && val == coal.vertex_first) {
-                    return 0;
-                }
-                if (int rc = fallback_from_begin(); rc != 0) {
-                    return rc;
-                }
-                return ApplyMaxwellMethod(gpu, m, val);
-            }
-            if (m == 0x035Eu) {
-                if (coal.instances == 0u && !coal.got_count) {
-                    coal.indexed = false;
-                    coal.vertex_first = gpu->vertex_first;
-                    coal.vertex_count = val;
-                    coal.got_count = true;
-                    gpu->vertex_count = val;
-                    return 0;
-                }
-                if (!coal.indexed && !coal.got_count &&
-                    val == coal.vertex_count && gpu->vertex_first == coal.vertex_first) {
-                    coal.got_count = true;
-                    return 0;
-                }
-                if (int rc = fallback_from_begin(); rc != 0) {
-                    return rc;
-                }
-                return ApplyMaxwellMethod(gpu, m, val);
-            }
-            if (m == 0x0585u) {
-                if (trace_on) {
-                    gpu->trace.draw_end_calls++;
-                }
-                coal.in_begin = false;
-                if (coal.got_count) {
-                    coal.instances++;
-                    coal.got_count = false;
-                    return 0;
-                }
-                if (!coal.indexed &&
-                    (coal.instances == 0u
-                         ? (gpu->vertex_count > 0u)
-                         : (gpu->vertex_count == coal.vertex_count &&
-                            gpu->vertex_first == coal.vertex_first))) {
-                    if (coal.instances == 0u) {
-                        coal.vertex_first = gpu->vertex_first;
-                        coal.vertex_count = gpu->vertex_count;
-                    }
-                    coal.instances++;
-                    return 0;
-                }
-                return flush_coalesced();
-            }
-        }
-
-        if (coal.active) {
-            if (coal.in_begin) {
-                if (int rc = fallback_from_begin(); rc != 0) {
-                    return rc;
-                }
-            } else {
-                if (int rc = flush_coalesced(); rc != 0) {
-                    return rc;
-                }
-            }
-        }
-        return ApplyMaxwellMethod(gpu, m, val);
+        return MmeSendMethod(gpu, coal, m, val, emitted_here, trace_on);
     };
 
     auto finish_mme = [&](int rc) -> int {
-        if (rc == 0 && coal.active) {
-            rc = flush_coalesced();
-        }
-        if (trace_on && gpu->trace.logged_mme_calls < 5u) {
-            gpu->trace.logged_mme_calls++;
-            std::fprintf(
-                stderr,
-                "[GPU_TRACE] mme#%u macro=0x%x start_pc=%u args=%zu emitted=%u rc=%d\n",
-                gpu->trace.logged_mme_calls,
-                macro_id,
-                start_pc,
-                arg_cnt,
-                emitted_here,
-                rc
-            );
-        }
-        return rc;
+        return FinishMmeMacro(gpu, coal, macro_id, start_pc, arg_cnt, emitted_here, trace_on, rc);
     };
 
     uint32_t next_pc = pc + 1u;
@@ -11523,6 +11563,13 @@ int ExecuteMmeMacro(EdenVkMaxwellGpu *gpu, uint32_t macro_id, const std::vector<
     return finish_mme(0);
 }
 
+bool TryExecuteMmeMacroJit(
+    EdenVkMaxwellGpu *gpu,
+    uint32_t macro_id,
+    const std::vector<uint32_t> &args,
+    int &out_rc
+);
+
 int FlushPendingMmeSlow(EdenVkMaxwellGpu *gpu);
 
 inline int FlushPendingMme(EdenVkMaxwellGpu *gpu) {
@@ -11537,8 +11584,437 @@ int FlushPendingMmeSlow(EdenVkMaxwellGpu *gpu) {
     gpu->mme_active_macro = -1;
     gpu->mme_exec_args.swap(gpu->mme_pending_args);
     gpu->mme_pending_args.clear();
+    int jit_rc = 0;
+    if (TryExecuteMmeMacroJit(gpu, macro_id, gpu->mme_exec_args, jit_rc)) {
+        return jit_rc;
+    }
     return ExecuteMmeMacro(gpu, macro_id, gpu->mme_exec_args);
 }
+
+#if defined(__x86_64__) && !defined(_WIN32)
+struct MmeJitState {
+    EdenVkMaxwellGpu *gpu;
+    MmeCoalescedDraw *coal;
+    const uint32_t *mme_shadow_regs;
+    uint32_t regs[8];
+    uint32_t emitted_here;
+    uint8_t trace_on;
+};
+static_assert(std::is_standard_layout_v<MmeJitState>, "MmeJitState must have standard layout");
+
+int MmeJitSendCallback(MmeJitState *st, uint32_t method, uint32_t val) {
+    return MmeSendMethod(st->gpu, *st->coal, method, val, st->emitted_here, st->trace_on != 0u);
+}
+
+using MmeJitFn = int (*)(MmeJitState *st, const uint32_t *arg_ptr, const uint32_t *arg_end);
+
+class MmeJitProgram final : public Xbyak::CodeGenerator {
+public:
+    MmeJitProgram(size_t cap) : Xbyak::CodeGenerator(cap) {}
+
+    bool Compile(const uint32_t *instr_ram, size_t instr_sz, uint32_t start_pc) {
+        constexpr size_t kMaxMacroInsns = 1024u;
+        std::vector<uint32_t> worklist{start_pc};
+        std::unordered_map<uint32_t, Xbyak::Label> pc_labels;
+        pc_labels.reserve(64u);
+        pc_labels[start_pc];
+
+        while (!worklist.empty()) {
+            const uint32_t pc = worklist.back();
+            worklist.pop_back();
+            if (pc >= instr_sz || pc_labels.size() > kMaxMacroInsns) {
+                return false;
+            }
+            const uint32_t insn = instr_ram[pc];
+            const uint32_t op = insn & 7u;
+            const bool is_exit = ((insn >> 7) & 1u) != 0u;
+            if (op == 7u) {
+                const bool no_delay = ((insn >> 5) & 1u) != 0u;
+                const int32_t rel = static_cast<int32_t>(insn) >> 14;
+                const int64_t tgt64 = static_cast<int64_t>(pc) + static_cast<int64_t>(rel);
+                if (tgt64 < 0 || static_cast<size_t>(tgt64) >= instr_sz) {
+                    return false;
+                }
+                if (!no_delay) {
+                    if (pc + 1u >= instr_sz) {
+                        return false;
+                    }
+                    const uint32_t d_insn = instr_ram[pc + 1u];
+                    if ((d_insn & 7u) == 7u || ((d_insn >> 7) & 1u) != 0u) {
+                        return false;
+                    }
+                }
+                const uint32_t target = static_cast<uint32_t>(tgt64);
+                if (pc_labels.find(target) == pc_labels.end()) {
+                    pc_labels[target];
+                    worklist.push_back(target);
+                }
+                if (pc + 1u >= instr_sz) {
+                    return false;
+                }
+                if (is_exit) {
+                    const uint32_t d_insn = instr_ram[pc + 1u];
+                    if ((d_insn & 7u) == 7u || ((d_insn >> 7) & 1u) != 0u) {
+                        return false;
+                    }
+                } else if (pc_labels.find(pc + 1u) == pc_labels.end()) {
+                    pc_labels[pc + 1u];
+                    worklist.push_back(pc + 1u);
+                }
+            } else if (is_exit) {
+                if (pc + 1u >= instr_sz) {
+                    return false;
+                }
+                const uint32_t d_insn = instr_ram[pc + 1u];
+                if ((d_insn & 7u) == 7u || ((d_insn >> 7) & 1u) != 0u) {
+                    return false;
+                }
+            } else {
+                if (pc + 1u >= instr_sz) {
+                    return false;
+                }
+                if (pc_labels.find(pc + 1u) == pc_labels.end()) {
+                    pc_labels[pc + 1u];
+                    worklist.push_back(pc + 1u);
+                }
+            }
+        }
+
+        std::vector<uint32_t> sorted_pcs;
+        sorted_pcs.reserve(pc_labels.size());
+        for (const auto &kv : pc_labels) {
+            sorted_pcs.push_back(kv.first);
+        }
+        std::sort(sorted_pcs.begin(), sorted_pcs.end());
+
+        Xbyak::Label l_finish, l_abort, l_epilogue;
+
+        push(rbp);
+        push(rbx);
+        push(r12);
+        push(r13);
+        push(r14);
+        push(r15);
+        sub(rsp, 8);
+
+        mov(rbx, rdi);  /* st */
+        mov(r12, rsi);  /* arg_ptr */
+        mov(r13, rdx);  /* arg_end */
+        xor_(r14d, r14d); /* mme_method */
+        xor_(r15d, r15d); /* mme_inc */
+        mov(ebp, 65536u); /* step budget matching step < 65536u */
+
+        constexpr size_t kOffShadow = offsetof(MmeJitState, mme_shadow_regs);
+        constexpr size_t kOffRegs = offsetof(MmeJitState, regs);
+
+        auto load_reg = [&](Xbyak::Reg32 dst32, uint32_t reg_idx) {
+            if (reg_idx == 0u) {
+                xor_(dst32, dst32);
+            } else {
+                mov(dst32, dword[rbx + kOffRegs + static_cast<size_t>(reg_idx) * 4u]);
+            }
+        };
+        auto store_reg = [&](uint32_t reg_idx, Xbyak::Reg32 src32) {
+            if (reg_idx != 0u) {
+                mov(dword[rbx + kOffRegs + static_cast<size_t>(reg_idx) * 4u], src32);
+            }
+        };
+        auto emit_fetch_arg = [&](Xbyak::Reg32 out32) {
+            Xbyak::Label l_empty, l_done;
+            cmp(r12, r13);
+            jae(l_empty);
+            mov(out32, dword[r12]);
+            add(r12, 4);
+            jmp(l_done);
+            L(l_empty);
+            xor_(out32, out32);
+            L(l_done);
+        };
+        auto emit_set_method = [&](Xbyak::Reg32 val32) {
+            mov(r14d, val32);
+            and_(r14d, 0xFFFu);
+            mov(r15d, val32);
+            shr(r15d, 12);
+            and_(r15d, 0x3Fu);
+        };
+        auto emit_send = [&](Xbyak::Reg32 val32) {
+            mov(edx, val32);
+            mov(esi, r14d);
+            mov(rdi, rbx);
+            add(r14d, r15d);
+            and_(r14d, 0xFFFu);
+            mov(rax, reinterpret_cast<uintptr_t>(&MmeJitSendCallback));
+            call(rax);
+            test(eax, eax);
+            jnz(l_abort, T_NEAR);
+        };
+
+        auto emit_non_branch_insn = [&](uint32_t insn) {
+            sub(ebp, 1);
+            jc(l_finish, T_NEAR);
+
+            const uint32_t op = insn & 7u;
+            const uint32_t res_op = (insn >> 4) & 7u;
+            const uint32_t dst = (insn >> 8) & 7u;
+            const uint32_t src0 = (insn >> 11) & 7u;
+            const uint32_t src1 = (insn >> 14) & 7u;
+            const int32_t imm18 = static_cast<int32_t>(insn) >> 14;
+
+            switch (op) {
+            case 0u: { /* ALU */
+                const uint32_t alu_op = (insn >> 17) & 0x1Fu;
+                switch (alu_op) {
+                case 0u:
+                    load_reg(eax, src0);
+                    if (src1 != 0u) add(eax, dword[rbx + kOffRegs + static_cast<size_t>(src1) * 4u]);
+                    break;
+                case 1u:
+                    load_reg(eax, src0);
+                    if (src1 != 0u) add(eax, dword[rbx + kOffRegs + static_cast<size_t>(src1) * 4u]);
+                    add(eax, 1);
+                    break;
+                case 2u:
+                    load_reg(eax, src0);
+                    if (src1 != 0u) sub(eax, dword[rbx + kOffRegs + static_cast<size_t>(src1) * 4u]);
+                    break;
+                case 3u:
+                    load_reg(eax, src0);
+                    if (src1 != 0u) sub(eax, dword[rbx + kOffRegs + static_cast<size_t>(src1) * 4u]);
+                    sub(eax, 1);
+                    break;
+                case 8u:
+                    load_reg(eax, src0);
+                    if (src1 != 0u) xor_(eax, dword[rbx + kOffRegs + static_cast<size_t>(src1) * 4u]);
+                    break;
+                case 9u:
+                    load_reg(eax, src0);
+                    if (src1 != 0u) or_(eax, dword[rbx + kOffRegs + static_cast<size_t>(src1) * 4u]);
+                    break;
+                case 10u:
+                    if (src1 == 0u) {
+                        xor_(eax, eax);
+                    } else {
+                        load_reg(eax, src0);
+                        and_(eax, dword[rbx + kOffRegs + static_cast<size_t>(src1) * 4u]);
+                    }
+                    break;
+                case 11u:
+                    load_reg(edx, src1);
+                    not_(edx);
+                    load_reg(eax, src0);
+                    and_(eax, edx);
+                    break;
+                case 12u:
+                    if (src1 == 0u) {
+                        mov(eax, 0xFFFFFFFFu);
+                    } else {
+                        load_reg(eax, src0);
+                        and_(eax, dword[rbx + kOffRegs + static_cast<size_t>(src1) * 4u]);
+                        not_(eax);
+                    }
+                    break;
+                default:
+                    load_reg(eax, src0);
+                    break;
+                }
+                break;
+            }
+            case 1u: /* AddImmediate */
+                load_reg(eax, src0);
+                if (imm18 != 0) {
+                    add(eax, imm18);
+                }
+                break;
+            case 2u: { /* Merge (BitfieldInsert) */
+                const uint32_t src_bit = (insn >> 17) & 0x1Fu;
+                const uint32_t size = (insn >> 22) & 0x1Fu;
+                const uint32_t dst_bit = (insn >> 27) & 0x1Fu;
+                if (size == 0u) {
+                    load_reg(eax, src0);
+                } else {
+                    const uint64_t mask64 = (1ULL << size) - 1ULL;
+                    const uint32_t mask32 = static_cast<uint32_t>(mask64);
+                    const uint32_t clr_mask32 =
+                        ~static_cast<uint32_t>((mask64 << dst_bit) & 0xFFFFFFFFULL);
+                    load_reg(edx, src1);
+                    if (src_bit != 0u) shr(edx, src_bit);
+                    if (mask32 != 0xFFFFFFFFu) and_(edx, mask32);
+                    if (dst_bit != 0u) shl(edx, dst_bit);
+                    load_reg(eax, src0);
+                    if (clr_mask32 != 0xFFFFFFFFu) and_(eax, clr_mask32);
+                    or_(eax, edx);
+                }
+                break;
+            }
+            case 3u: { /* ExtractShiftLeftBoth */
+                const uint32_t size = (insn >> 22) & 0x1Fu;
+                const uint32_t dst_bit = (insn >> 27) & 0x1Fu;
+                if (size == 0u) {
+                    xor_(eax, eax);
+                } else {
+                    const uint32_t mask32 = static_cast<uint32_t>((1ULL << size) - 1ULL);
+                    load_reg(ecx, src0);
+                    load_reg(eax, src1);
+                    shr(eax, cl);
+                    if (mask32 != 0xFFFFFFFFu) and_(eax, mask32);
+                    if (dst_bit != 0u) shl(eax, dst_bit);
+                }
+                break;
+            }
+            case 4u: { /* ExtractShiftLeftDst */
+                const uint32_t src_bit = (insn >> 17) & 0x1Fu;
+                const uint32_t size = (insn >> 22) & 0x1Fu;
+                if (size == 0u) {
+                    xor_(eax, eax);
+                } else {
+                    const uint32_t mask32 = static_cast<uint32_t>((1ULL << size) - 1ULL);
+                    load_reg(ecx, src0);
+                    load_reg(eax, src1);
+                    if (src_bit != 0u) shr(eax, src_bit);
+                    if (mask32 != 0xFFFFFFFFu) and_(eax, mask32);
+                    shl(eax, cl);
+                }
+                break;
+            }
+            case 5u: /* Read Maxwell 3D register */
+                load_reg(eax, src0);
+                if (imm18 != 0) add(eax, imm18);
+                and_(eax, 0xFFFu);
+                mov(rdx, qword[rbx + kOffShadow]);
+                mov(eax, dword[rdx + rax * 4]);
+                break;
+            default:
+                load_reg(eax, src0);
+                break;
+            }
+
+            switch (res_op) {
+            case 0u: /* IgnoreAndFetch */
+                if (dst != 0u) {
+                    emit_fetch_arg(ecx);
+                    store_reg(dst, ecx);
+                } else {
+                    emit_fetch_arg(ecx);
+                }
+                break;
+            case 1u: /* Move */
+                store_reg(dst, eax);
+                break;
+            case 2u: /* MoveAndSetMethod */
+                store_reg(dst, eax);
+                emit_set_method(eax);
+                break;
+            case 3u: /* FetchAndSend */
+                mov(ecx, eax);
+                emit_fetch_arg(edx);
+                store_reg(dst, edx);
+                emit_send(ecx);
+                break;
+            case 4u: /* MoveAndSend */
+                store_reg(dst, eax);
+                emit_send(eax);
+                break;
+            case 5u: /* FetchAndSetMethod */
+                mov(ecx, eax);
+                emit_fetch_arg(edx);
+                store_reg(dst, edx);
+                emit_set_method(ecx);
+                break;
+            case 6u: /* MoveAndSetMethodFetchAndSend */
+                store_reg(dst, eax);
+                emit_set_method(eax);
+                emit_fetch_arg(ecx);
+                emit_send(ecx);
+                break;
+            case 7u: /* MoveAndSetMethodSend */
+                store_reg(dst, eax);
+                emit_set_method(eax);
+                shr(eax, 12);
+                and_(eax, 0x3Fu);
+                emit_send(eax);
+                break;
+            default:
+                break;
+            }
+        };
+
+        for (size_t idx = 0u; idx < sorted_pcs.size(); idx++) {
+            const uint32_t pc = sorted_pcs[idx];
+            const uint32_t insn = instr_ram[pc];
+            const uint32_t op = insn & 7u;
+            const bool is_exit = ((insn >> 7) & 1u) != 0u;
+            const bool falls_through =
+                (idx + 1u < sorted_pcs.size()) && (sorted_pcs[idx + 1u] == pc + 1u);
+
+            L(pc_labels[pc]);
+
+            if (op == 7u) {
+                sub(ebp, 1);
+                jc(l_finish, T_NEAR);
+
+                const uint32_t src0 = (insn >> 11) & 7u;
+                const bool not_zero = ((insn >> 4) & 1u) != 0u;
+                const bool no_delay = ((insn >> 5) & 1u) != 0u;
+                const int32_t rel = static_cast<int32_t>(insn) >> 14;
+                const uint32_t target = static_cast<uint32_t>(static_cast<int32_t>(pc) + rel);
+
+                load_reg(eax, src0);
+                test(eax, eax);
+                Xbyak::Label l_not_taken;
+                if (not_zero) {
+                    jz(l_not_taken, T_NEAR);
+                } else {
+                    jnz(l_not_taken, T_NEAR);
+                }
+                if (!no_delay) {
+                    emit_non_branch_insn(instr_ram[pc + 1u]);
+                }
+                jmp(pc_labels[target], T_NEAR);
+
+                L(l_not_taken);
+                if (is_exit) {
+                    emit_non_branch_insn(instr_ram[pc + 1u]);
+                    jmp(l_finish, T_NEAR);
+                } else if (!falls_through) {
+                    jmp(pc_labels[pc + 1u], T_NEAR);
+                }
+            } else {
+                emit_non_branch_insn(insn);
+                if (is_exit) {
+                    emit_non_branch_insn(instr_ram[pc + 1u]);
+                    jmp(l_finish, T_NEAR);
+                } else if (!falls_through) {
+                    jmp(pc_labels[pc + 1u], T_NEAR);
+                }
+            }
+        }
+
+        L(l_finish);
+        xor_(eax, eax);
+        jmp(l_epilogue);
+
+        L(l_abort);
+        mov(eax, -1);
+
+        L(l_epilogue);
+        add(rsp, 8);
+        pop(r15);
+        pop(r14);
+        pop(r13);
+        pop(r12);
+        pop(rbx);
+        pop(rbp);
+        ret();
+
+        ready();
+        return getSize() > 0u;
+    }
+
+    MmeJitFn Entry() const noexcept {
+        return getCode<MmeJitFn>();
+    }
+};
+#endif
 
 uint32_t Fermi2dFormatBytesPerPixel(uint32_t fmt) noexcept {
     switch (fmt) {
@@ -13391,6 +13867,7 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
         case 0x0046u:
             if (gpu->mme_instr_ptr < gpu->mme_instr_ram.size()) {
                 gpu->mme_instr_ram[gpu->mme_instr_ptr++] = value;
+                gpu->mme_epoch++;
                 if (GpuTraceEnabled()) {
                     gpu->trace.mme_instr_uploads++;
                 }
@@ -13400,6 +13877,7 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
         case 0x0048u:
             if (gpu->mme_start_ptr < gpu->mme_start_addrs.size()) {
                 gpu->mme_start_addrs[gpu->mme_start_ptr++] = value;
+                gpu->mme_epoch++;
             }
             break;
         default:
@@ -13812,6 +14290,96 @@ void SavePersistentPipelineCache(EdenVkMaxwellGpu *gpu, bool force) {
 
 } // namespace
 
+struct MmeJitSlot {
+    uint64_t epoch = 0ULL;
+    uint32_t start_pc = 0u;
+    bool rejected = false;
+#if defined(__x86_64__) && !defined(_WIN32)
+    std::unique_ptr<MmeJitProgram> prog;
+    MmeJitFn fn = nullptr;
+#endif
+};
+
+struct MmeJitCache {
+    std::array<MmeJitSlot, 256> slots{};
+};
+
+void MmeJitCacheDeleter::operator()(MmeJitCache *ptr) const noexcept {
+    delete ptr;
+}
+
+namespace {
+bool TryExecuteMmeMacroJit(
+    EdenVkMaxwellGpu *gpu,
+    uint32_t macro_id,
+    const std::vector<uint32_t> &args,
+    int &out_rc
+) {
+#if defined(__x86_64__) && !defined(_WIN32)
+    if (!gpu || !gpu->mme_jit_enabled || macro_id >= gpu->mme_start_addrs.size() || args.empty()) {
+        return false;
+    }
+    const uint32_t start_pc = gpu->mme_start_addrs[macro_id];
+    const size_t instr_sz = gpu->mme_instr_ram.size();
+    if (start_pc >= instr_sz) {
+        return false;
+    }
+    if (!gpu->mme_jit_cache) {
+        gpu->mme_jit_cache.reset(new (std::nothrow) MmeJitCache{});
+        if (!gpu->mme_jit_cache) {
+            return false;
+        }
+    }
+    MmeJitSlot &slot = gpu->mme_jit_cache->slots[macro_id];
+    if (slot.epoch != gpu->mme_epoch || slot.start_pc != start_pc) {
+        slot.epoch = gpu->mme_epoch;
+        slot.start_pc = start_pc;
+        slot.rejected = false;
+        slot.fn = nullptr;
+        slot.prog.reset();
+        try {
+            auto p = std::make_unique<MmeJitProgram>(65536u);
+            if (p->Compile(gpu->mme_instr_ram.data(), instr_sz, start_pc)) {
+                slot.fn = p->Entry();
+                slot.prog = std::move(p);
+            } else {
+                slot.rejected = true;
+            }
+        } catch (...) {
+            slot.rejected = true;
+        }
+    }
+    if (slot.rejected || !slot.fn) {
+        return false;
+    }
+
+    const bool trace_on = GpuTraceEnabled();
+    if (trace_on) {
+        RecordMmeEntryTrace(gpu, macro_id);
+    }
+    MmeCoalescedDraw coal{};
+    MmeJitState st{};
+    st.gpu = gpu;
+    st.coal = &coal;
+    st.mme_shadow_regs = gpu->mme_shadow_regs.data();
+    st.regs[1] = args[0];
+    st.trace_on = trace_on ? 1u : 0u;
+
+    const uint32_t *arg_begin = args.data() + 1u;
+    const uint32_t *arg_end = args.data() + args.size();
+    const int exec_rc = slot.fn(&st, arg_begin, arg_end);
+    out_rc = FinishMmeMacro(gpu, coal, macro_id, start_pc, args.size(), st.emitted_here, trace_on, exec_rc);
+    return true;
+#else
+    (void)gpu;
+    (void)macro_id;
+    (void)args;
+    (void)out_rc;
+    return false;
+#endif
+}
+} // namespace
+
 extern "C" void edenvk_set_gmmu_resolver(
     EdenVkMaxwellGpu *gpu,
     EdenVkGmmuResolveFn fn,
@@ -13851,6 +14419,10 @@ extern "C" EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(
         return nullptr;
     }
     InitMaxwellDefaultRegs(gpu);
+    {
+        const char *mme_jit_env = std::getenv("RECOMPDECK_MME_JIT");
+        gpu->mme_jit_enabled = !(mme_jit_env && mme_jit_env[0] == '0' && mme_jit_env[1] == '\0');
+    }
     gpu->vk_ctx = vk_ctx;
     gpu->guest_base = guest_base;
     gpu->guest_arena_size = guest_arena_size;
