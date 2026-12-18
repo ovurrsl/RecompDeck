@@ -347,6 +347,13 @@ static int host_nvn_submit_commands(const void *cmd_buf, size_t cmd_size) {
     return rc;
 }
 
+int hle_vi_get_last_queued_meta(
+    int64_t *out_timestamp,
+    int32_t out_crop[4],
+    uint32_t *out_scaling_mode,
+    uint32_t *out_transform
+);
+
 static int host_nvn_present_frame(uint32_t swapchain_idx) {
     uint64_t btns = 0;
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
@@ -356,6 +363,9 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
     uint32_t vi_slot = 0u, vi_nvmap_h = 0u, vi_off = 0u;
     uint32_t vi_w = 0u, vi_h = 0u, vi_stride = 0u, vi_fmt = 0u;
     uint64_t vi_cpu_va = 0ULL;
+    int64_t vi_ts = 0;
+    int32_t vi_crop[4] = {0, 0, 0, 0};
+    uint32_t vi_scaling = 0u, vi_transform = 0u;
     bool have_vi_frame = (hle_vi_get_last_queued_frame(
         &vi_slot, &vi_nvmap_h, &vi_off, &vi_w, &vi_h, &vi_stride, &vi_fmt, &vi_cpu_va) == 0);
     uint64_t buf_gpu_va = 0ULL;
@@ -372,9 +382,13 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
     int rc = 0;
     if (g_guest_maxwell_gpu) {
         if (have_vi_frame) {
+            (void)hle_vi_get_last_queued_meta(&vi_ts, vi_crop, &vi_scaling, &vi_transform);
+            edenvk_maxwell_gpu_set_present_crop(
+                g_guest_maxwell_gpu, vi_crop[0], vi_crop[1], vi_crop[2], vi_crop[3]);
             rc = edenvk_maxwell_gpu_present_buffer(
                 g_guest_maxwell_gpu, buf_gpu_va, vi_w, vi_h, vi_stride, vi_fmt);
         } else {
+            edenvk_maxwell_gpu_set_present_crop(g_guest_maxwell_gpu, 0, 0, 0, 0);
             rc = edenvk_maxwell_gpu_present(g_guest_maxwell_gpu, swapchain_idx);
         }
     }
@@ -386,7 +400,8 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
             uint64_t audio_frames = deck_audio_out_frames_played();
             fprintf(stderr,
                     "[GPU_TRACE] host_present#%llu sc=%u have_vi=%d slot=%u nvmap=0x%x off=0x%x "
-                    "dim=%ux%u stride=%u fmt=0x%x buf_va=0x%llx rc=%d audio=%s(%llu)\n",
+                    "dim=%ux%u stride=%u fmt=0x%x buf_va=0x%llx rc=%d audio=%s(%llu) "
+                    "crop=(%d,%d,%d,%d) xform=0x%x\n",
                     (unsigned long long)s_present_trace_cnt,
                     swapchain_idx,
                     have_vi_frame ? 1 : 0,
@@ -400,7 +415,12 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
                     (unsigned long long)buf_gpu_va,
                     rc,
                     audio_backend ? audio_backend : "none",
-                    (unsigned long long)audio_frames);
+                    (unsigned long long)audio_frames,
+                    vi_crop[0],
+                    vi_crop[1],
+                    vi_crop[2],
+                    vi_crop[3],
+                    vi_transform);
         }
     }
     pthread_mutex_unlock(&g_guest_gpu_mtx);

@@ -48,6 +48,7 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "edenvk_set_gmmu_resolver",
             "edenvk_maxwell_gpu_submit_gpfifo",
             "edenvk_maxwell_gpu_present_buffer",
+            "edenvk_maxwell_gpu_set_present_crop",
         ):
             self.assertIn(gpu_api, mgpu_h)
             self.assertIn(gpu_api, mgpu_cpp)
@@ -76,6 +77,9 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "0x048Du",
             "sampler_binding_via_header",
             "case 6u: rb.alpha_dst = value;",
+            "MapMaxwellRtFormat",
+            "TransitionRtDepthLayout",
+            "swizzled_proxies",
         ):
             self.assertIn(req_sym, mgpu_cpp)
 
@@ -929,6 +933,7 @@ int main() {
 
         tic_struct = slice_between("struct TicDecodedFormat {", "} // namespace")
         tic_funcs = slice_between("TicDecodedFormat DecodeTicFormat(", "class MaxwellGraphicsEnv")
+        rt_fmt_func = slice_between("VkFormat MapMaxwellRtFormatPure(", "VkFormat MapMaxwellRtFormat(")
 
         harness_head = r"""
 #ifndef VK_NO_PROTOTYPES
@@ -1050,11 +1055,25 @@ int main() {
         MapTicSwizzle(6u, false) != VK_COMPONENT_SWIZZLE_ONE ||
         MapTicSwizzle(7u, false) != VK_COMPONENT_SWIZZLE_ONE) return 27;
 
+    if (MapMaxwellRtFormatPure(0xCAu) != VK_FORMAT_R16G16B16A16_SFLOAT ||
+        MapMaxwellRtFormatPure(0xE0u) != VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+        MapMaxwellRtFormatPure(0xD1u) != VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+        MapMaxwellRtFormatPure(0xF2u) != VK_FORMAT_R16_SFLOAT ||
+        MapMaxwellRtFormatPure(0xEEu) != VK_FORMAT_R16_UNORM ||
+        MapMaxwellRtFormatPure(0xC7u) != VK_FORMAT_R8G8B8A8_UNORM ||
+        MapMaxwellRtFormatPure(0xD6u) != VK_FORMAT_R8G8B8A8_UNORM ||
+        MapMaxwellRtFormatPure(0xC0u) != VK_FORMAT_R32G32B32A32_SFLOAT ||
+        MapMaxwellRtFormatPure(0xCBu) != VK_FORMAT_R32G32_SFLOAT ||
+        MapMaxwellRtFormatPure(0xDEu) != VK_FORMAT_R16G16_SFLOAT ||
+        MapMaxwellRtFormatPure(0xE5u) != VK_FORMAT_R32_SFLOAT ||
+        MapMaxwellRtFormatPure(0xE8u) != VK_FORMAT_R5G6B5_UNORM_PACK16 ||
+        MapMaxwellRtFormatPure(0xF3u) != VK_FORMAT_R8_UNORM) return 28;
+
     std::printf("HOST_CPP_TIC_FMT_SWIZZLE_OK\n");
     return 0;
 }
 """
-        cpp_src = harness_head + "\n" + tic_struct + "\n" + tic_funcs + "\n" + harness_tail
+        cpp_src = harness_head + "\n" + tic_struct + "\n" + tic_funcs + "\n" + rt_fmt_func + "\n" + harness_tail
 
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
