@@ -389,6 +389,8 @@ class TestMasterEndToEnd(unittest.TestCase):
             asyncio.run(_test_ldn_udp())
 
     def test_recompforge_rust_cli_refuses_pc_exec_and_streams_over_lan(self) -> None:
+        if shutil.which("cargo") is None:
+            self.skipTest("cargo is not installed on this host")
         subprocess.run(["cargo", "build"], cwd=str(RECOMPFORGE_DIR), check=True)
         forge_bin = RECOMPFORGE_DIR / "target" / "debug" / "recompforge"
         self.assertTrue(forge_bin.is_file())

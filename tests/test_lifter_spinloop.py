@@ -295,8 +295,10 @@ class SpinloopBarrierTests(unittest.TestCase):
             harness_c = root / "harness.c"
             harness_c.write_text(
                 """
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
+#include <time.h>
 #include "recomp_host_api.h"
 
 #ifdef _WIN32
@@ -304,6 +306,10 @@ class SpinloopBarrierTests(unittest.TestCase):
 #else
 #include <pthread.h>
 #include <unistd.h>
+static void test_sleep_ms(long ms) {
+    struct timespec ts = { ms / 1000L, (ms % 1000L) * 1000000L };
+    nanosleep(&ts, NULL);
+}
 #endif
 
 uint64_t recomp_fn_7100000000(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);
@@ -322,7 +328,7 @@ static void sleeper_worker(void) {
 #ifdef _WIN32
     Sleep(15);
 #else
-    usleep(15000);
+    test_sleep_ms(15);
 #endif
     __atomic_store_n((uint32_t *)(g_arena + 0x100ULL), 0u, __ATOMIC_RELEASE);
 }
@@ -359,7 +365,7 @@ int main(void) {
     if (pthread_create(&t2, NULL, posix_clear, NULL) != 0) return 10;
     for (int i = 0; i < 1000; i++) {
         if (__atomic_load_n(&g_spin_done, __ATOMIC_ACQUIRE)) break;
-        usleep(1000);
+        test_sleep_ms(1);
     }
     if (!__atomic_load_n(&g_spin_done, __ATOMIC_ACQUIRE)) _exit(11);
     pthread_join(t1, NULL);
