@@ -724,6 +724,66 @@ int main(int argc, char **argv) {
             for bundle_tok in ("set_fps_cap", "sync_gamescope_perf", "Sync Gamescope"):
                 self.assertIn(bundle_tok, dist_text)
 
+    def test_c_live_frame_pacing_budgets_and_sleep(self) -> None:
+        c_src = r'''
+#include <assert.h>
+#include <stdint.h>
+#include "dock_monitor.h"
+
+int main(void) {
+    DockState st;
+    dock_state_init(&st);
+    dock_detect_steamos_profile(&st, "Galileo", "Steam Deck");
+    assert(st.target_fps_cap == 90u);
+    assert(dock_frame_budget_ns(&st) == 1000000000ULL / 90ULL);
+
+    dock_set_target_fps_cap(&st, 0u);
+    assert(dock_frame_budget_ns(&st) == 0ULL);
+    assert(dock_compute_pace_sleep_ns(&st, 1000000000ULL) == 0ULL);
+
+    dock_set_target_fps_cap(&st, 40u);
+    assert(dock_frame_budget_ns(&st) == 25000000ULL);
+    assert(dock_compute_pace_sleep_ns(&st, 1000000000ULL) == 0ULL);
+    uint64_t sleep_ns = dock_compute_pace_sleep_ns(&st, 1010000000ULL);
+    assert(sleep_ns == 15000000ULL);
+    /* Over-budget frame (30 ms elapsed > 25 ms budget) does not sleep */
+    assert(dock_compute_pace_sleep_ns(&st, 1055000000ULL) == 0ULL);
+    /* Hitch (>250 ms) resets pacing base cleanly */
+    assert(dock_compute_pace_sleep_ns(&st, 1500000000ULL) == 0ULL);
+    assert(dock_compute_pace_sleep_ns(&st, 1505000000ULL) == 20000000ULL);
+
+    dock_on_frame_presented(&st, 1525000000ULL);
+    assert(st.last_present_ns == 1525000000ULL);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            c_path = tmp_path / "test_frame_pacer.c"
+            exe = tmp_path / ("test_frame_pacer.exe" if sys.platform == "win32" else "test_frame_pacer")
+            c_path.write_text(c_src, encoding="utf-8")
+            subprocess.check_call([
+                *self._cc,
+                "-std=c99",
+                "-O2",
+                f"-I{REPO_ROOT / 'native_runner' / 'deck_hw'}",
+                str(c_path),
+                str(REPO_ROOT / "native_runner" / "deck_hw" / "dock_monitor.c"),
+                "-o",
+                str(exe),
+            ])
+            res = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+
+    def test_main_c_frame_pacer_wiring(self) -> None:
+        main_c = (REPO_ROOT / "native_runner" / "src" / "main.c").read_text(encoding="utf-8")
+        for sym in (
+            "g_live_ipc_ctx",
+            "dock_compute_pace_sleep_ns",
+            "dock_on_frame_presented",
+        ):
+            self.assertIn(sym, main_c)
+
 
 if __name__ == "__main__":
     unittest.main()

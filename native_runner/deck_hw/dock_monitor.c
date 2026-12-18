@@ -140,6 +140,8 @@ void dock_state_init(DockState *state) {
     state->limiter_last_path_hash = 0;
     state->limiter_last_path_len = 0;
     memset(state->limiter_last_text, 0, sizeof(state->limiter_last_text));
+    state->last_present_ns = 0u;
+    state->limiter_poll_counter = 0u;
 }
 
 void dock_update_display_and_controller(
@@ -377,4 +379,51 @@ void dock_set_target_fps_cap(DockState *state, uint32_t fps_cap) {
         clamped = state->max_refresh_hz;
     }
     dock_apply_limiter_hz(state, clamped);
+}
+
+uint64_t dock_frame_budget_ns(const DockState *state) {
+    if (!state || state->target_fps_cap == 0u) return 0ULL;
+    uint32_t fps = dock_clamp_refresh_hz(state->target_fps_cap);
+    return 1000000000ULL / (uint64_t)fps;
+}
+
+uint64_t dock_compute_pace_sleep_ns(DockState *state, uint64_t now_ns) {
+    if (!state || now_ns == 0ULL) return 0ULL;
+    uint64_t budget_ns = dock_frame_budget_ns(state);
+    if (budget_ns == 0ULL) {
+        state->last_present_ns = now_ns;
+        return 0ULL;
+    }
+    if (state->last_present_ns == 0ULL || now_ns <= state->last_present_ns) {
+        state->last_present_ns = now_ns;
+        return 0ULL;
+    }
+    uint64_t elapsed_ns = now_ns - state->last_present_ns;
+    /* Reset pacing phase after a hitch (>250 ms) so bursts do not try to catch up. */
+    if (elapsed_ns > 250000000ULL) {
+        state->last_present_ns = now_ns;
+        return 0ULL;
+    }
+    if (elapsed_ns >= budget_ns) {
+        state->last_present_ns += budget_ns;
+        if (now_ns - state->last_present_ns > budget_ns) {
+            state->last_present_ns = now_ns;
+        }
+        return 0ULL;
+    }
+    uint64_t sleep_ns = budget_ns - elapsed_ns;
+    state->last_present_ns += budget_ns;
+    return sleep_ns;
+}
+
+void dock_on_frame_presented(DockState *state, uint64_t now_ns) {
+    if (!state) return;
+    if (now_ns != 0ULL) {
+        state->last_present_ns = now_ns;
+    }
+    state->limiter_poll_counter++;
+    if (state->limiter_poll_counter >= 30u) {
+        state->limiter_poll_counter = 0u;
+        (void)dock_poll_gamescope_limiter(state);
+    }
 }

@@ -95,6 +95,16 @@ typedef struct RunnerIpcContext {
     int telemetry_mode;
 } RunnerIpcContext;
 
+static RunnerIpcContext *g_live_ipc_ctx = NULL;
+
+static uint64_t host_monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 static void handle_signal(int sig) {
     if (g_should_exit) {
         _exit(128 + sig);
@@ -430,6 +440,21 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
             g_should_exit = 1;
         }
     }
+    if (rc == 0 && g_live_ipc_ctx != NULL && !g_should_exit) {
+        uint64_t now_ns = host_monotonic_ns();
+        pthread_mutex_lock(&g_live_ipc_ctx->lock);
+        uint64_t sleep_ns = dock_compute_pace_sleep_ns(&g_live_ipc_ctx->dock_state, now_ns);
+        pthread_mutex_unlock(&g_live_ipc_ctx->lock);
+        if (sleep_ns > 0ULL && sleep_ns <= 100000000ULL) {
+            struct timespec pace_ts;
+            pace_ts.tv_sec = (time_t)(sleep_ns / 1000000000ULL);
+            pace_ts.tv_nsec = (long)(sleep_ns % 1000000000ULL);
+            nanosleep(&pace_ts, NULL);
+        }
+        pthread_mutex_lock(&g_live_ipc_ctx->lock);
+        dock_on_frame_presented(&g_live_ipc_ctx->dock_state, host_monotonic_ns());
+        pthread_mutex_unlock(&g_live_ipc_ctx->lock);
+    }
     if (rc != 0) {
         return rc;
     }
@@ -529,14 +554,6 @@ static bool parse_fps_cap_command(const char *buf, uint32_t *out_val) {
         return parse_u32_after_token(cmd + strlen("set_fps_cap"), out_val);
     }
     return false;
-}
-
-static uint64_t host_monotonic_ns(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0;
-    }
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
 static void handle_ipc_client(RunnerIpcContext *ctx, int client_fd) {
@@ -999,6 +1016,7 @@ int main(int argc, char **argv) {
     ipc_ctx.stop_efd = -1;
     ipc_ctx.title_id = title_id;
     ipc_ctx.audio_latency_ms = 15;
+    pthread_mutex_init(&ipc_ctx.lock, NULL);
     dock_state_init(&ipc_ctx.dock_state);
     (void)dock_detect_steamos_profile(&ipc_ctx.dock_state, NULL, NULL);
     dock_sync_gamescope_perf(&ipc_ctx.dock_state);
@@ -1317,6 +1335,8 @@ int main(int argc, char **argv) {
     deck_audio_out_set_latency_ms(15u);
     (void)deck_audio_out_init(48000u, 2u);
 
+    g_live_ipc_ctx = &ipc_ctx;
+
 #ifdef _WIN32
     int rc = 0;
     if (g_windowed_mode) {
@@ -1365,7 +1385,6 @@ int main(int argc, char **argv) {
     }
     hle_threads_shutdown();
 #else
-    pthread_mutex_init(&ipc_ctx.lock, NULL);
     edenvk_config_init(&ipc_ctx.gpu_cfg, ZEN2_MAX_SHADER_THREADS);
     virtual_clock_init(&ipc_ctx.vclock);
 
@@ -1415,6 +1434,7 @@ int main(int argc, char **argv) {
         pthread_mutex_unlock(&g_guest_gpu_mtx);
     }
 #endif
+    g_live_ipc_ctx = NULL;
     hle_set_thread_runtime(NULL, NULL);
     hle_set_gpu_hooks(NULL, NULL);
     edenvk_set_gmmu_resolver(NULL, NULL, NULL);
@@ -1434,8 +1454,8 @@ int main(int argc, char **argv) {
     uma_trim_host_heap();
     dual_unwinder_unload_pc_map();
     blackbox_shm_close();
-#ifndef _WIN32
     pthread_mutex_destroy(&ipc_ctx.lock);
+#ifndef _WIN32
     if (ipc_ctx.ep_fd >= 0) close(ipc_ctx.ep_fd);
     if (ipc_ctx.stop_efd >= 0) close(ipc_ctx.stop_efd);
     if (ipc_ctx.ipc_fd >= 0) {

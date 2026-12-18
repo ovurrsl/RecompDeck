@@ -44,6 +44,8 @@ typedef struct DockState {
     uint64_t limiter_last_path_hash;
     size_t limiter_last_path_len;
     char limiter_last_text[128];
+    uint64_t last_present_ns;
+    uint32_t limiter_poll_counter;
 } DockState;
 
 typedef DockState DeckDisplayState;
@@ -67,6 +69,9 @@ DeckDeviceProfile dock_detect_steamos_profile(
 void dock_sync_gamescope_perf(DeckDisplayState *state);
 bool dock_poll_gamescope_limiter(DockState *state);
 void dock_set_target_fps_cap(DockState *state, uint32_t fps_cap);
+uint64_t dock_frame_budget_ns(const DockState *state);
+uint64_t dock_compute_pace_sleep_ns(DockState *state, uint64_t now_ns);
+void dock_on_frame_presented(DockState *state, uint64_t now_ns);
 
 #ifdef __cplusplus
 }
