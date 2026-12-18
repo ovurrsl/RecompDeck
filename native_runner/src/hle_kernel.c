@@ -2646,6 +2646,7 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
                 case 15ULL: value = HLE_GUEST_STACK_REGION_SIZE; break; /* StackRegionSize */
                 case 16ULL: value = 0ULL; break; /* SystemResourceSizeTotal */
                 case 18ULL: value = __atomic_load_n(&g_program_id, __ATOMIC_ACQUIRE); break; /* ProgramId */
+                case 20ULL: value = HLE_GUEST_USER_EXC_VA; break; /* UserExceptionContextAddress */
                 case 21ULL: value = 4ULL * 1024ULL * 1024ULL * 1024ULL; break; /* TotalNonSystemMemorySize */
                 case 22ULL: value = heap_sz; break; /* UsedNonSystemMemorySize */
                 case 23ULL: value = 1ULL; break; /* IsApplication */

@@ -66,6 +66,7 @@
 const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
     { GUEST_CODE_BASE, GUEST_CODE_SIZE }, { GUEST_HEAP_BASE, GUEST_HEAP_SIZE },
     { GUEST_STACK_BASE, GUEST_STACK_SIZE }, { GUEST_TLS_BASE, GUEST_TLS_SIZE },
+    { HLE_GUEST_USER_EXC_VA, HLE_GUEST_USER_EXC_SIZE },
     { HLE_GUEST_HID_BASE, HLE_HID_SHMEM_SIZE },
     { GUEST_SDK_BASE, GUEST_SDK_SIZE }, { GUEST_SUBSDK_BASE, GUEST_SUBSDK_SIZE },
 };
@@ -936,6 +937,7 @@ int main(int argc, char **argv) {
             }
         }
     }
+    memset(guest_base + HLE_GUEST_USER_EXC_VA, 0, (size_t)HLE_GUEST_USER_EXC_SIZE);
     hle_kernel_init(guest_base, GUEST_ARENA_SIZE);
     {
         const char *romfs_env = getenv("RECOMPDECK_ROMFS_ROOT");
