@@ -243,9 +243,9 @@ __attribute__((section(".text.start"))) int _start(void){
         r[5][i]=(A2[i]>=B2[i])?0xFFFFFFFFu:0;
         r[6][i]=(A1[i]==0.0f)?0xFFFFFFFFu:0;
         r[7][i]=(A2[i]>0.0f)?0xFFFFFFFFu:0;
-        /* FRECPS(a,b)=a*(2-a*b); FRSQRTS(a,b)=a*(3-b*a*a)*0.5 (dyadic values: exact) */
-        float fr=FA[i]*(2.0f-FA[i]*FB[i]); uint32_t fu; __builtin_memcpy(&fu,&fr,4); r[8][i]=fu;
-        float sr=SX[i]*(3.0f-SY[i]*SX[i]*SX[i])*0.5f; uint32_t su; __builtin_memcpy(&su,&sr,4); r[9][i]=su;
+        /* FRECPS(a,b)=2-a*b; FRSQRTS(a,b)=(3-a*b)*0.5 (dyadic values: exact) */
+        float fr=2.0f-FA[i]*FB[i]; uint32_t fu; __builtin_memcpy(&fu,&fr,4); r[8][i]=fu;
+        float sr=(3.0f-SX[i]*SY[i])*0.5f; uint32_t su; __builtin_memcpy(&su,&sr,4); r[9][i]=su;
     }
 #endif
     for(int k=0;k<10;k++) for(int i=0;i<4;i++) acc += r[k][i] ^ (r[k][i]>>16);
