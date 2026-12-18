@@ -2066,7 +2066,7 @@ int main(void) {
     memset(r, 0, sizeof(r)); r[0] = wh; (void)hle_svc_dispatch(HLE_SVC_CLOSE_HANDLE, r);
     memset(r, 0, sizeof(r)); r[0] = rh; (void)hle_svc_dispatch(HLE_SVC_CLOSE_HANDLE, r);
 
-    /* 6. HID SHM map self-copy fix + single style bit on slot 0 */
+    /* 6. HID SHM map self-copy fix + single Handheld npad[8] active (npad[0] disconnected) */
     uint64_t hid_va = 0x15000000ULL;
     memset(r, 0, sizeof(r));
     r[0] = HLE_HANDLE_HID_SHM; r[1] = hid_va; r[2] = HLE_HID_SHMEM_SIZE; r[3] = 1ULL;
@@ -2074,7 +2074,7 @@ int main(void) {
     uint32_t style0 = 0, style8 = 0;
     memcpy(&style0, arena + hid_va + 0x9A00u, 4);
     memcpy(&style8, arena + hid_va + 0x9A00u + 8u * 0x5000u, 4);
-    if (style0 != 1u || style8 != 2u) return 32;
+    if (style0 != 0u || style8 != 2u) return 32;
     memset(r, 0, sizeof(r));
     r[0] = HLE_HANDLE_HID_SHM; r[1] = hid_va; r[2] = HLE_HID_SHMEM_SIZE;
     if (hle_svc_dispatch(HLE_SVC_UNMAP_SHARED_MEMORY, r) != 0ULL) return 33;

@@ -423,6 +423,8 @@ uint8_t *hle_get_hid_shared_mem(void) {
 }
 
 /* HidSharedMemory: npad[10] @ 0x9A00, entry 0x5000 (npad[8] = Handheld 0x20).
+   In Handheld mode (GetOperationMode() == 0), only npad[8] is active;
+   npad[0] (NpadId::No1) stays disconnected so games do not show a dual-controller pairing prompt.
    NpadInternalState: style_set @ +0, full_key_lifo @ +0x28,
    handheld_lifo @ +0x378, joy_dual_lifo @ +0x6C8.
    HidNpadCommonLifo: header 0x20 (unused, buffer_count, tail, count),
@@ -494,14 +496,14 @@ void hle_hid_write_buttons(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx,
     pthread_mutex_lock(&g_hid_write_mtx);
     uint8_t *npad0 = shmem + HLE_HID_NPAD_OFF;
     uint8_t *npad8 = shmem + HLE_HID_NPAD_OFF + (size_t)HLE_HID_NPAD_HANDHELD_IDX * (size_t)HLE_HID_NPAD_ENTRY_SIZE;
-    uint32_t style0 = HLE_HID_STYLE_FULLKEY;
+    /* Keep npad[0] (NpadId::No1) disconnected in Handheld mode (OperationMode == 0)
+       to match GetOperationMode() and avoid triggering a dual-controller pairing prompt. */
+    uint32_t style0 = 0u;
     uint32_t style8 = HLE_HID_STYLE_HANDHELD;
     uint64_t sampling = ++g_hid_sampling;
     size_t slot = (size_t)((sampling - 1ULL) % (uint64_t)HLE_HID_LIFO_COUNT);
 
     memcpy(npad0 + HLE_HID_NPAD_STYLE_OFF, &style0, sizeof(style0));
-    hle_hid_write_lifo(npad0 + HLE_HID_NPAD_FULLKEY_LIFO, sampling, slot, buttons, lx, ly, rx, ry);
-    hle_hid_write_lifo(npad0 + HLE_HID_NPAD_JOYDUAL_LIFO, sampling, slot, buttons, lx, ly, rx, ry);
 
     memcpy(npad8 + HLE_HID_NPAD_STYLE_OFF, &style8, sizeof(style8));
     hle_hid_write_lifo(npad8 + HLE_HID_NPAD_HANDHELD_LIFO, sampling, slot, buttons, lx, ly, rx, ry);
