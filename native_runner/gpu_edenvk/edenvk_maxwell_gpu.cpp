@@ -4194,6 +4194,7 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
     std::vector<TexSlotMap> tex_slots;
     std::vector<ImgSlotMap> img_slots;
 
+    const char *exc_stage = "VS";
     try {
         Shader::Profile profile{};
         profile.supported_spirv = 0x00010300u;
@@ -4229,6 +4230,7 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
         vs_spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, vs_rt, vs_program, shared_bindings);
 
         if (has_fs) {
+            exc_stage = "FS";
             const PreparedStageCode fs_prep = prepare_stage_code(fs_va, fs_raw);
 
             MaxwellGraphicsEnv fs_env{
@@ -4262,11 +4264,29 @@ const CachedPipeline *GetOrCompileGraphicsPipeline(
     } catch (const std::exception &ex) {
         if (GpuTraceEnabled() && gpu->trace.logged_pipe_exc < 16u) {
             gpu->trace.logged_pipe_exc++;
+            uint64_t vs_cpu = 0ULL, fs_cpu = 0ULL;
+            (void)ResolveGpuVa(gpu, vs_va, 8ULL, vs_cpu);
+            if (has_fs) {
+                (void)ResolveGpuVa(gpu, fs_va, 8ULL, fs_cpu);
+            }
+            uint64_t vs0 = 0ULL, vs50 = 0ULL, fs0 = 0ULL, fs50 = 0ULL;
+            if (vs_raw.size() >= 8u) std::memcpy(&vs0, vs_raw.data(), 8u);
+            if (vs_raw.size() >= 0x58u) std::memcpy(&vs50, vs_raw.data() + 0x50u, 8u);
+            if (fs_raw.size() >= 8u) std::memcpy(&fs0, fs_raw.data(), 8u);
+            if (fs_raw.size() >= 0x58u) std::memcpy(&fs50, fs_raw.data() + 0x50u, 8u);
             std::fprintf(
                 stderr,
-                "[GPU_TRACE] pipe_exc vs=0x%llx fs=0x%llx msg=%s\n",
+                "[GPU_TRACE] pipe_exc stage=%s sreg=0x%llx vs=0x%llx(cpu=0x%llx:%016llx/%016llx) fs=0x%llx(cpu=0x%llx:%016llx/%016llx) msg=%s\n",
+                exc_stage,
+                static_cast<unsigned long long>(gpu->shader_region),
                 static_cast<unsigned long long>(vs_va),
+                static_cast<unsigned long long>(vs_cpu),
+                static_cast<unsigned long long>(vs0),
+                static_cast<unsigned long long>(vs50),
                 static_cast<unsigned long long>(fs_va),
+                static_cast<unsigned long long>(fs_cpu),
+                static_cast<unsigned long long>(fs0),
+                static_cast<unsigned long long>(fs50),
                 ex.what()
             );
             std::fflush(stderr);
@@ -8853,6 +8873,7 @@ extern "C" int edenvk_maxwell_gpu_submit_gpfifo(
         gpu->trace.submit_gpfifo_calls++;
         gpu->trace.gpfifo_entries_total += entry_count;
     }
+    bool had_copy_fail = false;
     for (size_t e = 0; e < entry_count; e++) {
         const uint64_t hdr = entries[e];
         const uint64_t gpu_va = hdr & 0xFFFFFFFFFCULL;
@@ -8867,12 +8888,18 @@ extern "C" int edenvk_maxwell_gpu_submit_gpfifo(
             if (!copy_ok) {
                 gpu->trace.gpfifo_copy_fail++;
                 if (gpu->trace.gpfifo_copy_fail <= 12ULL) {
+                    const uint64_t prev_hdr = (e > 0u) ? entries[e - 1u] : 0ULL;
+                    const uint64_t next_hdr = (e + 1u < entry_count) ? entries[e + 1u] : 0ULL;
                     std::fprintf(
                         stderr,
-                        "[GPU_TRACE] gpfifo_fail#%u pres=%llu hdr=0x%016llx gpu_va=0x%llx words=%u\n",
+                        "[GPU_TRACE] gpfifo_fail#%u pres=%llu idx=%zu/%zu prev=0x%016llx hdr=0x%016llx next=0x%016llx gpu_va=0x%llx words=%u\n",
                         static_cast<unsigned>(gpu->trace.gpfifo_copy_fail),
                         static_cast<unsigned long long>(gpu->trace.present_calls),
+                        e,
+                        entry_count,
+                        static_cast<unsigned long long>(prev_hdr),
                         static_cast<unsigned long long>(hdr),
+                        static_cast<unsigned long long>(next_hdr),
                         static_cast<unsigned long long>(gpu_va),
                         word_count
                     );
@@ -8895,7 +8922,8 @@ extern "C" int edenvk_maxwell_gpu_submit_gpfifo(
             }
         }
         if (!copy_ok) {
-            return -1;
+            had_copy_fail = true;
+            continue;
         }
         if (ExecutePushbufferWords(gpu, pb.data(), word_count) != 0) {
             return -1;
@@ -8903,9 +8931,11 @@ extern "C" int edenvk_maxwell_gpu_submit_gpfifo(
     }
     if (gpu->vk_ctx && gpu->vk_ctx->vk_swapchain == nullptr &&
         gpu->target_initialized && gpu->rt_addr != 0) {
-        return ReadbackRenderTargetToGuest(gpu);
+        if (ReadbackRenderTargetToGuest(gpu) != 0) {
+            return -1;
+        }
     }
-    return 0;
+    return had_copy_fail ? -1 : 0;
 }
 
 extern "C" int edenvk_maxwell_gpu_present_buffer(
