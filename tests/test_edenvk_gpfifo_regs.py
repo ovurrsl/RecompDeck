@@ -90,6 +90,9 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "0x043Eu",
             "0x0554u",
             "0x0651u",
+            "shadow_ram_control",
+            "0x0049u",
+            "InitMaxwellDefaultRegs",
         ):
             self.assertIn(req_sym, mgpu_cpp)
 
@@ -2012,6 +2015,326 @@ int main() {
             subprocess.check_call(cmd)
             out = subprocess.check_output([str(bin_path)], text=True)
             self.assertIn("DEPTH_ONLY_AND_MRT_CLEAR_OK", out)
+
+    def test_shadow_ram_control_restores_vso_on_gpu(self) -> None:
+        if sys.platform == "win32":
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "build_win_runner", REPO_ROOT / "scripts" / "build_win_runner.py"
+            )
+            mod = importlib.util.module_from_spec(spec)
+            assert spec.loader is not None
+            spec.loader.exec_module(mod)
+            try:
+                zig_bin = mod.discover_zig()
+            except FileNotFoundError:
+                self.skipTest("Zig not found on Windows")
+            obj_dir = RUNNER_DIR / "build_obj_win"
+        else:
+            cxx = shutil.which("g++") or shutil.which("c++")
+            if not cxx:
+                self.skipTest("No C++ compiler available")
+            obj_dir = RUNNER_DIR / "build_obj"
+
+        if not obj_dir.exists():
+            self.skipTest(f"{obj_dir} not built yet")
+
+        objs = [
+            str(p)
+            for p in sorted(obj_dir.rglob("*.o"))
+            if p.name != "main.o"
+        ]
+        if not objs:
+            self.skipTest(f"No object files in {obj_dir}")
+
+        harness = r"""
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "gpu_edenvk.h"
+#include "edenvk_maxwell_gpu.h"
+#include "shader_recompiler/program_header.h"
+
+namespace {
+constexpr u64 kCtrlNoDep = 0x001FC000FC0007E0ULL;
+constexpr u64 kPredTrue = 7ULL << 16;
+
+constexpr u64 EncAld128(u32 dst, u32 off) {
+    return (0xEFD8ULL << 48) | (3ULL << 47) | (255ULL << 39) |
+           (u64(off & 0x3FFu) << 20) | kPredTrue | (255ULL << 8) | dst;
+}
+constexpr u64 EncAst128(u32 off, u32 src) {
+    return (0xEFF0ULL << 48) | (3ULL << 47) | (255ULL << 39) |
+           (u64(off & 0x3FFu) << 20) | kPredTrue | (255ULL << 8) | src;
+}
+constexpr u64 EncIpa(u32 dst, u32 attr) {
+    return (0xE0ULL << 56) | (u64(attr & 0xFFu) << 30) | kPredTrue | (255ULL << 8) | dst;
+}
+constexpr u64 EncExit() {
+    return (0xE300ULL << 48) | kPredTrue | 15ULL;
+}
+uint32_t PbInc(uint32_t m, uint32_t c, uint32_t sub = 0) {
+    return (1u << 29) | ((c & 0x1FFFu) << 16) | ((sub & 7u) << 13) | (m & 0x1FFFu);
+}
+uint32_t PbImm(uint32_t m, uint32_t v, uint32_t sub = 0) {
+    return (4u << 29) | ((v & 0x1FFFu) << 16) | ((sub & 7u) << 13) | (m & 0x1FFFu);
+}
+uint32_t FBits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+}
+uint32_t PackAttr(uint32_t stream, uint32_t off, uint32_t sz, uint32_t type) {
+    return (stream & 0x1Fu) | ((off & 0x3FFFu) << 7) | ((sz & 0x3Fu) << 21) | ((type & 7u) << 27);
+}
+uint64_t MakeGpfifoEntry(uint64_t gpu_va, uint32_t words) {
+    return (gpu_va & 0xFFFFFFFFFCULL) | (static_cast<uint64_t>(words & 0x1FFFFFu) << 42);
+}
+
+struct GmmuMap {
+    uint64_t gpu_base;
+    uint64_t guest_base_off;
+    uint64_t size;
+};
+
+bool TestGmmuResolve(void *ud, uint64_t gpu_va, uint64_t len, uint64_t *out_guest_va) {
+    auto *maps = static_cast<std::vector<GmmuMap> *>(ud);
+    for (const auto &m : *maps) {
+        if (gpu_va >= m.gpu_base && len <= m.size && (gpu_va - m.gpu_base) <= m.size - len) {
+            *out_guest_va = m.guest_base_off + (gpu_va - m.gpu_base);
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+int main() {
+    EdenVkContext vctx{};
+    if (edenvk_init_device(&vctx) != 0) return 10;
+
+    constexpr size_t kArenaSize = 512u * 1024u;
+    std::vector<uint8_t> arena(kArenaSize, 0u);
+    std::vector<GmmuMap> gmmu_maps = {
+        {0x400000000ULL, 0x0ULL, kArenaSize},
+    };
+    const uint64_t G = 0x400000000ULL;
+
+    Shader::ProgramHeader vs_sph{};
+    vs_sph.common0.sph_type.Assign(1u);
+    vs_sph.common0.version.Assign(3u);
+    vs_sph.common0.shader_type.Assign(1u);
+    std::memcpy(arena.data() + 0x0000, &vs_sph, sizeof(vs_sph));
+    const std::array<u64, 8> vs_words = {
+        kCtrlNoDep, EncAld128(0, 0x80), EncAld128(4, 0x90), EncAst128(0x70, 0),
+        kCtrlNoDep, EncAst128(0x80, 4), EncExit(), 0ULL,
+    };
+    std::memcpy(arena.data() + 0x0050, vs_words.data(), sizeof(vs_words));
+
+    Shader::ProgramHeader fs_sph{};
+    fs_sph.common0.sph_type.Assign(1u);
+    fs_sph.common0.version.Assign(3u);
+    fs_sph.common0.shader_type.Assign(5u);
+    fs_sph.ps.omap.target = 0xFu;
+    fs_sph.ps.imap_generic_vector[0].raw = 0xFFu;
+    std::memcpy(arena.data() + 0x1000, &fs_sph, sizeof(fs_sph));
+    const std::array<u64, 8> fs_words = {
+        kCtrlNoDep, EncIpa(0, 32), EncIpa(1, 33), EncIpa(2, 34),
+        kCtrlNoDep, EncIpa(3, 35), EncExit(), 0ULL,
+    };
+    std::memcpy(arena.data() + 0x1050, fs_words.data(), sizeof(fs_words));
+
+    struct Vert { float pos[4]; float col[4]; };
+    const std::array<Vert, 4> quad = {{
+        {{-1.0f, -1.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}},
+        {{ 1.0f, -1.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}},
+        {{ 1.0f,  1.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}},
+        {{-1.0f,  1.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}},
+    }};
+    std::memcpy(arena.data() + 0x2000, quad.data(), sizeof(quad));
+    const uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+    std::memcpy(arena.data() + 0x2400, idx, sizeof(idx));
+
+    std::vector<uint32_t> pb;
+    auto push = [&](uint32_t w) { pb.push_back(w); };
+    auto emit_rt_clear_blue = [&](uint64_t rt_va) {
+        push(PbInc(0x0200u, 5u));
+        push(static_cast<uint32_t>(rt_va >> 32));
+        push(static_cast<uint32_t>(rt_va & 0xFFFFFFFFULL));
+        push(64u); push(64u); push(0xC7u);
+        push(PbInc(0x0360u, 4u));
+        push(FBits(0.0f)); push(FBits(0.0f)); push(FBits(1.0f)); push(FBits(1.0f));
+        push(PbImm(0x0674u, 0x3Cu));
+    };
+    auto emit_draw = [&]() {
+        push(PbInc(0x0700u, 4u));
+        push((1u << 12) | 32u);
+        push(static_cast<uint32_t>((G + 0x2000ULL) >> 32));
+        push(static_cast<uint32_t>((G + 0x2000ULL) & 0xFFFFFFFFULL));
+        push(0u);
+        push(PbInc(0x07C0u, 2u));
+        push(static_cast<uint32_t>((G + 0x2000ULL + sizeof(quad) - 1u) >> 32));
+        push(static_cast<uint32_t>((G + 0x2000ULL + sizeof(quad) - 1u) & 0xFFFFFFFFULL));
+        push(PbImm(0x0586u, 4u));
+        push(PbInc(0x05F2u, 7u));
+        push(static_cast<uint32_t>((G + 0x2400ULL) >> 32));
+        push(static_cast<uint32_t>((G + 0x2400ULL) & 0xFFFFFFFFULL));
+        push(0u); push(sizeof(idx)); push(1u); push(0u); push(6u);
+        push(PbImm(0x0585u, 0u));
+    };
+
+    /* Common shader + vertex format + negative-height viewport (swizzle_y=3) + cull=BACK, CCW */
+    push(PbInc(0x0582u, 2u));
+    push(static_cast<uint32_t>((G + 0x0000ULL) >> 32));
+    push(static_cast<uint32_t>((G + 0x0000ULL) & 0xFFFFFFFFULL));
+    push(PbInc(0x0810u, 2u)); push(0x11u); push(0x0000u);
+    push(PbInc(0x0850u, 2u)); push(0x51u); push(0x1000u);
+    push(PbInc(0x0458u, 2u));
+    push(PackAttr(0u, 0u, 0x01u, 7u));
+    push(PackAttr(0u, 16u, 0x01u, 7u));
+    push(PbInc(0x0280u, 7u));
+    push(FBits(32.0f)); push(FBits(32.0f)); push(FBits(0.5f));
+    push(FBits(32.0f)); push(FBits(32.0f)); push(FBits(0.5f));
+    push(3u << 4); /* swizzle_y = 3 -> vp.height = -64 when vso=1 */
+    push(PbImm(0x0646u, 1u)); /* cull_enable = true (front_face=CCW, cull_face=BACK from boot defaults) */
+
+    /* 1. Passthrough (0x0049=2) + 0x064B=0: leaves shadow_ram[0x064B]=1, sets vso=0 -> quad culled */
+    emit_rt_clear_blue(G + 0x10000ULL);
+    push(PbImm(0x0049u, 2u));
+    push(PbImm(0x064Bu, 0u));
+    emit_draw();
+
+    /* 2. Replay (0x0049=3) + dummy writes: restores vso=1, front_face=CCW, cull_face=BACK -> quad visible */
+    push(PbImm(0x0049u, 0u));
+    emit_rt_clear_blue(G + 0x20000ULL);
+    push(PbImm(0x0049u, 3u));
+    push(PbImm(0x064Bu, 0u));
+    push(PbImm(0x0647u, 0x0900u));
+    push(PbImm(0x0648u, 0x0404u));
+    push(PbImm(0x0049u, 0u)); /* verifies 0x0049 itself uses raw nonshadow_argument */
+    emit_draw();
+
+    /* 3. Track (0x0049=0) + 0x064B=0, then Replay (0x0049=3) + dummy 0x064B=1 -> replays 0 -> quad culled */
+    emit_rt_clear_blue(G + 0x30000ULL);
+    push(PbImm(0x064Bu, 0u));
+    push(PbImm(0x0049u, 3u));
+    push(PbImm(0x064Bu, 1u));
+    push(PbImm(0x0049u, 0u));
+    emit_draw();
+
+    std::memcpy(arena.data() + 0x6000, pb.data(), pb.size() * sizeof(uint32_t));
+    const uint64_t gpfifo[1] = {
+        MakeGpfifoEntry(G + 0x6000ULL, static_cast<uint32_t>(pb.size())),
+    };
+
+    EdenVkMaxwellGpu *gpu = edenvk_maxwell_gpu_create(&vctx, arena.data(), kArenaSize, nullptr);
+    if (!gpu) return 11;
+    edenvk_set_gmmu_resolver(gpu, TestGmmuResolve, &gmmu_maps);
+
+    int rc = 12;
+    if (edenvk_maxwell_gpu_submit_gpfifo(gpu, gpfifo, 1u) == 0 &&
+        edenvk_maxwell_gpu_present_buffer(gpu, G + 0x10000ULL, 64u, 64u, 64u, 1u) == 0 &&
+        edenvk_maxwell_gpu_present_buffer(gpu, G + 0x20000ULL, 64u, 64u, 64u, 1u) == 0 &&
+        edenvk_maxwell_gpu_present_buffer(gpu, G + 0x30000ULL, 64u, 64u, 64u, 1u) == 0) {
+        const size_t px_off = (32u * 64u + 32u) * 4u;
+        const uint8_t *p0 = arena.data() + 0x10000 + px_off;
+        const uint8_t *p1 = arena.data() + 0x20000 + px_off;
+        const uint8_t *p2 = arena.data() + 0x30000 + px_off;
+        auto diff = [](uint8_t a, uint8_t b) -> uint32_t {
+            return static_cast<uint32_t>(a > b ? (a - b) : (b - a));
+        };
+        const bool rt0_culled_blue = (p0[0] <= 3u && p0[1] <= 3u && diff(p0[2], 255u) <= 3u);
+        const bool rt1_visible_green = (p1[0] <= 3u && diff(p1[1], 255u) <= 3u && p1[2] <= 3u);
+        const bool rt2_replayed_zero_blue = (p2[0] <= 3u && p2[1] <= 3u && diff(p2[2], 255u) <= 3u);
+        if (rt0_culled_blue && rt1_visible_green && rt2_replayed_zero_blue) {
+            std::printf("SHADOW_RAM_CONTROL_VSO_OK p0=%u,%u,%u p1=%u,%u,%u p2=%u,%u,%u\n",
+                        p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2]);
+            rc = 0;
+        } else {
+            std::fprintf(stderr, "Mismatch p0=%u,%u,%u p1=%u,%u,%u p2=%u,%u,%u\n",
+                         p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2]);
+            rc = 13;
+        }
+    }
+
+    edenvk_maxwell_gpu_destroy(gpu);
+    edenvk_destroy_device(&vctx);
+    return rc;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cpp_path = tdp / "shadow_ram_vso_test.cpp"
+            cpp_path.write_text(harness, encoding="utf-8")
+
+            if sys.platform == "win32":
+                rsp_path = tdp / "objs.rsp"
+                rsp_path.write_text(
+                    "\n".join(Path(p).as_posix() for p in objs) + "\n",
+                    encoding="utf-8",
+                )
+                bin_path = tdp / "shadow_ram_vso_test.exe"
+                cmd = [
+                    str(zig_bin),
+                    "c++",
+                    "-target", "x86_64-windows-gnu",
+                    "-std=c++20",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-DFMT_HEADER_ONLY",
+                    "-DVK_NO_PROTOTYPES",
+                    "-DWIN32_LEAN_AND_MEAN",
+                    "-DNOMINMAX",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{GPU_DIR}",
+                    f"-isystem{RUNNER_DIR / 'third_party'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'vma'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'externals' / 'SPIRV-Headers' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'eden_common'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'fmt'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'boost'}",
+                    str(cpp_path),
+                    f"@{rsp_path.as_posix()}",
+                    "-luser32", "-lkernel32", "-lole32", "-lwinmm", "-luuid", "-lgdi32",
+                    "-o", str(bin_path),
+                ]
+            else:
+                bin_path = tdp / "shadow_ram_vso_test"
+                cmd = [
+                    cxx,
+                    "-std=c++20",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-pthread",
+                    "-DFMT_HEADER_ONLY",
+                    "-DVK_NO_PROTOTYPES",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{GPU_DIR}",
+                    f"-isystem{RUNNER_DIR / 'third_party'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'vma'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'sirit' / 'externals' / 'SPIRV-Headers' / 'include'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'eden_common'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'fmt'}",
+                    f"-isystem{RUNNER_DIR / 'third_party' / 'boost'}",
+                    str(cpp_path),
+                    *objs,
+                    "-ldl", "-lm",
+                    "-o", str(bin_path),
+                ]
+            subprocess.check_call(cmd)
+            out = subprocess.check_output([str(bin_path)], text=True)
+            self.assertIn("SHADOW_RAM_CONTROL_VSO_OK", out)
 
 
 if __name__ == "__main__":

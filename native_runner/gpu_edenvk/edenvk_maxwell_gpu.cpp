@@ -500,6 +500,8 @@ struct EdenVkMaxwellGpu {
     int32_t mme_active_macro = -1;
     std::vector<uint32_t> mme_pending_args;
     std::array<uint32_t, 0x1000> mme_shadow_regs{};
+    uint32_t shadow_ram_control = 0u; /* 0=Track, 1=TrackWithFilter, 2=Passthrough, 3=Replay */
+    std::array<uint32_t, 0x1000> shadow_ram{};
 
     /* Maxwell 3D latched state */
     std::array<RenderTargetDesc, kMaxMrtCount> rts{};
@@ -615,6 +617,10 @@ struct EdenVkMaxwellGpu {
         uint64_t mme_calls = 0;
         uint64_t mme_emitted_methods = 0;
         uint64_t maxwell3d_methods = 0;
+        uint64_t shadow_track_sets = 0;
+        uint64_t shadow_pass_sets = 0;
+        uint64_t shadow_replay_sets = 0;
+        uint64_t shadow_replayed_writes = 0;
         uint64_t dma_launches = 0;
         uint64_t fermi2d_blits = 0;
         uint64_t fermi2d_gpu_hits = 0;
@@ -812,7 +818,7 @@ void PrintGpuTraceSummary(const EdenVkMaxwellGpu *gpu, const char *reason) {
         "[GPU_TRACE] rp=%llu(draw=%llu,clr=%llu,err=%llu) skip(z=%llu,rt=%llu,i0=%llu,vs=%llu,"
         "ib=%llu/%llu/%llu,vb=%llu/%llu,pipe=%llu,tex=%llu,nop=%llu,ren=%llu) p=%llu/%llu "
         "rt0=%llu clr=%llu de=%llu di=%llu stg=%llu pres=%llu(va=%llu,act=%llu,sw=%llu,fb=%llu,nop=%llu) "
-        "blit=%llu/%llu sw_nz=%llu tex_hit=%llu tex_fb=%llu last(rt0=0x%llx %ux%u/0x%x vs=0x%llx fs=0x%llx p=0x%llx clr=%.2f,%.2f,%.2f,%.2f)\n",
+        "blit=%llu/%llu sw_nz=%llu tex_hit=%llu tex_fb=%llu last(rt0=0x%llx %ux%u/0x%x vs=0x%llx fs=0x%llx p=0x%llx clr=%.2f,%.2f,%.2f,%.2f) shd=(%llu/%llu/%llu)\n",
         static_cast<unsigned long long>(t.rp_calls),
         static_cast<unsigned long long>(t.rp_exec_draw),
         static_cast<unsigned long long>(t.rp_exec_clear_only),
@@ -858,7 +864,10 @@ void PrintGpuTraceSummary(const EdenVkMaxwellGpu *gpu, const char *reason) {
         static_cast<double>(t.last_clear_rgba[0]),
         static_cast<double>(t.last_clear_rgba[1]),
         static_cast<double>(t.last_clear_rgba[2]),
-        static_cast<double>(t.last_clear_rgba[3])
+        static_cast<double>(t.last_clear_rgba[3]),
+        static_cast<unsigned long long>(t.shadow_pass_sets),
+        static_cast<unsigned long long>(t.shadow_replay_sets),
+        static_cast<unsigned long long>(t.shadow_replayed_writes)
     );
 }
 
@@ -4354,7 +4363,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                             stderr,
                             "[GPU_TRACE] f1500_draw rt0=0x%llx fmt=0x%x dim=%ux%u mrt=%u "
                             "vs=0x%llx fs=0x%llx vp=(0,0,0x0) sc=(0,0,0x0) blend=%d cm0=0x%x "
-                            "vcnt=%u icnt=%u ren=0 clear_c=%d z_en=%d\n",
+                            "vcnt=%u icnt=%u ren=0 clear_c=%d z_en=%d vso=%d\n",
                             static_cast<unsigned long long>(gpu->rt_addr),
                             fmt0,
                             target_w,
@@ -4367,7 +4376,8 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                             gpu->vertex_count,
                             gpu->index_count,
                             gpu->clear_color_pending ? 1 : 0,
-                            gpu->depth_test_enable ? 1 : 0
+                            gpu->depth_test_enable ? 1 : 0,
+                            gpu->viewport_scale_offset_enabled ? 1 : 0
                         );
                     }
                 }
@@ -5103,7 +5113,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 "vp=(%.1f,%.1f,%.1fx%.1f,z=%.2f..%.2f) sc=(%d,%d,%ux%u) "
                 "win=(%u,%u) z01=%d ds=(%d,%d,0x%x) cull=(%d,0x%x,0x%x) "
                 "blend=(%d,pt=%d) cm0=0x%x vi=(%u,%u) desc=(u=%zu,s=%zu,t=%zu) "
-                "tex_cbuf=%u tic=(0x%llx,%u) h0=%s0x%x\n",
+                "tex_cbuf=%u tic=(0x%llx,%u) h0=%s0x%x vso=%d\n",
                 static_cast<unsigned long long>(gpu->trace.present_calls),
                 indexed ? 1 : 0,
                 static_cast<unsigned long long>(gpu->rt_addr),
@@ -5141,7 +5151,8 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 static_cast<unsigned long long>(gpu->tic_addr),
                 gpu->tic_limit,
                 has_first_tex_handle ? "" : "none/",
-                first_tex_handle
+                first_tex_handle,
+                gpu->viewport_scale_offset_enabled ? 1 : 0
             );
         }
         if (GpuTraceEnabled() && gpu->trace.present_calls == 1499ULL &&
@@ -5152,7 +5163,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 stderr,
                 "[GPU_TRACE] f1500_draw rt0=0x%llx fmt=0x%x dim=%ux%u mrt=%u "
                 "vs=0x%llx fs=0x%llx vp=(%.0f,%.0f,%.0fx%.0f) sc=(%d,%d,%ux%u) "
-                "blend=%d cm0=0x%x vcnt=%u icnt=%u ren=1 clear_c=%d z_en=%d\n",
+                "blend=%d cm0=0x%x vcnt=%u icnt=%u ren=1 clear_c=%d z_en=%d vso=%d\n",
                 static_cast<unsigned long long>(gpu->rt_addr),
                 fmt0,
                 target_w,
@@ -5173,7 +5184,8 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 gpu->vertex_count,
                 gpu->index_count,
                 gpu->clear_color_pending ? 1 : 0,
-                gpu->depth_test_enable ? 1 : 0
+                gpu->depth_test_enable ? 1 : 0,
+                gpu->viewport_scale_offset_enabled ? 1 : 0
             );
         }
     }
@@ -5547,9 +5559,66 @@ int ApplyUploadMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
     }
 }
 
+void InitMaxwellDefaultRegs(EdenVkMaxwellGpu *gpu) noexcept {
+    if (!gpu) {
+        return;
+    }
+    auto set_default = [gpu](uint32_t method, uint32_t value) noexcept {
+        if (method < gpu->shadow_ram.size()) {
+            gpu->shadow_ram[method] = value;
+        }
+        if (method < gpu->mme_shadow_regs.size()) {
+            gpu->mme_shadow_regs[method] = value;
+        }
+    };
+    set_default(0x0487u, 1u);      /* rt_control */
+    set_default(0x04C3u, 0x0207u); /* depth_func */
+    set_default(0x04C5u, 0x0207u); /* alpha_test_func */
+    set_default(0x054Eu, 1u);      /* zeta_enable */
+    set_default(0x0556u, 1u);      /* render_enable.mode */
+    set_default(0x056Eu, 1u);      /* framebuffer_srgb */
+    set_default(0x0647u, 0x0901u); /* front_face */
+    set_default(0x0648u, 0x0405u); /* cull_face */
+    set_default(0x064Bu, 1u);      /* viewport_scale_offset_enabled */
+    for (uint32_t i = 0u; i < kMaxMrtCount; i++) {
+        set_default(0x0680u + i, 0x1111u); /* color_mask[0..7] */
+    }
+}
+
 int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
     if (GpuTraceEnabled()) {
         gpu->trace.maxwell3d_methods++;
+    }
+    if (method == 0x0049u) {
+        gpu->shadow_ram_control = value & 3u;
+        gpu->mme_shadow_regs[0x0049u] = value;
+        if (GpuTraceEnabled()) {
+            switch (gpu->shadow_ram_control) {
+            case 0u:
+            case 1u:
+                gpu->trace.shadow_track_sets++;
+                break;
+            case 2u:
+                gpu->trace.shadow_pass_sets++;
+                break;
+            case 3u:
+                gpu->trace.shadow_replay_sets++;
+                break;
+            default:
+                break;
+            }
+        }
+        return 0;
+    }
+    if (method < gpu->shadow_ram.size()) {
+        if (gpu->shadow_ram_control == 0u || gpu->shadow_ram_control == 1u) {
+            gpu->shadow_ram[method] = value;
+        } else if (gpu->shadow_ram_control == 3u) {
+            value = gpu->shadow_ram[method];
+            if (GpuTraceEnabled()) {
+                gpu->trace.shadow_replayed_writes++;
+            }
+        }
     }
     if (method < gpu->mme_shadow_regs.size()) {
         gpu->mme_shadow_regs[method] = value;
@@ -7505,6 +7574,7 @@ extern "C" EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(
     if (!gpu) {
         return nullptr;
     }
+    InitMaxwellDefaultRegs(gpu);
     gpu->vk_ctx = vk_ctx;
     gpu->guest_base = guest_base;
     gpu->guest_arena_size = guest_arena_size;
