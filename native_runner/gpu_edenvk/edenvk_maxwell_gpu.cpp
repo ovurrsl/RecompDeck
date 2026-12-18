@@ -545,12 +545,44 @@ struct EdenVkMaxwellGpu {
     EdenVkGmmuResolveFn gmmu_fn = nullptr;
     void *gmmu_user_data = nullptr;
 
+    static constexpr uint32_t kBatchRingSize = 4u;
+    struct BatchRingSlot {
+        VkCommandPool draw_cmd_pool = VK_NULL_HANDLE;
+        VkCommandBuffer draw_cmd_buf = VK_NULL_HANDLE;
+        VkDescriptorPool batch_desc_pool = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        bool in_flight = false;
+
+        VkBuffer ssbo_buf = VK_NULL_HANDLE;
+        VmaAllocation ssbo_alloc = VK_NULL_HANDLE;
+        VmaAllocationInfo ssbo_info{};
+        VkDeviceSize ssbo_cap = 0;
+        VkBufferView fallback_texbuf_view = VK_NULL_HANDLE;
+
+        VkBuffer vb_buf = VK_NULL_HANDLE;
+        VmaAllocation vb_alloc = VK_NULL_HANDLE;
+        VmaAllocationInfo vb_info{};
+        VkDeviceSize vb_cap = 0;
+
+        VkBuffer ib_buf = VK_NULL_HANDLE;
+        VmaAllocation ib_alloc = VK_NULL_HANDLE;
+        VmaAllocationInfo ib_info{};
+        VkDeviceSize ib_cap = 0;
+
+        VkBuffer ubo_buf = VK_NULL_HANDLE;
+        VmaAllocation ubo_alloc = VK_NULL_HANDLE;
+        VmaAllocationInfo ubo_info{};
+        VkDeviceSize ubo_cap = 0;
+    };
+
     VmaAllocator allocator = VK_NULL_HANDLE;
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
     VkCommandPool draw_cmd_pool = VK_NULL_HANDLE;
     VkCommandBuffer draw_cmd_buf = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    std::array<BatchRingSlot, kBatchRingSize> batch_ring{};
+    uint32_t batch_ring_idx = 0u;
     std::unordered_map<uint64_t, std::array<VkRenderPass, 4>> rp_cache;
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     std::vector<VkDescriptorPool> extra_desc_pools;
@@ -2456,6 +2488,7 @@ void DestroyRenderTarget(EdenVkMaxwellGpu *gpu) {
 
 bool FlushPendingDraws(EdenVkMaxwellGpu *gpu);
 bool EnsureBatchCmdOpen(EdenVkMaxwellGpu *gpu);
+void MarkAllBatchSlotsIdle(EdenVkMaxwellGpu *gpu);
 
 bool EnsureStagingBuffer(EdenVkMaxwellGpu *gpu, VkDeviceSize need_bytes) {
     if (!gpu || !gpu->allocator || need_bytes == 0) {
@@ -2467,6 +2500,7 @@ bool EnsureStagingBuffer(EdenVkMaxwellGpu *gpu, VkDeviceSize need_bytes) {
     if (gpu->staging_buf) {
         (void)FlushPendingDraws(gpu);
         vkDeviceWaitIdle(static_cast<VkDevice>(gpu->vk_ctx->device));
+        MarkAllBatchSlotsIdle(gpu);
         vmaDestroyBuffer(gpu->allocator, gpu->staging_buf, gpu->staging_alloc);
         gpu->staging_buf = VK_NULL_HANDLE;
         gpu->staging_alloc = VK_NULL_HANDLE;
@@ -2509,6 +2543,118 @@ void EraseBatchWrittenAddr(EdenVkMaxwellGpu *gpu, uint64_t addr) {
         gpu->batch_written_rt_addrs.end());
 }
 
+void SaveBatchSlot(EdenVkMaxwellGpu *gpu, uint32_t idx) {
+    if (!gpu || idx >= EdenVkMaxwellGpu::kBatchRingSize) {
+        return;
+    }
+    auto &slot = gpu->batch_ring[idx];
+    slot.draw_cmd_pool = gpu->draw_cmd_pool;
+    slot.draw_cmd_buf = gpu->draw_cmd_buf;
+    slot.batch_desc_pool = gpu->batch_desc_pool;
+    slot.ssbo_buf = gpu->ssbo_buf;
+    slot.ssbo_alloc = gpu->ssbo_alloc;
+    slot.ssbo_info = gpu->ssbo_info;
+    slot.ssbo_cap = gpu->ssbo_cap;
+    slot.fallback_texbuf_view = gpu->fallback_texbuf_view;
+    slot.vb_buf = gpu->vb_buf;
+    slot.vb_alloc = gpu->vb_alloc;
+    slot.vb_info = gpu->vb_info;
+    slot.vb_cap = gpu->vb_cap;
+    slot.ib_buf = gpu->ib_buf;
+    slot.ib_alloc = gpu->ib_alloc;
+    slot.ib_info = gpu->ib_info;
+    slot.ib_cap = gpu->ib_cap;
+    slot.ubo_buf = gpu->ubo_buf;
+    slot.ubo_alloc = gpu->ubo_alloc;
+    slot.ubo_info = gpu->ubo_info;
+    slot.ubo_cap = gpu->ubo_cap;
+}
+
+void LoadBatchSlot(EdenVkMaxwellGpu *gpu, uint32_t idx) {
+    if (!gpu || idx >= EdenVkMaxwellGpu::kBatchRingSize) {
+        return;
+    }
+    const auto &slot = gpu->batch_ring[idx];
+    gpu->draw_cmd_pool = slot.draw_cmd_pool;
+    gpu->draw_cmd_buf = slot.draw_cmd_buf;
+    gpu->batch_desc_pool = slot.batch_desc_pool;
+    gpu->ssbo_buf = slot.ssbo_buf;
+    gpu->ssbo_alloc = slot.ssbo_alloc;
+    gpu->ssbo_info = slot.ssbo_info;
+    gpu->ssbo_cap = slot.ssbo_cap;
+    gpu->fallback_texbuf_view = slot.fallback_texbuf_view;
+    gpu->vb_buf = slot.vb_buf;
+    gpu->vb_alloc = slot.vb_alloc;
+    gpu->vb_info = slot.vb_info;
+    gpu->vb_cap = slot.vb_cap;
+    gpu->ib_buf = slot.ib_buf;
+    gpu->ib_alloc = slot.ib_alloc;
+    gpu->ib_info = slot.ib_info;
+    gpu->ib_cap = slot.ib_cap;
+    gpu->ubo_buf = slot.ubo_buf;
+    gpu->ubo_alloc = slot.ubo_alloc;
+    gpu->ubo_info = slot.ubo_info;
+    gpu->ubo_cap = slot.ubo_cap;
+}
+
+void ClearActiveBatchSlotAliases(EdenVkMaxwellGpu *gpu) {
+    if (!gpu) {
+        return;
+    }
+    gpu->draw_cmd_pool = VK_NULL_HANDLE;
+    gpu->draw_cmd_buf = VK_NULL_HANDLE;
+    gpu->batch_desc_pool = VK_NULL_HANDLE;
+    gpu->ssbo_buf = VK_NULL_HANDLE;
+    gpu->ssbo_alloc = VK_NULL_HANDLE;
+    gpu->ssbo_info = {};
+    gpu->ssbo_cap = 0;
+    gpu->fallback_texbuf_view = VK_NULL_HANDLE;
+    gpu->vb_buf = VK_NULL_HANDLE;
+    gpu->vb_alloc = VK_NULL_HANDLE;
+    gpu->vb_info = {};
+    gpu->vb_cap = 0;
+    gpu->ib_buf = VK_NULL_HANDLE;
+    gpu->ib_alloc = VK_NULL_HANDLE;
+    gpu->ib_info = {};
+    gpu->ib_cap = 0;
+    gpu->ubo_buf = VK_NULL_HANDLE;
+    gpu->ubo_alloc = VK_NULL_HANDLE;
+    gpu->ubo_info = {};
+    gpu->ubo_cap = 0;
+}
+
+void MarkAllBatchSlotsIdle(EdenVkMaxwellGpu *gpu) {
+    if (!gpu) {
+        return;
+    }
+    for (auto &slot : gpu->batch_ring) {
+        slot.in_flight = false;
+    }
+}
+
+bool WaitForBatchSlot(EdenVkMaxwellGpu *gpu, uint32_t idx) {
+    if (!gpu || !gpu->vk_ctx || !gpu->vk_ctx->device || idx >= EdenVkMaxwellGpu::kBatchRingSize) {
+        return false;
+    }
+    auto &slot = gpu->batch_ring[idx];
+    if (!slot.in_flight || !slot.fence) {
+        return true;
+    }
+    VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
+    const VkResult res = vkWaitForFences(dev, 1u, &slot.fence, VK_TRUE, UINT64_MAX);
+    slot.in_flight = false;
+    return res == VK_SUCCESS;
+}
+
+void WaitForAllBatchSlots(EdenVkMaxwellGpu *gpu) {
+    if (!gpu) {
+        return;
+    }
+    for (uint32_t i = 0u; i < EdenVkMaxwellGpu::kBatchRingSize; i++) {
+        (void)WaitForBatchSlot(gpu, i);
+    }
+}
+
 bool EnsureBatchCmdOpen(EdenVkMaxwellGpu *gpu) {
     if (!gpu || !gpu->vk_ctx || !gpu->vk_ctx->device || !gpu->draw_cmd_pool || !gpu->draw_cmd_buf) {
         return false;
@@ -2516,8 +2662,13 @@ bool EnsureBatchCmdOpen(EdenVkMaxwellGpu *gpu) {
     if (gpu->batch_open) {
         return true;
     }
+    if (!WaitForBatchSlot(gpu, gpu->batch_ring_idx)) {
+        return false;
+    }
     VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
-    if (vkResetFences(dev, 1u, &gpu->fence) != VK_SUCCESS ||
+    VkFence slot_fence = gpu->batch_ring[gpu->batch_ring_idx].fence;
+    if (!slot_fence ||
+        vkResetFences(dev, 1u, &slot_fence) != VK_SUCCESS ||
         vkResetCommandPool(dev, gpu->draw_cmd_pool, 0u) != VK_SUCCESS) {
         return false;
     }
@@ -3716,6 +3867,7 @@ CachedDepthTarget *EnsureSharedDepthTarget(
     VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
     if (gpu->depth_cache.size() >= 128u) {
         vkDeviceWaitIdle(dev);
+        MarkAllBatchSlotsIdle(gpu);
         DestroyAllCachedRenderTargets(gpu);
     }
 
@@ -3890,6 +4042,7 @@ CachedColorTarget *EnsureSharedColorTarget(
         }
         if (victim != gpu->color_cache.end()) {
             vkDeviceWaitIdle(dev);
+            MarkAllBatchSlotsIdle(gpu);
             const ColorCacheKey victim_key = victim->first;
             for (auto rt_it = gpu->rt_cache.begin(); rt_it != gpu->rt_cache.end();) {
                 bool uses_victim = false;
@@ -4153,6 +4306,7 @@ bool EnsureRenderTarget(
             return false;
         }
         vkDeviceWaitIdle(static_cast<VkDevice>(gpu->vk_ctx->device));
+        MarkAllBatchSlotsIdle(gpu);
         EraseRtCacheAlias(gpu, key);
         DestroyCachedRenderTarget(static_cast<VkDevice>(gpu->vk_ctx->device), gpu->allocator, existing->second);
         gpu->rt_cache.erase(existing);
@@ -4188,6 +4342,7 @@ bool EnsureRenderTarget(
         }
         if (victim != gpu->rt_cache.end()) {
             vkDeviceWaitIdle(dev);
+            MarkAllBatchSlotsIdle(gpu);
             const RtCacheKey victim_key = victim->first;
             const bool victim_depth_only = IsDepthOnlyCachedRt(victim->second);
             EraseRtCacheAlias(gpu, victim_key);
@@ -4392,6 +4547,7 @@ bool EnsureHostVisibleBuffer(
     if (buf && gpu->allocator) {
         (void)FlushPendingDraws(gpu);
         vkDeviceWaitIdle(static_cast<VkDevice>(gpu->vk_ctx->device));
+        MarkAllBatchSlotsIdle(gpu);
         if (is_ssbo_buf && gpu->fallback_texbuf_view && gpu->vk_ctx && gpu->vk_ctx->device) {
             vkDestroyBufferView(static_cast<VkDevice>(gpu->vk_ctx->device), gpu->fallback_texbuf_view, nullptr);
             gpu->fallback_texbuf_view = VK_NULL_HANDLE;
@@ -7106,12 +7262,24 @@ bool FlushPendingDraws(EdenVkMaxwellGpu *gpu) {
         if (perf_3d) {
             tp_sub_start = std::chrono::steady_clock::now();
         }
+        const uint32_t cur_idx = gpu->batch_ring_idx;
+        auto &cur_slot = gpu->batch_ring[cur_idx];
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1u;
         si.pCommandBuffers = &gpu->draw_cmd_buf;
-        sub_ok = (vkQueueSubmit(queue, 1u, &si, gpu->fence) == VK_SUCCESS) &&
-                 (vkWaitForFences(dev, 1u, &gpu->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+        sub_ok = (cur_slot.fence != VK_NULL_HANDLE) &&
+                 (vkQueueSubmit(queue, 1u, &si, cur_slot.fence) == VK_SUCCESS);
+        if (sub_ok) {
+            cur_slot.in_flight = true;
+            SaveBatchSlot(gpu, cur_idx);
+            const uint32_t next_idx = (cur_idx + 1u) % EdenVkMaxwellGpu::kBatchRingSize;
+            gpu->batch_ring_idx = next_idx;
+            LoadBatchSlot(gpu, next_idx);
+            if (!WaitForBatchSlot(gpu, next_idx)) {
+                sub_ok = false;
+            }
+        }
         if (perf_3d) {
             gpu->trace.frame_flushes++;
             const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -8037,6 +8205,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
             if (!FlushPendingDraws(gpu)) {
                 return -1;
             }
+            ds_ai.descriptorPool = gpu->batch_desc_pool;
             ds_res = vkAllocateDescriptorSets(dev, &ds_ai, &draw_ds);
         }
         if (ds_res != VK_SUCCESS || draw_ds == VK_NULL_HANDLE) {
@@ -8833,6 +9002,7 @@ int ReadbackRenderTargetToGuest(EdenVkMaxwellGpu *gpu) {
          IsDepthOnlyCachedRt(active_rt_it->second))) {
         return 0;
     }
+    WaitForAllBatchSlots(gpu);
     if (active_rt_it != gpu->rt_cache.end() &&
         GetRtAttachmentLayout(gpu, active_rt_it->second, 0u) != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
         if (!TransitionRtLayout(gpu, active_rt_it->second,
@@ -9067,6 +9237,7 @@ bool CopyImageToStagingAndWait(
     if (!FlushPendingDraws(gpu) || !EnsureStagingBuffer(gpu, need_bytes)) {
         return false;
     }
+    WaitForAllBatchSlots(gpu);
     VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
     VkQueue queue = static_cast<VkQueue>(gpu->vk_ctx->graphics_queue);
     if (vkResetFences(dev, 1u, &gpu->fence) != VK_SUCCESS ||
@@ -11335,6 +11506,7 @@ void ExecuteFermi2DBlit(EdenVkMaxwellGpu *gpu) {
     /* If src is a live GPU RT, read back its pixels into guest RAM before guest-side CopyRect */
     if (src_rt && src_rt->initialized &&
         EnsureStagingBuffer(gpu, static_cast<VkDeviceSize>(src_rt->key.width) * src_rt->key.height * 4ULL)) {
+        WaitForAllBatchSlots(gpu);
         VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
         VkQueue queue = static_cast<VkQueue>(gpu->vk_ctx->graphics_queue);
         if (TransitionRtLayout(gpu, *src_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -11854,6 +12026,7 @@ void ExecuteComputeDispatch(EdenVkMaxwellGpu *gpu) {
         return;
     }
     (void)FlushPendingDraws(gpu);
+    WaitForAllBatchSlots(gpu);
     if (!gpu->vk_ctx || !gpu->vk_ctx->device || !gpu->vk_ctx->graphics_queue ||
         !gpu->allocator || gpu->compute_qmd_addr == 0ULL) {
         return;
@@ -13081,63 +13254,108 @@ extern "C" EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(
         {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 4096u},
         {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 4096u},
     }};
-    VkDescriptorPoolCreateInfo bdp_ci{};
-    bdp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    bdp_ci.flags = 0u;
-    bdp_ci.maxSets = 4096u;
-    bdp_ci.poolSizeCount = static_cast<uint32_t>(batch_pool_sizes.size());
-    bdp_ci.pPoolSizes = batch_pool_sizes.data();
-    if (vkCreateDescriptorPool(device, &bdp_ci, nullptr, &gpu->batch_desc_pool) != VK_SUCCESS) {
-        edenvk_maxwell_gpu_destroy(gpu);
-        return nullptr;
-    }
-
     constexpr VkDeviceSize kInitUboBytes = 32ULL * 1024ULL * 1024ULL;
     constexpr VkDeviceSize kInitSsboBytes = 8ULL * 1024ULL * 1024ULL;
     constexpr VkDeviceSize kInitVbBytes = 32ULL * 1024ULL * 1024ULL;
     constexpr VkDeviceSize kInitIbBytes = 4ULL * 1024ULL * 1024ULL;
 
-    if (!EnsureHostVisibleBuffer(gpu, gpu->ubo_buf, gpu->ubo_alloc, gpu->ubo_info, gpu->ubo_cap,
-                                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, kInitUboBytes)) {
-        edenvk_maxwell_gpu_destroy(gpu);
-        return nullptr;
+    for (uint32_t s = 0u; s < EdenVkMaxwellGpu::kBatchRingSize; s++) {
+        gpu->batch_ring_idx = s;
+        ClearActiveBatchSlotAliases(gpu);
+
+        VkDescriptorPoolCreateInfo bdp_ci{};
+        bdp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        bdp_ci.flags = 0u;
+        bdp_ci.maxSets = 4096u;
+        bdp_ci.poolSizeCount = static_cast<uint32_t>(batch_pool_sizes.size());
+        bdp_ci.pPoolSizes = batch_pool_sizes.data();
+        if (vkCreateDescriptorPool(device, &bdp_ci, nullptr, &gpu->batch_desc_pool) != VK_SUCCESS) {
+            SaveBatchSlot(gpu, s);
+            edenvk_maxwell_gpu_destroy(gpu);
+            return nullptr;
+        }
+
+        if (!EnsureHostVisibleBuffer(gpu, gpu->ubo_buf, gpu->ubo_alloc, gpu->ubo_info, gpu->ubo_cap,
+                                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, kInitUboBytes)) {
+            SaveBatchSlot(gpu, s);
+            edenvk_maxwell_gpu_destroy(gpu);
+            return nullptr;
+        }
+
+        if (!EnsureHostVisibleBuffer(gpu, gpu->ssbo_buf, gpu->ssbo_alloc, gpu->ssbo_info, gpu->ssbo_cap,
+                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                         VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+                                         VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
+                                     kInitSsboBytes)) {
+            SaveBatchSlot(gpu, s);
+            edenvk_maxwell_gpu_destroy(gpu);
+            return nullptr;
+        }
+
+        if (!EnsureHostVisibleBuffer(gpu, gpu->vb_buf, gpu->vb_alloc, gpu->vb_info, gpu->vb_cap,
+                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, kInitVbBytes)) {
+            SaveBatchSlot(gpu, s);
+            edenvk_maxwell_gpu_destroy(gpu);
+            return nullptr;
+        }
+
+        if (!EnsureHostVisibleBuffer(gpu, gpu->ib_buf, gpu->ib_alloc, gpu->ib_info, gpu->ib_cap,
+                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT, kInitIbBytes)) {
+            SaveBatchSlot(gpu, s);
+            edenvk_maxwell_gpu_destroy(gpu);
+            return nullptr;
+        }
+
+        VkBufferViewCreateInfo bv_ci{};
+        bv_ci.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO;
+        bv_ci.buffer = gpu->ssbo_buf;
+        bv_ci.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        bv_ci.offset = 0;
+        bv_ci.range = kSsboSlotSize;
+        if (vkCreateBufferView(device, &bv_ci, nullptr, &gpu->fallback_texbuf_view) != VK_SUCCESS) {
+            SaveBatchSlot(gpu, s);
+            edenvk_maxwell_gpu_destroy(gpu);
+            return nullptr;
+        }
+
+        VkCommandPoolCreateInfo dcp_ci{};
+        dcp_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        dcp_ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        dcp_ci.queueFamilyIndex = vk_ctx->graphics_queue_family;
+        if (vkCreateCommandPool(device, &dcp_ci, nullptr, &gpu->draw_cmd_pool) != VK_SUCCESS) {
+            SaveBatchSlot(gpu, s);
+            edenvk_maxwell_gpu_destroy(gpu);
+            return nullptr;
+        }
+
+        VkCommandBufferAllocateInfo dcb_ai{};
+        dcb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        dcb_ai.commandPool = gpu->draw_cmd_pool;
+        dcb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        dcb_ai.commandBufferCount = 1u;
+        if (vkAllocateCommandBuffers(device, &dcb_ai, &gpu->draw_cmd_buf) != VK_SUCCESS) {
+            SaveBatchSlot(gpu, s);
+            edenvk_maxwell_gpu_destroy(gpu);
+            return nullptr;
+        }
+
+        VkFenceCreateInfo sf_ci{};
+        sf_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        if (vkCreateFence(device, &sf_ci, nullptr, &gpu->batch_ring[s].fence) != VK_SUCCESS) {
+            SaveBatchSlot(gpu, s);
+            edenvk_maxwell_gpu_destroy(gpu);
+            return nullptr;
+        }
+        gpu->batch_ring[s].in_flight = false;
+        SaveBatchSlot(gpu, s);
     }
+
+    gpu->batch_ring_idx = 0u;
+    LoadBatchSlot(gpu, 0u);
     gpu->ubo_cursor = kUboSlotSize;
-
-    if (!EnsureHostVisibleBuffer(gpu, gpu->ssbo_buf, gpu->ssbo_alloc, gpu->ssbo_info, gpu->ssbo_cap,
-                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                     VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
-                                     VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
-                                 kInitSsboBytes)) {
-        edenvk_maxwell_gpu_destroy(gpu);
-        return nullptr;
-    }
     gpu->ssbo_cursor = kSsboSlotSize;
-
-    if (!EnsureHostVisibleBuffer(gpu, gpu->vb_buf, gpu->vb_alloc, gpu->vb_info, gpu->vb_cap,
-                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, kInitVbBytes)) {
-        edenvk_maxwell_gpu_destroy(gpu);
-        return nullptr;
-    }
     gpu->vb_cursor = 0u;
-
-    if (!EnsureHostVisibleBuffer(gpu, gpu->ib_buf, gpu->ib_alloc, gpu->ib_info, gpu->ib_cap,
-                                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT, kInitIbBytes)) {
-        edenvk_maxwell_gpu_destroy(gpu);
-        return nullptr;
-    }
     gpu->ib_cursor = 0u;
-
-    VkBufferViewCreateInfo bv_ci{};
-    bv_ci.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO;
-    bv_ci.buffer = gpu->ssbo_buf;
-    bv_ci.format = VK_FORMAT_R32G32B32A32_SFLOAT;
-    bv_ci.offset = 0;
-    bv_ci.range = kSsboSlotSize;
-    if (vkCreateBufferView(device, &bv_ci, nullptr, &gpu->fallback_texbuf_view) != VK_SUCCESS) {
-        edenvk_maxwell_gpu_destroy(gpu);
-        return nullptr;
-    }
 
     VkImageCreateInfo fici{};
     fici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -13188,25 +13406,6 @@ extern "C" EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(
         return nullptr;
     }
 
-    VkCommandPoolCreateInfo dcp_ci{};
-    dcp_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    dcp_ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    dcp_ci.queueFamilyIndex = vk_ctx->graphics_queue_family;
-    if (vkCreateCommandPool(device, &dcp_ci, nullptr, &gpu->draw_cmd_pool) != VK_SUCCESS) {
-        edenvk_maxwell_gpu_destroy(gpu);
-        return nullptr;
-    }
-
-    VkCommandBufferAllocateInfo dcb_ai{};
-    dcb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    dcb_ai.commandPool = gpu->draw_cmd_pool;
-    dcb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    dcb_ai.commandBufferCount = 1u;
-    if (vkAllocateCommandBuffers(device, &dcb_ai, &gpu->draw_cmd_buf) != VK_SUCCESS) {
-        edenvk_maxwell_gpu_destroy(gpu);
-        return nullptr;
-    }
-
     VkFenceCreateInfo f_ci{};
     f_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     if (vkCreateFence(device, &f_ci, nullptr, &gpu->fence) != VK_SUCCESS) {
@@ -13228,9 +13427,13 @@ extern "C" void edenvk_maxwell_gpu_destroy(EdenVkMaxwellGpu *gpu) {
         VkDevice dev = static_cast<VkDevice>(gpu->vk_ctx->device);
         volkLoadDevice(dev);
         (void)FlushPendingDraws(gpu);
+        WaitForAllBatchSlots(gpu);
         if (vkDeviceWaitIdle) {
             (void)vkDeviceWaitIdle(dev);
         }
+        MarkAllBatchSlotsIdle(gpu);
+        SaveBatchSlot(gpu, gpu->batch_ring_idx);
+        ClearActiveBatchSlotAliases(gpu);
         for (auto &[_, cached] : gpu->pipeline_cache) {
             if (cached.pipeline) vkDestroyPipeline(dev, cached.pipeline, nullptr);
             if (cached.desc_set && cached.desc_pool) vkFreeDescriptorSets(dev, cached.desc_pool, 1u, &cached.desc_set);
@@ -13252,7 +13455,17 @@ extern "C" void edenvk_maxwell_gpu_destroy(EdenVkMaxwellGpu *gpu) {
         }
         gpu->texture_cache.clear();
         DestroyCachedTexture(dev, gpu->allocator, gpu->fallback_white_tex);
-        if (gpu->batch_desc_pool) vkDestroyDescriptorPool(dev, gpu->batch_desc_pool, nullptr);
+        for (auto &slot : gpu->batch_ring) {
+            if (slot.batch_desc_pool) vkDestroyDescriptorPool(dev, slot.batch_desc_pool, nullptr);
+            if (slot.fallback_texbuf_view) vkDestroyBufferView(dev, slot.fallback_texbuf_view, nullptr);
+            if (slot.ssbo_buf && gpu->allocator) vmaDestroyBuffer(gpu->allocator, slot.ssbo_buf, slot.ssbo_alloc);
+            if (slot.vb_buf && gpu->allocator) vmaDestroyBuffer(gpu->allocator, slot.vb_buf, slot.vb_alloc);
+            if (slot.ib_buf && gpu->allocator) vmaDestroyBuffer(gpu->allocator, slot.ib_buf, slot.ib_alloc);
+            if (slot.ubo_buf && gpu->allocator) vmaDestroyBuffer(gpu->allocator, slot.ubo_buf, slot.ubo_alloc);
+            if (slot.fence) vkDestroyFence(dev, slot.fence, nullptr);
+            if (slot.draw_cmd_pool) vkDestroyCommandPool(dev, slot.draw_cmd_pool, nullptr);
+            slot = {};
+        }
         if (gpu->desc_pool) vkDestroyDescriptorPool(dev, gpu->desc_pool, nullptr);
         for (VkDescriptorPool p : gpu->extra_desc_pools) {
             if (p) vkDestroyDescriptorPool(dev, p, nullptr);
@@ -13266,13 +13479,7 @@ extern "C" void edenvk_maxwell_gpu_destroy(EdenVkMaxwellGpu *gpu) {
         if (gpu->fallback_storage_image && gpu->allocator) {
             vmaDestroyImage(gpu->allocator, gpu->fallback_storage_image, gpu->fallback_storage_alloc);
         }
-        if (gpu->fallback_texbuf_view) vkDestroyBufferView(dev, gpu->fallback_texbuf_view, nullptr);
-        if (gpu->ssbo_buf && gpu->allocator) vmaDestroyBuffer(gpu->allocator, gpu->ssbo_buf, gpu->ssbo_alloc);
-        if (gpu->vb_buf && gpu->allocator) vmaDestroyBuffer(gpu->allocator, gpu->vb_buf, gpu->vb_alloc);
-        if (gpu->ib_buf && gpu->allocator) vmaDestroyBuffer(gpu->allocator, gpu->ib_buf, gpu->ib_alloc);
-        if (gpu->ubo_buf && gpu->allocator) vmaDestroyBuffer(gpu->allocator, gpu->ubo_buf, gpu->ubo_alloc);
         if (gpu->fence) vkDestroyFence(dev, gpu->fence, nullptr);
-        if (gpu->draw_cmd_pool) vkDestroyCommandPool(dev, gpu->draw_cmd_pool, nullptr);
         if (gpu->cmd_pool) vkDestroyCommandPool(dev, gpu->cmd_pool, nullptr);
         for (auto &[_, rps] : gpu->rp_cache) {
             for (VkRenderPass rp : rps) {
