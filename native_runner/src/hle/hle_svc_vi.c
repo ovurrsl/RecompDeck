@@ -265,6 +265,16 @@ static void vi_parse_nv_graphic_buffer(HleViSlot *s) {
     }
 }
 
+static uint32_t vi_count_prealloc_locked(void) {
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0u; i < HLE_VI_SLOTS; i++) {
+        if (g_vi_slots[i].prealloc_valid) {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
 static void vi_handle_binder_transact(HleCmifCtx *ctx) {
     uint32_t code = 0u;
     if (ctx->off + 28u <= ctx->tls_len) {
@@ -328,15 +338,19 @@ static void vi_handle_binder_transact(HleCmifCtx *ctx) {
         uint32_t slot = 0u;
         int found = 0;
         pthread_mutex_lock(&g_vi_mtx);
+        /* Once any slot is preallocated, restrict dequeue to preallocated slots. */
+        uint32_t prealloc_cnt = vi_count_prealloc_locked();
         uint32_t cnt = (g_vi_buffer_count > 0u && g_vi_buffer_count <= HLE_VI_SLOTS) ? g_vi_buffer_count : 3u;
-        uint32_t start = g_vi_dequeue_idx % cnt;
-        for (uint32_t step = 0u; step < cnt; step++) {
-            uint32_t cand = (start + step) % cnt;
-            if (g_vi_slots[cand].state == VI_SLOT_FREE) {
+        uint32_t limit = (prealloc_cnt > 0u) ? HLE_VI_SLOTS : cnt;
+        uint32_t start = g_vi_dequeue_idx % limit;
+        for (uint32_t step = 0u; step < limit; step++) {
+            uint32_t cand = (start + step) % limit;
+            if ((prealloc_cnt == 0u || g_vi_slots[cand].prealloc_valid) &&
+                g_vi_slots[cand].state == VI_SLOT_FREE) {
                 slot = cand;
                 g_vi_slots[cand].state = VI_SLOT_DEQUEUED;
                 g_vi_slots[cand].used = 1;
-                g_vi_dequeue_idx = (cand + 1u) % cnt;
+                g_vi_dequeue_idx = (cand + 1u) % limit;
                 found = 1;
                 break;
             }
@@ -387,7 +401,7 @@ static void vi_handle_binder_transact(HleCmifCtx *ctx) {
 
         pthread_mutex_lock(&g_vi_mtx);
         uint32_t cnt = (g_vi_buffer_count > 0u && g_vi_buffer_count <= HLE_VI_SLOTS) ? g_vi_buffer_count : 3u;
-        if (slot < cnt && slot < HLE_VI_SLOTS) {
+        if (slot < HLE_VI_SLOTS && (g_vi_slots[slot].prealloc_valid || slot < cnt)) {
             valid_slot = 1;
             HleViSlot *s = &g_vi_slots[slot];
             s->state = VI_SLOT_QUEUED;
@@ -459,10 +473,24 @@ static void vi_handle_binder_transact(HleCmifCtx *ctx) {
         uint32_t what = vi_pin_u32(&pin);
         uint32_t val = 0u;
         pthread_mutex_lock(&g_vi_mtx);
-        uint32_t buf_cnt = g_vi_buffer_count;
-        uint32_t qw = g_vi_last_frame.width ? g_vi_last_frame.width : 1280u;
-        uint32_t qh = g_vi_last_frame.height ? g_vi_last_frame.height : 720u;
-        uint32_t qfmt = g_vi_last_frame.format ? g_vi_last_frame.format : 1u;
+        uint32_t prealloc_cnt = vi_count_prealloc_locked();
+        uint32_t buf_cnt = (prealloc_cnt > 0u) ? prealloc_cnt : g_vi_buffer_count;
+        uint32_t qw = g_vi_last_frame.width;
+        uint32_t qh = g_vi_last_frame.height;
+        uint32_t qfmt = g_vi_last_frame.format;
+        if (qw == 0u) {
+            for (uint32_t i = 0u; i < HLE_VI_SLOTS; i++) {
+                if (g_vi_slots[i].prealloc_valid) {
+                    if (g_vi_slots[i].width != 0u) qw = g_vi_slots[i].width;
+                    if (g_vi_slots[i].height != 0u) qh = g_vi_slots[i].height;
+                    if (g_vi_slots[i].format != 0u) qfmt = g_vi_slots[i].format;
+                    break;
+                }
+            }
+        }
+        if (qw == 0u) qw = 1280u;
+        if (qh == 0u) qh = 720u;
+        if (qfmt == 0u) qfmt = 1u;
         pthread_mutex_unlock(&g_vi_mtx);
         switch (what) {
         case 0u:
@@ -492,6 +520,8 @@ static void vi_handle_binder_transact(HleCmifCtx *ctx) {
         pthread_mutex_lock(&g_vi_mtx);
         for (uint32_t i = 0u; i < HLE_VI_SLOTS; i++) {
             g_vi_slots[i].state = VI_SLOT_FREE;
+            g_vi_slots[i].prealloc_valid = 0;
+            g_vi_slots[i].prealloc_len = 0;
         }
         g_vi_dequeue_idx = 0u;
         pthread_mutex_unlock(&g_vi_mtx);
@@ -518,6 +548,12 @@ static void vi_handle_binder_transact(HleCmifCtx *ctx) {
             vi_parse_nv_graphic_buffer(&g_vi_slots[slot]);
             pthread_mutex_unlock(&g_vi_mtx);
             signal_buf_ev = 1;
+        } else if (slot < HLE_VI_SLOTS && non_null == 0u) {
+            pthread_mutex_lock(&g_vi_mtx);
+            g_vi_slots[slot].prealloc_valid = 0;
+            g_vi_slots[slot].prealloc_len = 0;
+            g_vi_slots[slot].state = VI_SLOT_FREE;
+            pthread_mutex_unlock(&g_vi_mtx);
         }
         vi_pout_u32(&pout, 0u);
         break;

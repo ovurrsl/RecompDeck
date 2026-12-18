@@ -73,6 +73,7 @@ extern int hle_vi_get_last_queued_meta(
     uint32_t *out_scaling_mode,
     uint32_t *out_transform
 );
+extern void hle_vi_reset(void);
 
 static int g_submit_calls = 0;
 static size_t g_last_submit_bytes = 0;
@@ -187,6 +188,53 @@ static int nv_ioctl1(uint32_t fd, uint32_t ioctl_cmd, uint64_t in_va, size_t in_
     put_u32(tls + 52, ioctl_cmd);
     if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0) return -1;
     return (int)get_u32(tls + 32);
+}
+
+static int vi_binder_call(
+    uint8_t *in_p,
+    uint64_t in_va,
+    uint8_t *out_p,
+    uint64_t out_va,
+    uint32_t code,
+    const uint32_t *words,
+    size_t nwords
+) {
+    uint8_t tls[256];
+    size_t plen = build_parcel(in_p, "android.gui.IGraphicBufferProducer", words, nwords);
+    memset(tls, 0, sizeof(tls));
+    memset(out_p, 0, 0x100);
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24));
+    put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, plen);
+    encode_ab(tls + 20, out_va, 0x100ULL);
+    put_u32(tls + 32, 0x49434653u);
+    put_u32(tls + 40, 0u);
+    put_u32(tls + 48, 1u);
+    put_u32(tls + 52, code);
+    return hle_ipc_handle_cmif(HLE_HANDLE_VI_BINDER, tls, sizeof(tls));
+}
+
+static int vi_prealloc_slot(
+    uint8_t *in_p,
+    uint64_t in_va,
+    uint8_t *out_p,
+    uint64_t out_va,
+    uint32_t slot,
+    const uint8_t *gb,
+    size_t gb_len
+) {
+    if (gb == NULL || gb_len == 0u) {
+        uint32_t words[2] = { slot, 0u };
+        return vi_binder_call(in_p, in_va, out_p, out_va, 14u, words, 2u);
+    }
+    uint32_t words[4 + 0x90u / 4u];
+    if (gb_len > 0x90u || (gb_len & 3u) != 0u) return -1;
+    words[0] = slot;
+    words[1] = 1u;
+    words[2] = (uint32_t)gb_len;
+    words[3] = 0u;
+    memcpy(&words[4], gb, gb_len);
+    return vi_binder_call(in_p, in_va, out_p, out_va, 14u, words, 4u + gb_len / 4u);
 }
 
 int main(void) {
@@ -492,19 +540,9 @@ int main(void) {
     put_u32(gb + 0x74, nvm_h);
     put_u32(gb + 0x78, 0x400u);
 
-    uint32_t pre_words[2 + 2 + 0x90 / 4];
-    pre_words[0] = 0u;    /* slot 0 */
-    pre_words[1] = 1u;    /* non_null */
-    pre_words[2] = 0x90u; /* flat_sz low */
-    pre_words[3] = 0u;    /* flat_sz high */
-    memcpy(&pre_words[4], gb, sizeof(gb));
-    size_t pre_len = build_parcel(in_p, "android.gui.IGraphicBufferProducer", pre_words, 4u + 0x90u / 4u);
-    memset(tls, 0, sizeof(tls)); memset(out_p, 0, 0x100);
-    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24)); put_u32(tls + 4, 12u);
-    encode_ab(tls + 8, in_va, pre_len); encode_ab(tls + 20, out_va, 0x100ULL);
-    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
-    put_u32(tls + 48, 1u); put_u32(tls + 52, 14u); /* SET_PREALLOCATED_BUFFER */
-    if (hle_ipc_handle_cmif(HLE_HANDLE_VI_BINDER, tls, sizeof(tls)) != 0) return 43;
+    /* Preallocate both slot 0 and slot 1 before consecutive DEQUEUE_BUFFER calls */
+    if (vi_prealloc_slot(in_p, in_va, out_p, out_va, 0u, gb, sizeof(gb)) != 0) return 43;
+    if (vi_prealloc_slot(in_p, in_va, out_p, out_va, 1u, gb, sizeof(gb)) != 0) return 43;
 
     /* Dequeue twice -> slot 0 then slot 1; cancel slot 1 -> next dequeue gets slot 1 again */
     uint32_t d_args[5] = { 0u, 1280u, 720u, 1u, 0u };
@@ -679,6 +717,84 @@ int main(void) {
     if (hle_ipc_handle_cmif(HLE_HANDLE_VI_BINDER, tls, sizeof(tls)) != 0) return 87;
     if (hle_vi_get_last_queued_frame(&qs, &qh, &qoff, &qw, &qht, &qstr, &qfmt, &qcpu) != 0) return 88;
     if (qs != 2u || qh != nvm_h || qoff != 0u || qcpu != buf_va) return 89;
+
+    /* 7f. DISCONNECT clears preallocated slots; DEQUEUE/QUEUE/QUERY restrict to preallocated slots */
+    if (vi_binder_call(in_p, in_va, out_p, out_va, 11u, NULL, 0u) != 0 ||
+        get_u32(out_p + 16) != 0u) return 90;
+    for (uint32_t s = 0u; s < 3u; s++) {
+        if (vi_binder_call(in_p, in_va, out_p, out_va, 1u, &s, 1u) != 0 ||
+            get_u32(out_p + 16) != 0u || get_u32(out_p + 20) != (uint32_t)-19) return 91;
+    }
+
+    if (vi_prealloc_slot(in_p, in_va, out_p, out_va, 0u, gb, sizeof(gb)) != 0) return 92;
+    if (vi_prealloc_slot(in_p, in_va, out_p, out_va, 1u, gb, sizeof(gb)) != 0) return 93;
+
+    uint32_t q_what = 12u;
+    if (vi_binder_call(in_p, in_va, out_p, out_va, 9u, &q_what, 1u) != 0 ||
+        get_u32(out_p + 16) != 2u || get_u32(out_p + 20) != 0u) return 94;
+
+    uint32_t d_words[5] = { 0u, 1280u, 720u, 1u, 0u };
+    uint32_t q_words[3] = { 0u, 0u, 0u };
+    const uint32_t expected_cycle[3] = { 0u, 1u, 0u };
+    for (uint32_t k = 0u; k < 3u; k++) {
+        if (vi_binder_call(in_p, in_va, out_p, out_va, 3u, d_words, 5u) != 0 ||
+            get_u32(out_p + 16) != expected_cycle[k] ||
+            get_u32(out_p + 68) != 0u) return 95;
+        q_words[0] = expected_cycle[k];
+        if (vi_binder_call(in_p, in_va, out_p, out_va, 7u, q_words, 3u) != 0 ||
+            get_u32(out_p + 32) != 0u) return 96;
+    }
+
+    uint32_t req_slot2 = 2u;
+    if (vi_binder_call(in_p, in_va, out_p, out_va, 1u, &req_slot2, 1u) != 0 ||
+        get_u32(out_p + 16) != 0u ||
+        get_u32(out_p + 20) != (uint32_t)-19) return 97;
+
+    if (vi_binder_call(in_p, in_va, out_p, out_va, 3u, d_words, 5u) != 0 ||
+        get_u32(out_p + 16) != 1u || get_u32(out_p + 68) != 0u) return 98;
+    if (vi_binder_call(in_p, in_va, out_p, out_va, 3u, d_words, 5u) != 0 ||
+        get_u32(out_p + 16) != 0u || get_u32(out_p + 68) != 0u) return 99;
+    if (vi_binder_call(in_p, in_va, out_p, out_va, 3u, d_words, 5u) != 0 ||
+        get_u32(out_p + 68) != (uint32_t)-11) return 100;
+
+    uint32_t c_slot0 = 0u, c_slot1 = 1u;
+    if (vi_binder_call(in_p, in_va, out_p, out_va, 8u, &c_slot0, 1u) != 0 ||
+        get_u32(out_p + 16) != 0u) return 101;
+    if (vi_binder_call(in_p, in_va, out_p, out_va, 8u, &c_slot1, 1u) != 0 ||
+        get_u32(out_p + 16) != 0u) return 102;
+    if (vi_prealloc_slot(in_p, in_va, out_p, out_va, 3u, gb, sizeof(gb)) != 0) return 103;
+    q_words[0] = 3u;
+    if (vi_binder_call(in_p, in_va, out_p, out_va, 7u, q_words, 3u) != 0 ||
+        get_u32(out_p + 32) != 0u) return 104;
+    if (hle_vi_get_last_queued_frame(&qs, &qh, &qoff, &qw, &qht, &qstr, &qfmt, &qcpu) != 0 ||
+        qs != 3u) return 105;
+
+    if (vi_prealloc_slot(in_p, in_va, out_p, out_va, 0u, NULL, 0u) != 0) return 106;
+    if (vi_prealloc_slot(in_p, in_va, out_p, out_va, 1u, NULL, 0u) != 0) return 107;
+    uint32_t req_slot0 = 0u;
+    if (vi_binder_call(in_p, in_va, out_p, out_va, 1u, &req_slot0, 1u) != 0 ||
+        get_u32(out_p + 20) != (uint32_t)-19) return 108;
+    if (vi_binder_call(in_p, in_va, out_p, out_va, 9u, &q_what, 1u) != 0 ||
+        get_u32(out_p + 16) != 1u) return 109;
+    if (vi_binder_call(in_p, in_va, out_p, out_va, 3u, d_words, 5u) != 0 ||
+        get_u32(out_p + 16) != 3u || get_u32(out_p + 68) != 0u) return 110;
+    if (vi_binder_call(in_p, in_va, out_p, out_va, 3u, d_words, 5u) != 0 ||
+        get_u32(out_p + 68) != (uint32_t)-11) return 111;
+
+    hle_vi_reset();
+    uint8_t gb_1080[0x90];
+    memcpy(gb_1080, gb, sizeof(gb_1080));
+    put_u32(gb_1080 + 0x04, 1920u);
+    put_u32(gb_1080 + 0x08, 1080u);
+    put_u32(gb_1080 + 0x0C, 1920u);
+    put_u32(gb_1080 + 0x10, 5u);
+    if (vi_prealloc_slot(in_p, in_va, out_p, out_va, 2u, gb_1080, sizeof(gb_1080)) != 0) return 112;
+    const uint32_t q_checks[4][2] = { { 0u, 1920u }, { 1u, 1080u }, { 2u, 5u }, { 12u, 1u } };
+    for (uint32_t i = 0u; i < 4u; i++) {
+        uint32_t wq = q_checks[i][0];
+        if (vi_binder_call(in_p, in_va, out_p, out_va, 9u, &wq, 1u) != 0 ||
+            get_u32(out_p + 16) != q_checks[i][1] || get_u32(out_p + 20) != 0u) return 113;
+    }
 
     munmap(arena, arena_sz);
     printf("NVDRV_VI_HLE_UNIT_OK\n");
