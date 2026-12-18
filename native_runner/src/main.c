@@ -133,12 +133,16 @@ static void host_mem_barrier_dmb(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST)
 static void host_mem_barrier_dsb(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 static void host_mem_barrier_isb(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
+static int g_crash_trace_enabled = 0;
+
 static uint64_t host_svc_dispatch(uint32_t svc_id, uint64_t *regs_x0_x7) {
     uint64_t arg0 = regs_x0_x7 ? regs_x0_x7[0] : 0;
     uint64_t arg1 = regs_x0_x7 ? regs_x0_x7[1] : 0;
     /* The lifter passes the full X0-X30 register file pointer here; keep the
-       crash-forensics TLS snapshot fresh at every SVC boundary (SP/PC kept). */
-    dual_unwinder_snapshot_regs(regs_x0_x7, 0, 0);
+       crash-forensics TLS snapshot fresh at every SVC boundary when enabled. */
+    if (g_crash_trace_enabled) {
+        dual_unwinder_snapshot_regs(regs_x0_x7, 0, 0);
+    }
     blackbox_shm_record(0, 0, 1, (uint16_t)svc_id, arg0, arg1, 0);
 
     if (svc_id < 256u && __atomic_load_n(&g_svc_spoof_active[svc_id], __ATOMIC_ACQUIRE)) {
@@ -1315,6 +1319,11 @@ int main(int argc, char **argv) {
         .snapshot_regs = dual_unwinder_snapshot_regs,
         .get_tpidrro_el0 = hle_get_current_tls_va,
     };
+    const char *crash_trace_env = getenv("RECOMPDECK_CRASH_TRACE");
+    g_crash_trace_enabled = (crash_trace_env && strcmp(crash_trace_env, "1") == 0) ? 1 : 0;
+    if (!g_crash_trace_enabled) {
+        api.snapshot_regs = NULL;
+    }
     hle_set_thread_runtime((hle_lookup_fn_t)dlsym(handle, "recomp_lookup_fn"), &api);
     g_runner_guest_base = guest_base;
     edenvk_set_gmmu_resolver(NULL, host_gmmu_resolve_cb, NULL);
