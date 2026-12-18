@@ -535,6 +535,279 @@ int main(void) {
 }
 """
 
+C_SYNC_TLS_HARNESS = r"""
+#define _DEFAULT_SOURCE
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "recomp_host_api.h"
+#include "hle/hle_services.h"
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+    { HLE_GUEST_TLS_BASE, 0x20000ULL },
+};
+const size_t GUEST_WINDOWS_COUNT = 2;
+
+/* Stub non-owned service families so only owned files need compiling. */
+int hle_svc_fs_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_vi_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_media_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+void hle_fs_reset_state(void) {}
+void hle_vi_reset(void) {}
+void hle_nvdrv_reset(void) {}
+
+typedef struct {
+    uint8_t *arena;
+    uint64_t mtx_va;
+    uint64_t cv_va;
+    uint32_t self_tag;
+    int64_t timeout;
+    uint32_t ready;
+    uint64_t rc;
+} CvWaitTask;
+
+static void sleep_ms(uint64_t ms) {
+    uint64_t r[8] = { ms * 1000000ULL };
+    (void)hle_svc_dispatch(HLE_SVC_SLEEP_THREAD, r);
+}
+
+static void *cv_wait_worker(void *p) {
+    CvWaitTask *t = (CvWaitTask *)p;
+    uint32_t *mword = (uint32_t *)(t->arena + t->mtx_va);
+    __atomic_store_n(mword, t->self_tag, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&t->ready, 1u, __ATOMIC_SEQ_CST);
+    uint64_t r[8] = { t->mtx_va, t->cv_va, (uint64_t)t->self_tag, (uint64_t)t->timeout };
+    t->rc = hle_svc_dispatch(HLE_SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC, r);
+    return NULL;
+}
+
+typedef struct {
+    uint64_t tls_va;
+    uint64_t tpidr_el0;
+    uint64_t ctx_va;
+    uint32_t tid;
+    uint32_t ran;
+} WorkerTlsInfo;
+
+static uint8_t *g_arena = NULL;
+static WorkerTlsInfo g_worker_info[2];
+
+static uint64_t tls_worker_entry(const void *api_ptr, uint64_t *caller_x, uint64_t sp) {
+    (void)sp;
+    const RecompHostAPI_v1 *api = (const RecompHostAPI_v1 *)api_ptr;
+    size_t idx = (size_t)caller_x[0];
+    if (idx >= 2u) return 1ULL;
+
+    uint64_t tls_va = api->get_tpidrro_el0 ? api->get_tpidrro_el0() : 0ULL;
+    uint64_t tpidr_el0 = 0ULL;
+    uint64_t ctx_va = 0ULL;
+    uint32_t tid = 0u;
+    memcpy(&tpidr_el0, g_arena + tls_va + 0x1F0u, sizeof(tpidr_el0));
+    memcpy(&ctx_va, g_arena + tls_va + 0x1F8u, sizeof(ctx_va));
+    memcpy(&tid, g_arena + tls_va + 0x200u + 0x1B0u, sizeof(tid));
+
+    uint64_t canary = 0xAA00ULL + (uint64_t)idx;
+    if (tpidr_el0 != 0ULL) {
+        memcpy(g_arena + tpidr_el0, &canary, sizeof(canary));
+    }
+
+    g_worker_info[idx].tls_va = tls_va;
+    g_worker_info[idx].tpidr_el0 = tpidr_el0;
+    g_worker_info[idx].ctx_va = ctx_va;
+    g_worker_info[idx].tid = tid;
+    __atomic_store_n(&g_worker_info[idx].ran, 1u, __ATOMIC_SEQ_CST);
+    return 0ULL;
+}
+
+static hle_guest_fn_t tls_test_lookup(uint64_t pc) {
+    return (pc == 0x7100001000ULL) ? tls_worker_entry : NULL;
+}
+
+int main(void) {
+    uint64_t arena_sz = HLE_GUEST_STACK_BASE + HLE_GUEST_STACK_REGION_SIZE + 0x10000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+    for (size_t i = 0; i < GUEST_WINDOWS_COUNT; i++) {
+        if (mprotect(arena + GUEST_WINDOWS[i].base, (size_t)GUEST_WINDOWS[i].size,
+                     PROT_READ | PROT_WRITE) != 0) return 2;
+    }
+    g_arena = arena;
+    hle_kernel_init(arena, arena_sz);
+
+    uint64_t mtx_va = HLE_GUEST_STACK_BASE + 0x3000ULL;
+    uint64_t cv_va = HLE_GUEST_STACK_BASE + 0x3004ULL;
+    uint32_t *mword = (uint32_t *)(arena + mtx_va);
+    uint32_t *cv_word = (uint32_t *)(arena + cv_va);
+    uint64_t r[8];
+
+    /* (a1) *cv_va transitions 0 -> 1 before mutex unlock and 1 -> 0 on SignalProcessWideKey */
+    __atomic_store_n(mword, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(cv_word, 0u, __ATOMIC_SEQ_CST);
+    CvWaitTask t1 = { arena, mtx_va, cv_va, 0x2010u, -1LL, 0u, 999ULL };
+    pthread_t p1;
+    if (pthread_create(&p1, NULL, cv_wait_worker, &t1) != 0) return 3;
+    while (!__atomic_load_n(&t1.ready, __ATOMIC_SEQ_CST) ||
+           __atomic_load_n(mword, __ATOMIC_SEQ_CST) != 0u) {
+        sleep_ms(1);
+    }
+    if (__atomic_load_n(cv_word, __ATOMIC_SEQ_CST) != 1u) return 4;
+    if (__atomic_load_n(cv_word, __ATOMIC_SEQ_CST) != 0u) {
+        memset(r, 0, sizeof(r));
+        r[0] = cv_va;
+        r[1] = 1ULL;
+        if (hle_svc_dispatch(HLE_SVC_SIGNAL_PROCESS_WIDE_KEY, r) != 0ULL) return 5;
+    }
+    if (__atomic_load_n(cv_word, __ATOMIC_SEQ_CST) != 0u) return 6;
+    pthread_join(p1, NULL);
+    if (t1.rc != 0ULL || __atomic_load_n(mword, __ATOMIC_SEQ_CST) != 0x2010u) return 7;
+
+    /* (a2) Two waiters: count=1 leaves *cv_va == 1 until second signal clears it to 0 */
+    __atomic_store_n(mword, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(cv_word, 0u, __ATOMIC_SEQ_CST);
+    CvWaitTask wA = { arena, mtx_va, cv_va, 0x2011u, -1LL, 0u, 999ULL };
+    CvWaitTask wB = { arena, mtx_va, cv_va, 0x2012u, -1LL, 0u, 999ULL };
+    pthread_t pA, pB;
+    if (pthread_create(&pA, NULL, cv_wait_worker, &wA) != 0) return 8;
+    while (!__atomic_load_n(&wA.ready, __ATOMIC_SEQ_CST) ||
+           __atomic_load_n(mword, __ATOMIC_SEQ_CST) != 0u) {
+        sleep_ms(1);
+    }
+    if (pthread_create(&pB, NULL, cv_wait_worker, &wB) != 0) return 9;
+    while (!__atomic_load_n(&wB.ready, __ATOMIC_SEQ_CST) ||
+           __atomic_load_n(mword, __ATOMIC_SEQ_CST) != 0u) {
+        sleep_ms(1);
+    }
+    if (__atomic_load_n(cv_word, __ATOMIC_SEQ_CST) != 1u) return 10;
+
+    memset(r, 0, sizeof(r)); r[0] = cv_va; r[1] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_SIGNAL_PROCESS_WIDE_KEY, r) != 0ULL) return 11;
+    if (__atomic_load_n(cv_word, __ATOMIC_SEQ_CST) != 1u) return 12;
+    pthread_join(pA, NULL);
+    if (wA.rc != 0ULL || __atomic_load_n(mword, __ATOMIC_SEQ_CST) != 0x2011u) return 13;
+    __atomic_store_n(mword, 0u, __ATOMIC_SEQ_CST);
+
+    if (__atomic_load_n(cv_word, __ATOMIC_SEQ_CST) != 1u) return 14;
+    memset(r, 0, sizeof(r)); r[0] = cv_va; r[1] = 1ULL;
+    if (hle_svc_dispatch(HLE_SVC_SIGNAL_PROCESS_WIDE_KEY, r) != 0ULL) return 15;
+    if (__atomic_load_n(cv_word, __ATOMIC_SEQ_CST) != 0u) return 16;
+    pthread_join(pB, NULL);
+    if (wB.rc != 0ULL || __atomic_load_n(mword, __ATOMIC_SEQ_CST) != 0x2012u) return 17;
+
+    /* (b) svcWaitProcessWideKeyAtomic timeout==0 and timeout>0 return 0xEA01 with mutex left unlocked */
+    __atomic_store_n(mword, 0x103Fu, __ATOMIC_SEQ_CST);
+    __atomic_store_n(cv_word, 0u, __ATOMIC_SEQ_CST);
+    memset(r, 0, sizeof(r));
+    r[0] = mtx_va; r[1] = cv_va; r[2] = 0x103FULL; r[3] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC, r) != 0xEA01ULL || r[0] != 0xEA01ULL) return 18;
+    if (__atomic_load_n(mword, __ATOMIC_SEQ_CST) != 0u || __atomic_load_n(cv_word, __ATOMIC_SEQ_CST) != 0u) return 19;
+
+    __atomic_store_n(mword, 0x103Fu, __ATOMIC_SEQ_CST);
+    memset(r, 0, sizeof(r));
+    r[0] = mtx_va; r[1] = cv_va; r[2] = 0x103FULL; r[3] = 3000000ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC, r) != 0xEA01ULL || r[0] != 0xEA01ULL) return 20;
+    if (__atomic_load_n(mword, __ATOMIC_SEQ_CST) != 0u || __atomic_load_n(cv_word, __ATOMIC_SEQ_CST) != 0u) return 21;
+
+    /* Timed wait alongside another active CV waiter keeps *cv_va == 1 and leaves mutex unlocked */
+    CvWaitTask wC = { arena, mtx_va, cv_va, 0x2013u, -1LL, 0u, 999ULL };
+    pthread_t pC;
+    if (pthread_create(&pC, NULL, cv_wait_worker, &wC) != 0) return 22;
+    while (!__atomic_load_n(&wC.ready, __ATOMIC_SEQ_CST) ||
+           __atomic_load_n(mword, __ATOMIC_SEQ_CST) != 0u) {
+        sleep_ms(1);
+    }
+    __atomic_store_n(mword, 0x103Fu, __ATOMIC_SEQ_CST);
+    memset(r, 0, sizeof(r));
+    r[0] = mtx_va; r[1] = cv_va; r[2] = 0x103FULL; r[3] = 2000000ULL;
+    if (hle_svc_dispatch(HLE_SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC, r) != 0xEA01ULL) return 23;
+    if (__atomic_load_n(mword, __ATOMIC_SEQ_CST) != 0u || __atomic_load_n(cv_word, __ATOMIC_SEQ_CST) != 1u) return 24;
+    memset(r, 0, sizeof(r)); r[0] = cv_va; r[1] = (uint64_t)-1LL;
+    if (hle_svc_dispatch(HLE_SVC_SIGNAL_PROCESS_WIDE_KEY, r) != 0ULL) return 25;
+    if (__atomic_load_n(cv_word, __ATOMIC_SEQ_CST) != 0u) return 26;
+    pthread_join(pC, NULL);
+    if (wC.rc != 0ULL) return 27;
+
+    /* (c) Worker TLS +0x1F0 is non-zero (tls_va + 0x400), 0x800-strided, and disjoint from main */
+    uint64_t main_tpidr = HLE_GUEST_TLS_BASE + 0x400ULL;
+    uint64_t main_ctx = HLE_GUEST_TLS_BASE + 0x800ULL;
+    uint32_t main_tid = 1u;
+    uint64_t main_canary = 0x1122334455667788ULL;
+    memcpy(arena + HLE_GUEST_TLS_BASE + 0x1F0u, &main_tpidr, sizeof(main_tpidr));
+    memcpy(arena + HLE_GUEST_TLS_BASE + 0x1F8u, &main_ctx, sizeof(main_ctx));
+    memcpy(arena + HLE_GUEST_TLS_BASE + 0x800u + 0x1B0u, &main_tid, sizeof(main_tid));
+    memcpy(arena + main_tpidr, &main_canary, sizeof(main_canary));
+
+    RecompHostAPI_v1 api;
+    memset(&api, 0, sizeof(api));
+    api.abi_version = RECOMP_HOST_ABI_VERSION_1;
+    api.struct_size = sizeof(api);
+    api.guest_base = arena;
+    api.guest_arena_size = arena_sz;
+    api.get_tpidrro_el0 = hle_get_current_tls_va;
+    hle_set_thread_runtime(tls_test_lookup, &api);
+
+    memset(g_worker_info, 0, sizeof(g_worker_info));
+    uint32_t th[2] = { 0u, 0u };
+    for (uint64_t i = 0; i < 2ULL; i++) {
+        memset(r, 0, sizeof(r));
+        r[1] = 0x7100001000ULL;
+        r[2] = i;
+        r[3] = HLE_GUEST_STACK_BASE + 0x40000ULL + i * 0x4000ULL;
+        r[4] = 28ULL;
+        if (hle_svc_dispatch(HLE_SVC_CREATE_THREAD, r) != 0ULL || r[1] == 0ULL) return 28;
+        th[i] = (uint32_t)r[1];
+    }
+    for (size_t i = 0; i < 2u; i++) {
+        memset(r, 0, sizeof(r));
+        r[0] = th[i];
+        if (hle_svc_dispatch(HLE_SVC_START_THREAD, r) != 0ULL) return 29;
+        uint32_t wait_h[1] = { th[i] };
+        memcpy(arena + HLE_GUEST_STACK_BASE + 0x1000ULL, wait_h, sizeof(wait_h));
+        memset(r, 0, sizeof(r));
+        r[1] = HLE_GUEST_STACK_BASE + 0x1000ULL;
+        r[2] = 1ULL;
+        r[3] = (uint64_t)(-1LL);
+        if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, r) != 0ULL) return 30;
+    }
+    for (size_t i = 0; i < 2u; i++) {
+        memset(r, 0, sizeof(r)); r[0] = th[i];
+        (void)hle_svc_dispatch(HLE_SVC_CLOSE_HANDLE, r);
+    }
+
+    if (!__atomic_load_n(&g_worker_info[0].ran, __ATOMIC_SEQ_CST) ||
+        !__atomic_load_n(&g_worker_info[1].ran, __ATOMIC_SEQ_CST)) return 31;
+    if (g_worker_info[0].tls_va != HLE_GUEST_TLS_BASE + 0x1000ULL) return 32;
+    if (g_worker_info[1].tls_va != HLE_GUEST_TLS_BASE + 0x1800ULL) return 33;
+    for (size_t i = 0; i < 2u; i++) {
+        if (g_worker_info[i].tpidr_el0 == 0ULL) return 34;
+        if (g_worker_info[i].tpidr_el0 != g_worker_info[i].tls_va + 0x400ULL) return 35;
+        if (g_worker_info[i].tpidr_el0 == main_tpidr) return 36;
+        if (g_worker_info[i].ctx_va != g_worker_info[i].tls_va + 0x200ULL) return 37;
+        if (g_worker_info[i].tid == 0u) return 38;
+    }
+    uint64_t got_main_tpidr = 0ULL, got_main_canary = 0ULL, got_w0_canary = 0ULL;
+    memcpy(&got_main_tpidr, arena + HLE_GUEST_TLS_BASE + 0x1F0u, sizeof(got_main_tpidr));
+    memcpy(&got_main_canary, arena + main_tpidr, sizeof(got_main_canary));
+    memcpy(&got_w0_canary, arena + g_worker_info[0].tpidr_el0, sizeof(got_w0_canary));
+    if (got_main_tpidr != main_tpidr || got_main_canary != main_canary) return 39;
+    if (got_w0_canary != 0xAA00ULL) return 40;
+
+    /* All 60 worker slots fit within [0x6FFE1000, 0x6FFFF000) < 0x70000000 */
+    if ((HLE_GUEST_TLS_BASE + 0x1000ULL + 60ULL * 0x800ULL) > (HLE_GUEST_TLS_BASE + 0x20000ULL)) return 41;
+
+    hle_threads_shutdown();
+    hle_set_thread_runtime(NULL, NULL);
+    munmap(arena, (size_t)arena_sz);
+    printf("SYNC_TLS_OK\n");
+    return 0;
+}
+"""
+
 
 def _find_msvc_vcvars():
     candidates = [
@@ -550,11 +823,11 @@ def _find_msvc_vcvars():
 
 
 class TestKernelSyncAndSvc(unittest.TestCase):
-    def test_kernel_sync_transfer_audio_hid_mm_unit(self):
+    def _compile_and_run_c_harness(self, c_src: str) -> str:
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             c_file = tdp / "test_kernel_sync.c"
-            c_file.write_text(C_HARNESS, encoding="utf-8")
+            c_file.write_text(c_src, encoding="utf-8")
 
             if sys.platform == "win32":
                 vcvars = _find_msvc_vcvars()
@@ -579,24 +852,30 @@ class TestKernelSyncAndSvc(unittest.TestCase):
                     subprocess.check_call(["cmd", "/c", str(bat_file)])
                 else:
                     subprocess.check_call(["cmd", "/c", cl_cmd], cwd=str(tdp))
-                out = subprocess.check_output([str(exe_file)], text=True).strip()
-            else:
-                cc = shutil.which("gcc") or shutil.which("cc")
-                if not cc:
-                    self.skipTest("No C compiler available")
-                bin_file = tdp / "test_kernel_sync"
-                subprocess.check_call([
-                    cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
-                    f"-I{RUNNER_DIR / 'include'}",
-                    f"-I{RUNNER_DIR / 'deck_hw'}",
-                    f"-I{RUNNER_DIR / 'src'}",
-                    str(c_file),
-                    *OWNED_HLE_SRCS,
-                    "-o", str(bin_file),
-                ])
-                out = subprocess.check_output([str(bin_file)], text=True).strip()
+                return subprocess.check_output([str(exe_file)], text=True).strip()
 
-            self.assertIn("KERNEL_SYNC_SVC_OK", out)
+            cc = shutil.which("gcc") or shutil.which("cc")
+            if not cc:
+                self.skipTest("No C compiler available")
+            bin_file = tdp / "test_kernel_sync"
+            subprocess.check_call([
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                f"-I{RUNNER_DIR / 'include'}",
+                f"-I{RUNNER_DIR / 'deck_hw'}",
+                f"-I{RUNNER_DIR / 'src'}",
+                str(c_file),
+                *OWNED_HLE_SRCS,
+                "-o", str(bin_file),
+            ])
+            return subprocess.check_output([str(bin_file)], text=True).strip()
+
+    def test_kernel_sync_transfer_audio_hid_mm_unit(self):
+        out = self._compile_and_run_c_harness(C_HARNESS)
+        self.assertIn("KERNEL_SYNC_SVC_OK", out)
+
+    def test_process_wide_key_and_worker_tls_isolation_unit(self):
+        out = self._compile_and_run_c_harness(C_SYNC_TLS_HARNESS)
+        self.assertIn("SYNC_TLS_OK", out)
 
 
 if __name__ == "__main__":

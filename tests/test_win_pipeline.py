@@ -952,8 +952,9 @@ static void append_step(const RecompHostAPI_v1 *api, uint64_t step) {
 static uint64_t fn_nnos_init(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t sp) {
     (void)sp;
     if (x[0] != HLE_MAIN_THREAD || x[1] != 0ULL) return 10ULL;
-    const volatile uint64_t *tls = (const volatile uint64_t *)(api->guest_base + 0x6FFE0000ULL);
-    if (tls[0x1F0 / 8] != 0x6FFE1000ULL || tls[0x1F8 / 8] != 0x6FFE0800ULL) return 15ULL;
+    volatile uint64_t *tls = (volatile uint64_t *)(api->guest_base + 0x6FFE0000ULL);
+    if (tls[0x1F0 / 8] != 0x6FFE0400ULL || tls[0x1F8 / 8] != 0x6FFE0800ULL) return 15ULL;
+    *(volatile uint64_t *)(api->guest_base + 0x6FFE0400ULL) = 0xCAFE1234ULL;
     append_step(api, 1ULL);
     return 0ULL;
 }
@@ -979,12 +980,94 @@ static uint64_t fn_main_ctor0(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t
     return 0ULL;
 }
 
+static uint64_t fn_worker(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t sp) {
+    (void)x;
+    (void)sp;
+    uint64_t tls_va = api->get_tpidrro_el0 ? api->get_tpidrro_el0() : 0ULL;
+    if (tls_va < 0x6FFE1000ULL) return 41ULL;
+    const volatile uint64_t *wtls = (const volatile uint64_t *)(api->guest_base + tls_va);
+    if (wtls[0x1F0 / 8] != tls_va + 0x400ULL || wtls[0x1F8 / 8] != tls_va + 0x200ULL) return 42ULL;
+    if (wtls[0x1F0 / 8] == 0x6FFE0400ULL) return 43ULL;
+
+    volatile uint32_t *mtx = (volatile uint32_t *)(api->guest_base + 0x1000001000ULL);
+    volatile uint32_t *started = (volatile uint32_t *)(api->guest_base + 0x1000001008ULL);
+    volatile uint32_t *worker_ok = (volatile uint32_t *)(api->guest_base + 0x100000100CULL);
+    volatile uint64_t *seen_tpidr = (volatile uint64_t *)(api->guest_base + 0x1000001010ULL);
+    *seen_tpidr = wtls[0x1F0 / 8];
+
+    uint64_t tid_r[8] = { 0ULL, 0xFFFF8000ULL };
+    if (api->svc_dispatch(0x25u, tid_r) != 0ULL || tid_r[1] == 0ULL) return 44ULL;
+    uint32_t wtag = (uint32_t)tid_r[1];
+
+    __atomic_store_n((uint32_t *)mtx, wtag, __ATOMIC_SEQ_CST);
+    __atomic_store_n((uint32_t *)started, 1u, __ATOMIC_SEQ_CST);
+
+    uint64_t wr[8] = { 0x1000001000ULL, 0x1000001004ULL, (uint64_t)wtag, (uint64_t)(-1LL) };
+    if (api->svc_dispatch(0x1Cu, wr) != 0ULL) return 45ULL;
+    if (__atomic_load_n((uint32_t *)mtx, __ATOMIC_SEQ_CST) != wtag) return 46ULL;
+    __atomic_store_n((uint32_t *)mtx, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n((uint32_t *)worker_ok, 1u, __ATOMIC_SEQ_CST);
+    return 0ULL;
+}
+
 static uint64_t fn_nn_main(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t sp) {
     (void)sp;
     if (x[0] != HLE_MAIN_THREAD || x[1] != 0ULL) return 14ULL;
     const volatile uint64_t *log = (const volatile uint64_t *)(api->guest_base + LOG_VA);
     if (log[0] != 4ULL) return 20ULL;
     if (log[1] != 1ULL || log[2] != 2ULL || log[3] != 3ULL || log[4] != 4ULL) return 21ULL;
+
+    /* Verify expanded 128 KiB TLS window upper half is mapped and writable. */
+    volatile uint64_t *tls_upper = (volatile uint64_t *)(api->guest_base + 0x6FFFEFF8ULL);
+    *tls_upper = 0x55AAULL;
+    if (*tls_upper != 0x55AAULL) return 22ULL;
+
+    /* Verify svcWaitProcessWideKeyAtomic timeout returns 0xEA01 with mutex left unlocked. */
+    volatile uint32_t *mtx = (volatile uint32_t *)(api->guest_base + 0x1000001000ULL);
+    volatile uint32_t *cv = (volatile uint32_t *)(api->guest_base + 0x1000001004ULL);
+    volatile uint32_t *started = (volatile uint32_t *)(api->guest_base + 0x1000001008ULL);
+    volatile uint32_t *worker_ok = (volatile uint32_t *)(api->guest_base + 0x100000100CULL);
+    volatile uint64_t *seen_tpidr = (volatile uint64_t *)(api->guest_base + 0x1000001010ULL);
+    *mtx = HLE_MAIN_THREAD;
+    *cv = 0u;
+    *started = 0u;
+    *worker_ok = 0u;
+    *seen_tpidr = 0ULL;
+    uint64_t to_r[8] = { 0x1000001000ULL, 0x1000001004ULL, HLE_MAIN_THREAD, 2000000ULL };
+    if (api->svc_dispatch(0x1Cu, to_r) != 0xEA01ULL) return 23ULL;
+    if (__atomic_load_n((uint32_t *)mtx, __ATOMIC_SEQ_CST) != 0u) return 24ULL;
+    if (__atomic_load_n((uint32_t *)cv, __ATOMIC_SEQ_CST) != 0u) return 25ULL;
+
+    /* Spawn worker, check *cv_va 0->1->0 fast-path signal and disjoint +0x1F0 TLS. */
+    uint64_t cr[8] = { 0ULL, 0x7100000400ULL, 0ULL, 0x70200000ULL, 44ULL, 0ULL };
+    if (api->svc_dispatch(0x08u, cr) != 0ULL || cr[1] == 0ULL) return 26ULL;
+    uint32_t th = (uint32_t)cr[1];
+    uint64_t sr[8] = { th };
+    if (api->svc_dispatch(0x09u, sr) != 0ULL) return 27ULL;
+
+    while (__atomic_load_n((uint32_t *)started, __ATOMIC_SEQ_CST) == 0u ||
+           __atomic_load_n((uint32_t *)mtx, __ATOMIC_SEQ_CST) != 0u) {
+        uint64_t slp[8] = { 1000000ULL };
+        (void)api->svc_dispatch(0x0Bu, slp);
+    }
+    if (__atomic_load_n((uint32_t *)cv, __ATOMIC_SEQ_CST) != 1u) return 28ULL;
+    if (__atomic_load_n((uint32_t *)cv, __ATOMIC_SEQ_CST) != 0u) {
+        uint64_t sig_r[8] = { 0x1000001004ULL, 1ULL };
+        if (api->svc_dispatch(0x1Du, sig_r) != 0ULL) return 29ULL;
+    }
+    if (__atomic_load_n((uint32_t *)cv, __ATOMIC_SEQ_CST) != 0u) return 30ULL;
+
+    *(volatile uint32_t *)(api->guest_base + 0x1000001020ULL) = th;
+    uint64_t wr[8] = { 0ULL, 0x1000001020ULL, 1ULL, (uint64_t)(-1LL) };
+    if (api->svc_dispatch(0x18u, wr) != 0ULL || wr[1] != 0ULL) return 31ULL;
+    uint64_t cl_r[8] = { th };
+    (void)api->svc_dispatch(0x16u, cl_r);
+
+    if (__atomic_load_n((uint32_t *)worker_ok, __ATOMIC_SEQ_CST) != 1u) return 32ULL;
+    if (*seen_tpidr == 0ULL || *seen_tpidr == 0x6FFE0400ULL) return 33ULL;
+    const volatile uint64_t *main_tls = (const volatile uint64_t *)(api->guest_base + 0x6FFE0000ULL);
+    if (main_tls[0x1F0 / 8] != 0x6FFE0400ULL) return 34ULL;
+    if (*(const volatile uint64_t *)(api->guest_base + 0x6FFE0400ULL) != 0xCAFE1234ULL) return 35ULL;
     return 0ULL;
 }
 
@@ -1010,6 +1093,7 @@ recomp_fn_t recomp_lookup_fn(uint64_t pc) {
     if (pc == 0x7200000220ULL) return fn_sdk_ctor1;
     if (pc == 0x7100000200ULL) return fn_main_ctor0;
     if (pc == 0x7100000300ULL) return fn_nn_main;
+    if (pc == 0x7100000400ULL) return fn_worker;
     return 0;
 }
 """

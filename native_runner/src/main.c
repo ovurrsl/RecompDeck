@@ -54,7 +54,7 @@
 #define GUEST_STACK_BASE 0x70000000ULL
 #define GUEST_STACK_SIZE HLE_GUEST_STACK_REGION_SIZE
 #define GUEST_TLS_BASE   0x6FFE0000ULL
-#define GUEST_TLS_SIZE   0x10000ULL
+#define GUEST_TLS_SIZE   0x20000ULL
 /* Additional module windows for multi-module titles (sdk / subsdkN loaded
    alongside main in one merged libgame.so; bases must match the driver's
    compile-time text bases). */
@@ -1071,8 +1071,9 @@ int main(int argc, char **argv) {
        makes every unlocked mutex look owned by this thread and SdkMutexType
        ::Lock aborts.  Seed it with a non-zero id.
        ThreadManagerImplByHorizon also loads TPIDR_EL0 from *(TPIDRRO_EL0 + 0x1F0),
-       so keep +0x1F0 inside the mapped 64 KB TLS window instead of 0. */
-    *(uint64_t *)(guest_base + GUEST_TLS_BASE + 0x1F0) = GUEST_TLS_BASE + 0x1000;
+       so keep main's +0x1F0 in [+0x400, +0x800) inside the 128 KB TLS window,
+       strictly disjoint from worker TLS slots starting at +0x1000. */
+    *(uint64_t *)(guest_base + GUEST_TLS_BASE + 0x1F0) = GUEST_TLS_BASE + 0x400;
     *(uint64_t *)(guest_base + GUEST_TLS_BASE + 0x1F8) = GUEST_TLS_BASE + 0x800;
     *(uint32_t *)(guest_base + GUEST_TLS_BASE + 0x800 + 0x1B0) = 1;
 
