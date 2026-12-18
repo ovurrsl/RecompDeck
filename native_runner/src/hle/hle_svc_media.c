@@ -12,7 +12,7 @@
 
 /*
  * Media & HID CMIF services:
- *   - hid (0x1002 / 0x1003)
+ *   - hid (0x1002 / 0x1003 / 0x104F)
  *   - audout:u (0x1006 / 0x1010)
  *   - audren:u (0x1041 / 0x1042 / 0x6100.. / 0x6300..)
  *   - hwopus (0x1019 / 0x6200..)
@@ -61,14 +61,18 @@ __attribute__((weak)) extern void hle_kernel_signal_event(uint32_t handle);
 /* --- Shared helpers --- */
 static pthread_mutex_t g_media_mtx = PTHREAD_MUTEX_INITIALIZER;
 
-static const HleIpcBuf *media_first_in_buf(const HleCmifCtx *ctx) {
-    if (ctx->na > 0u && ctx->a_bufs[0].addr != 0ULL && ctx->a_bufs[0].size > 0ULL) {
-        return &ctx->a_bufs[0];
+static const HleIpcBuf *media_in_buf_at(const HleCmifCtx *ctx, size_t idx) {
+    if (idx < ctx->na && ctx->a_bufs[idx].addr != 0ULL && ctx->a_bufs[idx].size > 0ULL) {
+        return &ctx->a_bufs[idx];
     }
-    if (ctx->nx > 0u && ctx->x_bufs[0].addr != 0ULL && ctx->x_bufs[0].size > 0ULL) {
-        return &ctx->x_bufs[0];
+    if (ctx->na == 0u && idx < ctx->nx && ctx->x_bufs[idx].addr != 0ULL && ctx->x_bufs[idx].size > 0ULL) {
+        return &ctx->x_bufs[idx];
     }
     return NULL;
+}
+
+static const HleIpcBuf *media_first_in_buf(const HleCmifCtx *ctx) {
+    return media_in_buf_at(ctx, 0u);
 }
 
 static const HleIpcBuf *media_first_out_buf(const HleCmifCtx *ctx) {
@@ -219,7 +223,8 @@ static void media_ensure_audio_cb_registered(void) {
 /* =========================================================================
  * 1. HID Service State & Dispatch
  * ========================================================================= */
-#define MEDIA_HID_MAX_NPADS 10u
+#define MEDIA_HID_MAX_NPADS      10u
+#define MEDIA_HID_MAX_ACTIVE_VIB 16u
 
 typedef struct {
     uint32_t supported_style_set;
@@ -235,6 +240,10 @@ typedef struct {
     int64_t handheld_activation_mode;
     uint32_t npad_update_ev_wh[MEDIA_HID_MAX_NPADS];
     uint32_t npad_update_ev_rh[MEDIA_HID_MAX_NPADS];
+    uint8_t vibration_permitted;
+    int vib_session_active;
+    uint32_t active_vib_handles[MEDIA_HID_MAX_ACTIVE_VIB];
+    uint32_t active_vib_count;
     struct NnHidVibrationValue vib_left;
     struct NnHidVibrationValue vib_right;
     uint8_t last_hid_report[64];
@@ -251,7 +260,67 @@ static MediaHidState g_hid = {
     .seven_sixaxis_fusion_strength = 0.04f,
     .joy_hold_type = 0,
     .handheld_activation_mode = 0,
+    .vibration_permitted = 1u,
+    .vib_session_active = 0,
+    .active_vib_count = 0u,
 };
+
+static int media_vib_is_right(uint32_t vh) {
+    return ((vh >> 24) & 1u) != 0u;
+}
+
+static void media_vib_dispatch_lra(
+    const struct NnHidVibrationValue *left_v,
+    const struct NnHidVibrationValue *right_v
+) {
+    if (lra_process_vibration == NULL) return;
+    struct LraActuatorFrame frame;
+    memset(&frame, 0, sizeof(frame));
+    lra_process_vibration(left_v, right_v, false, &frame);
+    if (lra_build_steamdeck_hid_packet != NULL) {
+        uint8_t report[64];
+        lra_build_steamdeck_hid_packet(&frame, report);
+        pthread_mutex_lock(&g_media_mtx);
+        memcpy(g_hid.last_hid_report, report, sizeof(report));
+        pthread_mutex_unlock(&g_media_mtx);
+    }
+}
+
+static void media_vib_commit_batch(
+    const uint32_t *handles,
+    size_t n_handles,
+    const struct NnHidVibrationValue *vals,
+    size_t n_vals
+) {
+    if (!vals || n_vals == 0u) return;
+    struct NnHidVibrationValue left_v, right_v;
+    uint8_t permitted;
+
+    pthread_mutex_lock(&g_media_mtx);
+    if (handles != NULL && n_handles > 0u) {
+        size_t count = (n_handles < n_vals) ? n_handles : n_vals;
+        for (size_t i = 0u; i < count; i++) {
+            if (media_vib_is_right(handles[i])) {
+                g_hid.vib_right = vals[i];
+            } else {
+                g_hid.vib_left = vals[i];
+            }
+        }
+    } else {
+        g_hid.vib_left = vals[0];
+        if (n_vals >= 2u) {
+            g_hid.vib_right = vals[1];
+        }
+    }
+    permitted = g_hid.vibration_permitted;
+    left_v = g_hid.vib_left;
+    right_v = g_hid.vib_right;
+    pthread_mutex_unlock(&g_media_mtx);
+
+    if (permitted) {
+        media_vib_dispatch_lra(&left_v, &right_v);
+    }
+}
 
 static size_t media_npad_id_to_slot(uint32_t npad_id) {
     if (npad_id < 8u) return (size_t)npad_id;
@@ -289,7 +358,6 @@ static int media_handle_hid(HleCmifCtx *ctx) {
     case 126u: /* StartLrAssignmentMode */
     case 127u: /* StopLrAssignmentMode */
     case 130u: /* SwapNpadAssignment */
-    case 201u: /* InitializeVibrationDevice */
         return 1;
 
     case 11u: /* ActivateTouchScreen */
@@ -480,108 +548,110 @@ static int media_handle_hid(HleCmifCtx *ctx) {
         return 1;
     }
 
-    case 200u: { /* GetVibrationDeviceHandles */
-        uint32_t npad_id = 0u, npad_style = 0u;
-        if (media_raw_avail(ctx, 16u, 8u)) {
-            npad_id = media_read_u32(ctx->tls_buf + ctx->off + 16u);
-            npad_style = media_read_u32(ctx->tls_buf + ctx->off + 20u);
-        }
-        const HleIpcBuf *out_buf = media_first_out_buf(ctx);
-        if (out_buf != NULL && out_buf->size >= 4ULL) {
-            uint32_t handles[2];
-            size_t count = (out_buf->size >= 8ULL && (npad_style == 0u || (npad_style & 0x06u) != 0u)) ? 2u : 1u;
-            for (size_t i = 0u; i < count; i++) {
-                handles[i] = 1u | ((npad_style & 0xFFu) << 8) | ((npad_id & 0xFFu) << 16) | (((uint32_t)i) << 24);
-            }
-            (void)hle_ipc_buf_write(out_buf, handles, count * 4u);
-        }
-        return 1;
-    }
-
-    case 202u: { /* GetVibrationDeviceInfo */
+    case 200u: { /* GetVibrationDeviceInfo */
         uint32_t vh = media_raw_avail(ctx, 16u, 4u) ? media_read_u32(ctx->tls_buf + ctx->off + 16u) : 0u;
-        uint32_t info[2] = { 1u /* LRA */, (vh >> 24) & 1u };
+        uint32_t info[2] = { 1u /* LRA */, media_vib_is_right(vh) ? 1u : 0u };
         memcpy(payload, info, 8);
         *ctx->payload_sz = 8u;
         return 1;
     }
 
-    case 203u: { /* SendVibrationValue */
+    case 201u: { /* SendVibrationValue */
         if (media_raw_avail(ctx, 16u, 20u)) {
             uint32_t vh = media_read_u32(ctx->tls_buf + ctx->off + 16u);
             struct NnHidVibrationValue val;
             memcpy(&val, ctx->tls_buf + ctx->off + 20u, sizeof(val));
-            int is_right = ((vh >> 24) & 1u) != 0u;
-            struct NnHidVibrationValue left_v, right_v;
-
-            pthread_mutex_lock(&g_media_mtx);
-            if (is_right) {
-                g_hid.vib_right = val;
-            } else {
-                g_hid.vib_left = val;
-            }
-            left_v = g_hid.vib_left;
-            right_v = g_hid.vib_right;
-            pthread_mutex_unlock(&g_media_mtx);
-
-            if (lra_process_vibration != NULL) {
-                struct LraActuatorFrame frame;
-                memset(&frame, 0, sizeof(frame));
-                lra_process_vibration(&left_v, &right_v, false, &frame);
-                if (lra_build_steamdeck_hid_packet != NULL) {
-                    uint8_t report[64];
-                    lra_build_steamdeck_hid_packet(&frame, report);
-                    pthread_mutex_lock(&g_media_mtx);
-                    memcpy(g_hid.last_hid_report, report, sizeof(report));
-                    pthread_mutex_unlock(&g_media_mtx);
-                }
-            }
+            media_vib_commit_batch(&vh, 1u, &val, 1u);
         }
         return 1;
     }
 
-    case 204u: { /* GetActualVibrationValue */
+    case 202u: { /* GetActualVibrationValue */
         uint32_t vh = media_raw_avail(ctx, 16u, 4u) ? media_read_u32(ctx->tls_buf + ctx->off + 16u) : 0u;
         struct NnHidVibrationValue val;
         pthread_mutex_lock(&g_media_mtx);
-        val = (((vh >> 24) & 1u) != 0u) ? g_hid.vib_right : g_hid.vib_left;
+        val = media_vib_is_right(vh) ? g_hid.vib_right : g_hid.vib_left;
         pthread_mutex_unlock(&g_media_mtx);
         memcpy(payload, &val, sizeof(val));
         *ctx->payload_sz = sizeof(val);
         return 1;
     }
 
+    case 203u: /* CreateActiveVibrationDeviceList */
+        *ctx->out_handle = HLE_HANDLE_HID_VIB_LIST;
+        return 1;
+
+    case 204u: /* PermitVibration */
+        if (media_raw_avail(ctx, 16u, 1u)) {
+            uint8_t permit = ctx->tls_buf[ctx->off + 16u];
+            pthread_mutex_lock(&g_media_mtx);
+            g_hid.vibration_permitted = permit ? 1u : 0u;
+            pthread_mutex_unlock(&g_media_mtx);
+        }
+        return 1;
+
     case 205u: { /* IsVibrationPermitted */
-        uint32_t permitted = 1u;
+        pthread_mutex_lock(&g_media_mtx);
+        uint32_t permitted = g_hid.vibration_permitted ? 1u : 0u;
+        pthread_mutex_unlock(&g_media_mtx);
         memcpy(payload, &permitted, 4);
         *ctx->payload_sz = 4u;
         return 1;
     }
 
     case 206u: { /* SendVibrationValues */
-        const HleIpcBuf *in_buf = media_first_in_buf(ctx);
-        if (in_buf != NULL) {
-            struct NnHidVibrationValue vals[2];
-            size_t got = hle_ipc_buf_read(in_buf, vals, sizeof(vals));
-            if (got >= sizeof(struct NnHidVibrationValue)) {
-                struct NnHidVibrationValue left_v, right_v;
-                pthread_mutex_lock(&g_media_mtx);
-                g_hid.vib_left = vals[0];
-                if (got >= sizeof(vals)) {
-                    g_hid.vib_right = vals[1];
-                }
-                left_v = g_hid.vib_left;
-                right_v = g_hid.vib_right;
-                pthread_mutex_unlock(&g_media_mtx);
-                if (lra_process_vibration != NULL) {
-                    struct LraActuatorFrame frame;
-                    memset(&frame, 0, sizeof(frame));
-                    lra_process_vibration(&left_v, &right_v, false, &frame);
-                }
+        const HleIpcBuf *in0 = media_in_buf_at(ctx, 0u);
+        const HleIpcBuf *in1 = media_in_buf_at(ctx, 1u);
+        uint32_t handles[MEDIA_HID_MAX_ACTIVE_VIB];
+        struct NnHidVibrationValue vals[MEDIA_HID_MAX_ACTIVE_VIB];
+        size_t n_handles = 0u, n_vals = 0u;
+        if (ctx->na >= 2u || (ctx->na == 0u && ctx->nx >= 2u)) {
+            if (in1 == NULL) return 1;
+            if (in0 != NULL) {
+                n_handles = hle_ipc_buf_read(in0, handles, sizeof(handles)) / sizeof(uint32_t);
             }
+            n_vals = hle_ipc_buf_read(in1, vals, sizeof(vals)) / sizeof(struct NnHidVibrationValue);
+        } else if (in0 != NULL) {
+            n_vals = hle_ipc_buf_read(in0, vals, sizeof(struct NnHidVibrationValue) * 2u) /
+                     sizeof(struct NnHidVibrationValue);
         }
+        media_vib_commit_batch(handles, n_handles, vals, n_vals);
         return 1;
     }
+
+    case 207u: /* SendVibrationGcErmCommand */
+        return 1;
+
+    case 208u: { /* GetActualVibrationGcErmCommand */
+        uint64_t cmd = 0ULL;
+        memcpy(payload, &cmd, 8);
+        *ctx->payload_sz = 8u;
+        return 1;
+    }
+
+    case 209u: /* BeginPermitVibrationSession */
+        pthread_mutex_lock(&g_media_mtx);
+        g_hid.vib_session_active = 1;
+        pthread_mutex_unlock(&g_media_mtx);
+        return 1;
+
+    case 210u: /* EndPermitVibrationSession */
+        pthread_mutex_lock(&g_media_mtx);
+        g_hid.vib_session_active = 0;
+        pthread_mutex_unlock(&g_media_mtx);
+        return 1;
+
+    case 211u: { /* IsVibrationDeviceMounted */
+        uint32_t mounted = 1u;
+        memcpy(payload, &mounted, 4);
+        *ctx->payload_sz = 4u;
+        return 1;
+    }
+
+    case 212u:
+    case 213u:
+    case 214u:
+        return 1;
 
     case 304u: /* ActivateSevenSixAxisSensor */
     case 305u: /* StartSevenSixAxisSensor */
@@ -612,6 +682,32 @@ static int media_handle_hid(HleCmifCtx *ctx) {
     default:
         return 1;
     }
+}
+
+static int media_handle_hid_vib_list(HleCmifCtx *ctx) {
+    uint32_t cmd_id = ctx->cmd_id;
+    if (cmd_id == 0u) { /* Activate(VibrationDeviceHandle) */
+        if (media_raw_avail(ctx, 16u, 4u)) {
+            uint32_t vh = media_read_u32(ctx->tls_buf + ctx->off + 16u);
+            pthread_mutex_lock(&g_media_mtx);
+            int found = 0;
+            for (uint32_t i = 0u; i < g_hid.active_vib_count; i++) {
+                if (g_hid.active_vib_handles[i] == vh) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found && g_hid.active_vib_count < MEDIA_HID_MAX_ACTIVE_VIB) {
+                g_hid.active_vib_handles[g_hid.active_vib_count++] = vh;
+            }
+            pthread_mutex_unlock(&g_media_mtx);
+        }
+        return 1;
+    }
+    if (cmd_id == 1u) {
+        return 1;
+    }
+    return 1;
 }
 
 /* =========================================================================
@@ -1938,6 +2034,9 @@ int hle_svc_media_dispatch(HleCmifCtx *ctx) {
 
     if (handle == HLE_HANDLE_HID || handle == HLE_HANDLE_HID_SHM) {
         return media_handle_hid(ctx);
+    }
+    if (handle == HLE_HANDLE_HID_VIB_LIST) {
+        return media_handle_hid_vib_list(ctx);
     }
     if (handle == HLE_HANDLE_AUDOUT) {
         return media_handle_audout_mgr(ctx);

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+import os
 import shutil
 import subprocess
 import sys
@@ -20,9 +21,181 @@ HLE_SRCS = [
 ]
 
 
+def _find_windows_zig() -> Path | None:
+    env_zig = os.environ.get("RECOMPDECK_ZIG_BIN", "").strip()
+    if env_zig and Path(env_zig).is_file():
+        return Path(env_zig)
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        cand = Path(local_app) / "RecompDeck-tools" / "zig" / "zig.exe"
+        if cand.is_file():
+            return cand
+    which = shutil.which("zig")
+    return Path(which) if which else None
+
+
+HID_VIB_CHECK_C = r"""
+static int check_hid_vibration_cmif(uint8_t *arena, uint64_t in_va) {
+    uint8_t *in_p = arena + in_va;
+    uint8_t tls[256];
+    uint32_t vh0 = 0x00020001u; /* Left */
+    uint32_t vh1 = 0x01020001u; /* Right */
+
+    /* 203: CreateActiveVibrationDeviceList -> MoveHandle HLE_HANDLE_HID_VIB_LIST (0x104F) */
+    prep_cmif(tls, sizeof(tls), 203u, 8u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 200;
+    if ((get_u32(tls + 4) & 0x3FFu) != 8u || (get_u32(tls + 4) >> 31) != 1u) return 201;
+    if (get_u32(tls + 8) != (1u << 5)) return 202; /* MoveHandle descriptor (move_cnt=1) */
+    uint32_t vib_list_h = get_u32(tls + 12);
+    if (vib_list_h != HLE_HANDLE_HID_VIB_LIST) return 203;
+
+    /* IActiveVibrationDeviceList cmd=0 (Activate) & cmd=1 */
+    prep_cmif(tls, sizeof(tls), 0u, 10u);
+    put_u32(tls + 32, vh0);
+    if (hle_ipc_handle_cmif(vib_list_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 204;
+    if (get_u32(tls + 4) != 8u) return 205;
+
+    prep_cmif(tls, sizeof(tls), 0u, 10u);
+    put_u32(tls + 32, vh1);
+    if (hle_ipc_handle_cmif(vib_list_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 206;
+
+    prep_cmif(tls, sizeof(tls), 1u, 8u);
+    if (hle_ipc_handle_cmif(vib_list_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 207;
+
+    /* 200: GetVibrationDeviceInfo -> 8B raw SFCO payload { type=1 (LRA), pos=0/1 } */
+    prep_cmif(tls, sizeof(tls), 200u, 10u);
+    put_u32(tls + 32, vh0);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 208;
+    if (get_u32(tls + 4) != 10u || get_u32(tls + 32) != 1u || get_u32(tls + 36) != 0u) return 209;
+
+    prep_cmif(tls, sizeof(tls), 200u, 10u);
+    put_u32(tls + 32, vh1);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 210;
+    if (get_u32(tls + 4) != 10u || get_u32(tls + 32) != 1u || get_u32(tls + 36) != 1u) return 211;
+
+    /* 201: SendVibrationValue + 202: GetActualVibrationValue */
+    prep_cmif(tls, sizeof(tls), 201u, 16u);
+    put_u32(tls + 32, vh0);
+    put_f32(tls + 36, 0.5f); put_f32(tls + 40, 160.0f);
+    put_f32(tls + 44, 0.3f); put_f32(tls + 48, 240.0f);
+    put_u64(tls + 56, 0x11223344ULL);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 212;
+    if (get_u32(tls + 4) != 8u) return 213;
+
+    prep_cmif(tls, sizeof(tls), 201u, 16u);
+    put_u32(tls + 32, vh1);
+    put_f32(tls + 36, 0.75f); put_f32(tls + 40, 180.0f);
+    put_f32(tls + 44, 0.25f); put_f32(tls + 48, 280.0f);
+    put_u64(tls + 56, 0x11223344ULL);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 214;
+
+    prep_cmif(tls, sizeof(tls), 202u, 10u);
+    put_u32(tls + 32, vh0);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 215;
+    if (get_u32(tls + 4) != 12u) return 216;
+    if (get_f32(tls + 32) < 0.49f || get_f32(tls + 32) > 0.51f ||
+        get_f32(tls + 36) < 159.9f || get_f32(tls + 36) > 160.1f ||
+        get_f32(tls + 40) < 0.29f || get_f32(tls + 40) > 0.31f ||
+        get_f32(tls + 44) < 239.9f || get_f32(tls + 44) > 240.1f) return 217;
+
+    prep_cmif(tls, sizeof(tls), 202u, 10u);
+    put_u32(tls + 32, vh1);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 218;
+    if (get_u32(tls + 4) != 12u ||
+        get_f32(tls + 32) < 0.74f || get_f32(tls + 32) > 0.76f ||
+        get_f32(tls + 44) < 279.9f || get_f32(tls + 44) > 280.1f) return 219;
+
+    /* 204: PermitVibration & 205: IsVibrationPermitted */
+    prep_cmif(tls, sizeof(tls), 205u, 8u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 220;
+    if (get_u32(tls + 4) != 9u || get_u32(tls + 32) != 1u) return 221;
+
+    prep_cmif(tls, sizeof(tls), 204u, 9u);
+    tls[32] = 0u;
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 222;
+    if (get_u32(tls + 4) != 8u) return 223;
+
+    prep_cmif(tls, sizeof(tls), 205u, 8u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u32(tls + 32) != 0u) return 224;
+
+    prep_cmif(tls, sizeof(tls), 204u, 9u);
+    tls[32] = 1u;
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 225;
+
+    prep_cmif(tls, sizeof(tls), 205u, 8u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u32(tls + 32) != 1u) return 226;
+
+    /* 206: SendVibrationValues (A-buf 0 = handles[], A-buf 1 = values[]) */
+    put_u32(in_p + 0, vh1);
+    put_u32(in_p + 4, vh0);
+    put_f32(in_p + 64 + 0, 0.9f); put_f32(in_p + 64 + 4, 150.0f);
+    put_f32(in_p + 64 + 8, 0.4f); put_f32(in_p + 64 + 12, 300.0f);
+    put_f32(in_p + 64 + 16, 0.2f); put_f32(in_p + 64 + 20, 120.0f);
+    put_f32(in_p + 64 + 24, 0.1f); put_f32(in_p + 64 + 28, 200.0f);
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (2u << 20)); /* na = 2 */
+    put_u32(tls + 4, 10u);
+    encode_ab(tls + 8, in_va, 8ULL);
+    encode_ab(tls + 20, in_va + 64ULL, 32ULL);
+    put_u32(tls + 32, 0x49434653u);
+    put_u32(tls + 40, 206u);
+    put_u64(tls + 48, 0x11223344ULL);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 227;
+    if (get_u32(tls + 4) != 8u) return 228;
+
+    prep_cmif(tls, sizeof(tls), 202u, 10u);
+    put_u32(tls + 32, vh1);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 ||
+        get_f32(tls + 32) < 0.89f || get_f32(tls + 32) > 0.91f ||
+        get_f32(tls + 44) < 299.9f || get_f32(tls + 44) > 300.1f) return 229;
+
+    prep_cmif(tls, sizeof(tls), 202u, 10u);
+    put_u32(tls + 32, vh0);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 ||
+        get_f32(tls + 32) < 0.19f || get_f32(tls + 32) > 0.21f ||
+        get_f32(tls + 44) < 199.9f || get_f32(tls + 44) > 200.1f) return 230;
+
+    /* 207..214 */
+    prep_cmif(tls, sizeof(tls), 207u, 12u);
+    put_u32(tls + 32, vh0);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL || get_u32(tls + 4) != 8u) return 231;
+
+    prep_cmif(tls, sizeof(tls), 208u, 10u);
+    put_u32(tls + 32, vh0);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 232;
+    if (get_u32(tls + 4) != 10u || get_u64(tls + 32) != 0ULL) return 233;
+
+    prep_cmif(tls, sizeof(tls), 209u, 8u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL || get_u32(tls + 4) != 8u) return 234;
+
+    prep_cmif(tls, sizeof(tls), 210u, 8u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL || get_u32(tls + 4) != 8u) return 235;
+
+    prep_cmif(tls, sizeof(tls), 211u, 10u);
+    put_u32(tls + 32, vh0);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 236;
+    if (get_u32(tls + 4) != 9u || get_u32(tls + 32) != 1u) return 237;
+
+    uint32_t extra_cmds[3] = { 212u, 213u, 214u };
+    for (size_t i = 0u; i < 3u; i++) {
+        prep_cmif(tls, sizeof(tls), extra_cmds[i], 8u);
+        if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL || get_u32(tls + 4) != 8u) return 238;
+    }
+
+    /* svcCloseHandle on HLE_HANDLE_HID_VIB_LIST succeeds cleanly */
+    uint64_t cr[8] = { vib_list_h };
+    if (hle_svc_dispatch(HLE_SVC_CLOSE_HANDLE, cr) != 0ULL) return 239;
+
+    return 0;
+}
+"""
+
+
 class TestHidAudioHle(unittest.TestCase):
     def test_media_files_exist_and_clean_of_forbidden_names(self):
         targets = [
+            RUNNER_DIR / "src" / "hle_kernel.h",
             RUNNER_DIR / "src" / "hle" / "hle_svc_media.c",
             RUNNER_DIR / "deck_hw" / "deck_audio_out.c",
             RUNNER_DIR / "deck_hw" / "deck_audio_out.h",
@@ -37,13 +210,182 @@ class TestHidAudioHle(unittest.TestCase):
                 if "switch" in low and not low.lstrip().startswith("switch"):
                     self.assertNotIn("switch", low, f"Unexpected token 'switch' in {path}:{idx}")
 
+    def test_hid_vibration_cmif_and_vib_list_unit(self):
+        if sys.platform == "win32":
+            zig = _find_windows_zig()
+            if not zig:
+                self.skipTest("zig.exe not available on Windows")
+        else:
+            cc = shutil.which("gcc") or shutil.which("cc")
+            if not cc:
+                self.skipTest("No C compiler available")
+
+        harness = (
+            r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+int hle_svc_am_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_fs_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_sys_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_vi_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+void hle_fs_reset_state(void) {}
+void hle_vi_reset(void) {}
+void hle_nvdrv_reset(void) {}
+
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static void put_f32(uint8_t *p, float v) { memcpy(p, &v, 4); }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+static uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; memcpy(&v, p, 8); return v; }
+static float get_f32(const uint8_t *p) { float v = 0.0f; memcpy(&v, p, 4); return v; }
+
+static void encode_ab(uint8_t *d, uint64_t addr, uint64_t size) {
+    uint32_t d0 = (uint32_t)(size & 0xFFFFFFFFu);
+    uint32_t d1 = (uint32_t)(addr & 0xFFFFFFFFu);
+    uint32_t d2 = (uint32_t)((((addr >> 32) & 0xFu) << 28) |
+                             (((size >> 32) & 0xFu) << 24) |
+                             (((addr >> 36) & 0x3FFFFFu) << 2));
+    put_u32(d + 0, d0);
+    put_u32(d + 4, d1);
+    put_u32(d + 8, d2);
+}
+
+static void prep_cmif(uint8_t *tls, size_t sz, uint32_t cmd_id, uint32_t raw_words) {
+    memset(tls, 0, sz);
+    put_u32(tls + 0, 4u);
+    put_u32(tls + 4, raw_words);
+    put_u32(tls + 16, 0x49434653u);
+    put_u32(tls + 24, cmd_id);
+}
+"""
+            + HID_VIB_CHECK_C
+            + r"""
+int main(void) {
+    const uint64_t arena_sz = HLE_GUEST_STACK_BASE + 0x200000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+    if (mprotect(arena + HLE_GUEST_STACK_BASE, 0x100000ULL, PROT_READ | PROT_WRITE) != 0) return 2;
+
+    hle_kernel_init(arena, arena_sz);
+
+    uint64_t r[8] = {0};
+    r[0] = HLE_GUEST_STACK_BASE;
+    r[1] = 0x100000ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_PHYSICAL_MEMORY, r) != 0ULL) return 3;
+
+    uint64_t in_va = HLE_GUEST_STACK_BASE + 0x10000ULL;
+    int vib_rc = check_hid_vibration_cmif(arena, in_va);
+    if (vib_rc != 0) return vib_rc;
+
+    /* Domain session path: CreateActiveVibrationDeviceList -> domain obj -> Activate -> CloseVirtualHandle */
+    uint8_t tls[256];
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 5u); /* Control: ConvertCurrentObjectToDomain */
+    put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u);
+    put_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 250;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u);
+    put_u32(tls + 4, 12u);
+    tls[16] = 1u; /* dom_cmd = SendMessage */
+    put_u32(tls + 20, 1u); /* root IHidServer object id */
+    put_u32(tls + 32, 0x49434653u);
+    put_u32(tls + 40, 203u); /* CreateActiveVibrationDeviceList */
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0) return 251;
+    if (get_u32(tls + 16) != 1u || get_u64(tls + 40) != 0ULL) return 252;
+    uint32_t vib_obj_id = get_u32(tls + 48);
+    if (vib_obj_id == 0u) return 253;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u);
+    put_u32(tls + 4, 14u);
+    tls[16] = 1u;
+    put_u32(tls + 20, vib_obj_id);
+    put_u32(tls + 32, 0x49434653u);
+    put_u32(tls + 40, 0u); /* Activate */
+    put_u32(tls + 48, 0x00020001u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0 || get_u64(tls + 40) != 0ULL) return 254;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u);
+    put_u32(tls + 4, 8u);
+    tls[16] = 2u; /* CloseVirtualHandle */
+    put_u32(tls + 20, vib_obj_id);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0) return 255;
+
+    munmap(arena, (size_t)arena_sz);
+    printf("HID_VIB_CMIF_OK\n");
+    return 0;
+}
+"""
+        )
+
+        vib_srcs = [
+            str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+            str(RUNNER_DIR / "deck_hw" / "lra_haptics.c"),
+            str(RUNNER_DIR / "src" / "hle_kernel.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_mem.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_svc_media.c"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_hid_vib.c"
+            c_file.write_text(harness, encoding="utf-8")
+            if sys.platform == "win32":
+                exe_file = tdp / "test_hid_vib.exe"
+                cmd = [
+                    str(zig), "cc", "-target", "x86_64-windows-gnu",
+                    "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *vib_srcs,
+                    "-lws2_32", "-o", str(exe_file),
+                ]
+                subprocess.check_call(cmd)
+                out = subprocess.check_output([str(exe_file)], text=True).strip()
+            else:
+                bin_file = tdp / "test_hid_vib"
+                cmd = [
+                    cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *vib_srcs,
+                    "-ldl", "-lm", "-o", str(bin_file),
+                ]
+                subprocess.check_call(cmd)
+                out = subprocess.check_output([str(bin_file)], text=True).strip()
+            self.assertIn("HID_VIB_CMIF_OK", out)
+
     @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck C compile test only")
     def test_hid_audout_audren_hwopus_standalone_and_full_audio_unit(self):
         cc = shutil.which("gcc") or shutil.which("cc")
         if not cc:
             self.skipTest("No C compiler available")
 
-        harness_standalone = r"""
+        harness_standalone = (
+            r"""
 #define _DEFAULT_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -71,13 +413,6 @@ static void encode_ab(uint8_t *d, uint64_t addr, uint64_t size) {
     put_u32(d + 8, d2);
 }
 
-static void encode_xc(uint8_t *d, uint64_t addr, uint64_t size) {
-    uint32_t d0 = (uint32_t)(addr & 0xFFFFFFFFu);
-    uint32_t d1 = (uint32_t)(((addr >> 32) & 0xFFFFu) | ((size & 0xFFFFu) << 16));
-    put_u32(d + 0, d0);
-    put_u32(d + 4, d1);
-}
-
 static void prep_cmif(uint8_t *tls, size_t sz, uint32_t cmd_id, uint32_t raw_words) {
     memset(tls, 0, sz);
     put_u32(tls + 0, 4u);
@@ -85,19 +420,22 @@ static void prep_cmif(uint8_t *tls, size_t sz, uint32_t cmd_id, uint32_t raw_wor
     put_u32(tls + 16, 0x49434653u);
     put_u32(tls + 24, cmd_id);
 }
-
+"""
+            + HID_VIB_CHECK_C
+            + r"""
 int main(void) {
     const uint64_t arena_sz = HLE_GUEST_STACK_BASE + 0x200000ULL;
     uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (arena == MAP_FAILED) return 1;
+    if (mprotect(arena + HLE_GUEST_STACK_BASE, 0x100000ULL, PROT_READ | PROT_WRITE) != 0) return 2;
 
     hle_kernel_init(arena, arena_sz);
 
     uint64_t r[8] = {0};
     r[0] = HLE_GUEST_STACK_BASE;
     r[1] = 0x100000ULL;
-    if (hle_svc_dispatch(HLE_SVC_MAP_PHYSICAL_MEMORY, r) != 0ULL) return 2;
+    if (hle_svc_dispatch(HLE_SVC_MAP_PHYSICAL_MEMORY, r) != 0ULL) return 3;
 
     uint64_t in_va  = HLE_GUEST_STACK_BASE + 0x10000ULL;
     uint64_t out_va = HLE_GUEST_STACK_BASE + 0x20000ULL;
@@ -157,23 +495,8 @@ int main(void) {
     prep_cmif(tls, sizeof(tls), 124u, 8u);
     if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0) return 23;
 
-    memset(out_p, 0, 64);
-    memset(tls, 0, sizeof(tls));
-    put_u32(tls + 0, 4u);
-    put_u32(tls + 4, 10u | (2u << 10)); /* cmode=2 -> 1 C-buf */
-    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 200u); /* GetVibrationDeviceHandles */
-    put_u32(tls + 32, 0x20u); put_u32(tls + 36, 0x02u);
-    encode_xc(tls + 48u, out_va, 8ULL);
-    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0) return 24;
-    uint32_t vh0 = get_u32(out_p + 0);
-    uint32_t vh1 = get_u32(out_p + 4);
-    if (vh0 == 0u || vh1 == 0u || vh0 == vh1) return 25;
-
-    prep_cmif(tls, sizeof(tls), 203u, 14u); /* SendVibrationValue */
-    put_u32(tls + 32, vh0);
-    put_f32(tls + 36, 0.5f); put_f32(tls + 40, 160.0f);
-    put_f32(tls + 44, 0.3f); put_f32(tls + 48, 240.0f);
-    if (hle_ipc_handle_cmif(HLE_HANDLE_HID, tls, sizeof(tls)) != 0) return 26;
+    int vib_rc = check_hid_vibration_cmif(arena, in_va);
+    if (vib_rc != 0) return vib_rc;
 
     /* SevenSixAxisSensor cmds 304..310 */
     prep_cmif(tls, sizeof(tls), 309u, 10u); /* GetSevenSixAxisSensorFusionStrength -> 0.04f */
@@ -419,6 +742,7 @@ int main(void) {
     return 0;
 }
 """
+        )
 
         harness_full_audio = r"""
 #include <stdint.h>
