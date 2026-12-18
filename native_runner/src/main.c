@@ -525,46 +525,242 @@ static void *ipc_epoll_thread_main(void *arg) {
 }
 #endif
 
-static int run_guest_entry(const RecompHostAPI_v1 *api, void *handle, recomp_module_entry_fn entry) {
-    /* RECOMPDECK_ENTRY_OFF=<hex>: call the guest function at
-       GUEST_CODE_BASE+off directly instead of recomp_module_entry,
-       which only reaches the stub at base+0. */
-    const char *entry_off_env = getenv("RECOMPDECK_ENTRY_OFF");
-    if (entry_off_env && *entry_off_env) {
-        typedef uint64_t (*recomp_fn_ptr_t)(const RecompHostAPI_v1 *, uint64_t *, uint64_t);
-        typedef recomp_fn_ptr_t (*recomp_lookup_fn_t)(uint64_t);
-        recomp_lookup_fn_t lookup = (recomp_lookup_fn_t)dlsym(handle, "recomp_lookup_fn");
-        /* Comma-separated offset list runs each entry in-process in
-           order (rtld dependency order). A single offset keeps the old behavior. */
-        char *seq = strdup(entry_off_env);
-        char *saveptr = NULL;
-        char *tok = strtok_r(seq, ",", &saveptr);
-        int rc = 0;
-        while (tok) {
-            uint64_t off = strtoull(tok, NULL, 0);
-            recomp_fn_ptr_t fn = lookup ? lookup(GUEST_CODE_BASE + off) : NULL;
+static int run_guest_entry_sequence(const RecompHostAPI_v1 *api, void *handle, recomp_module_entry_fn entry);
+
+#define MAX_INIT_ARRAY_SPECS 16
+
+typedef struct InitArraySpec {
+    uint64_t va;
+    uint32_t count;
+} InitArraySpec;
+
+static InitArraySpec g_init_arrays[MAX_INIT_ARRAY_SPECS];
+static size_t g_init_array_count = 0;
+
+static bool parse_init_array_spec(const char *spec, InitArraySpec *out) {
+    if (!spec || !out) {
+        return false;
+    }
+    const char *colon = strchr(spec, ':');
+    if (!colon || colon == spec || colon[1] == '\0' || strchr(colon + 1, ':') != NULL) {
+        return false;
+    }
+    size_t va_len = (size_t)(colon - spec);
+    if (va_len >= 32u) {
+        return false;
+    }
+    char va_buf[32];
+    memcpy(va_buf, spec, va_len);
+    va_buf[va_len] = '\0';
+    if (va_buf[0] == '-' || va_buf[0] == '+' || va_buf[0] == ' ' || va_buf[0] == '\t') {
+        return false;
+    }
+    errno = 0;
+    char *end_va = NULL;
+    unsigned long long va_ull = strtoull(va_buf, &end_va, 16);
+    if (errno == ERANGE || end_va == va_buf || *end_va != '\0') {
+        return false;
+    }
+    const char *cnt_str = colon + 1;
+    if (cnt_str[0] == '-' || cnt_str[0] == '+' || cnt_str[0] == ' ' || cnt_str[0] == '\t') {
+        return false;
+    }
+    int cnt_base = (cnt_str[0] == '0' && (cnt_str[1] == 'x' || cnt_str[1] == 'X')) ? 16 : 10;
+    errno = 0;
+    char *end_cnt = NULL;
+    unsigned long long cnt_ull = strtoull(cnt_str, &end_cnt, cnt_base);
+    if (errno == ERANGE || end_cnt == cnt_str || *end_cnt != '\0' || cnt_ull > UINT32_MAX) {
+        return false;
+    }
+    uint64_t va = (uint64_t)va_ull;
+    uint32_t count = (uint32_t)cnt_ull;
+    if (va > GUEST_ARENA_SIZE ||
+        (count > 0u && (va > GUEST_ARENA_SIZE - 8ULL ||
+                        (uint64_t)count > (GUEST_ARENA_SIZE - va) / 8ULL))) {
+        return false;
+    }
+    out->va = va;
+    out->count = count;
+    return true;
+}
+
+typedef uint64_t (*recomp_fn_ptr_t)(const RecompHostAPI_v1 *, uint64_t *, uint64_t);
+typedef recomp_fn_ptr_t (*recomp_lookup_fn_t)(uint64_t);
+
+static char *trim_ascii_ws(char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') {
+        s++;
+    }
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        s[--len] = '\0';
+    }
+    return s;
+}
+
+static int run_init_arrays(const RecompHostAPI_v1 *api, recomp_lookup_fn_t lookup, uint64_t sp) {
+    const uint8_t *guest_base = api->guest_base;
+    size_t total = 0;
+    for (size_t s = 0; s < g_init_array_count; s++) {
+        uint64_t va = g_init_arrays[s].va;
+        uint32_t count = g_init_arrays[s].count;
+        for (uint32_t i = 0; i < count; i++) {
+            if (g_should_exit) {
+                return 0;
+            }
+            if (va > GUEST_ARENA_SIZE - 8ULL ||
+                (uint64_t)i > (GUEST_ARENA_SIZE - 8ULL - va) / 8ULL) {
+                fprintf(stderr, "[deck-recomp-runner] init_array range 0x%llX[%u] out of arena bounds\n",
+                        (unsigned long long)va, i);
+                return 2;
+            }
+            uint64_t slot_va = va + (uint64_t)i * 8ULL;
+            if (!hle_is_guest_range_mapped(slot_va, sizeof(uint64_t))) {
+                fprintf(stderr, "[deck-recomp-runner] init_array slot 0x%llX out of mapped guest range\n",
+                        (unsigned long long)slot_va);
+                return 2;
+            }
+            uint64_t fn_va = 0ULL;
+            memcpy(&fn_va, guest_base + slot_va, sizeof(fn_va));
+            if (fn_va == 0ULL) {
+                continue;
+            }
+            recomp_fn_ptr_t fn = lookup ? lookup(fn_va) : NULL;
             if (!fn) {
-                fprintf(stderr, "[deck-recomp-runner] entry override offset 0x%llX not found\n",
-                        (unsigned long long)off);
-                rc = 2;
+                fprintf(stderr,
+                        "[deck-recomp-runner] warning: init_array slot 0x%llX target 0x%llX not found\n",
+                        (unsigned long long)slot_va, (unsigned long long)fn_va);
+                continue;
+            }
+            uint64_t entry_regs[32];
+            memset(entry_regs, 0, sizeof(entry_regs));
+            entry_regs[0] = 0ULL;
+            entry_regs[1] = HLE_HANDLE_MAIN_THREAD;
+            (void)fn(api, entry_regs, sp);
+            total++;
+        }
+    }
+    fprintf(stderr, "[deck-recomp-runner] ran %llu init_array constructors\n",
+            (unsigned long long)total);
+    return 0;
+}
+
+static int run_guest_entry_sequence(const RecompHostAPI_v1 *api, void *handle, recomp_module_entry_fn entry) {
+    /* RECOMPDECK_ENTRY_OFF=<seq>: comma-separated entry sequence of
+       "va:<addr>", "init_arrays", or "<hex_off>" (GUEST_CODE_BASE + off).
+       When unset/empty, call recomp_module_entry(api). */
+    const char *entry_off_env = getenv("RECOMPDECK_ENTRY_OFF");
+    if (!entry_off_env || !*entry_off_env) {
+        return entry(api);
+    }
+
+    recomp_lookup_fn_t lookup = (recomp_lookup_fn_t)dlsym(handle, "recomp_lookup_fn");
+    char *seq = strdup(entry_off_env);
+    if (!seq) {
+        return 1;
+    }
+
+    size_t tok_count = 0;
+    bool has_va_or_init = false;
+    {
+        char *probe = strdup(entry_off_env);
+        if (!probe) {
+            free(seq);
+            return 1;
+        }
+        char *sp_probe = NULL;
+        for (char *t = strtok_r(probe, ",", &sp_probe); t != NULL; t = strtok_r(NULL, ",", &sp_probe)) {
+            char *trimmed = trim_ascii_ws(t);
+            if (*trimmed == '\0') {
+                continue;
+            }
+            tok_count++;
+            if (strcmp(trimmed, "init_arrays") == 0 || strncmp(trimmed, "va:", 3) == 0) {
+                has_va_or_init = true;
+            }
+        }
+        free(probe);
+    }
+    if (tok_count == 0) {
+        free(seq);
+        return entry(api);
+    }
+
+    bool single_plain_hex = (tok_count == 1 && !has_va_or_init);
+    uint64_t sp = GUEST_STACK_BASE + HLE_GUEST_MAIN_STACK_SIZE - 0x1000;
+    int rc = 0;
+    char *saveptr = NULL;
+
+    for (char *raw_tok = strtok_r(seq, ",", &saveptr);
+         raw_tok != NULL && !g_should_exit;
+         raw_tok = strtok_r(NULL, ",", &saveptr)) {
+        char *tok = trim_ascii_ws(raw_tok);
+        if (*tok == '\0') {
+            continue;
+        }
+
+        if (strcmp(tok, "init_arrays") == 0) {
+            rc = run_init_arrays(api, lookup, sp);
+            if (rc != 0) {
                 break;
             }
-            static uint64_t entry_regs[32];
-            memset(entry_regs, 0, sizeof(entry_regs));
-            entry_regs[0] = HLE_HANDLE_MAIN_THREAD;
-            uint64_t sp = GUEST_STACK_BASE + HLE_GUEST_MAIN_STACK_SIZE - 0x1000;
-            fprintf(stderr, "[deck-recomp-runner] entry override: calling guest fn at 0x%llX (off 0x%llX)\n",
-                    (unsigned long long)(GUEST_CODE_BASE + off), (unsigned long long)off);
-            rc = (int)fn(api, entry_regs, sp);
-            fprintf(stderr, "[deck-recomp-runner] entry override returned %d x0=0x%llX x1=0x%llX x2=0x%llX\n",
-                    rc, (unsigned long long)entry_regs[0], (unsigned long long)entry_regs[1],
-                    (unsigned long long)entry_regs[2]);
-            tok = strtok_r(NULL, ",", &saveptr);
+            continue;
         }
-        free(seq);
-        return rc;
+
+        bool is_va = (strncmp(tok, "va:", 3) == 0);
+        const char *num_str = is_va ? (tok + 3) : tok;
+        if (*num_str == '\0' || *num_str == '-' || *num_str == '+') {
+            fprintf(stderr, "[deck-recomp-runner] invalid entry override token '%s'\n", tok);
+            rc = 2;
+            break;
+        }
+        errno = 0;
+        char *end_num = NULL;
+        unsigned long long parsed = strtoull(num_str, &end_num, 0);
+        if (errno == ERANGE || end_num == num_str || *end_num != '\0') {
+            fprintf(stderr, "[deck-recomp-runner] invalid entry override token '%s'\n", tok);
+            rc = 2;
+            break;
+        }
+
+        uint64_t target_va = is_va ? (uint64_t)parsed : (GUEST_CODE_BASE + (uint64_t)parsed);
+        recomp_fn_ptr_t fn = lookup ? lookup(target_va) : NULL;
+        if (!fn) {
+            if (is_va) {
+                fprintf(stderr, "[deck-recomp-runner] entry override VA 0x%llX not found\n",
+                        (unsigned long long)target_va);
+            } else {
+                fprintf(stderr, "[deck-recomp-runner] entry override offset 0x%llX not found\n",
+                        parsed);
+            }
+            rc = 2;
+            break;
+        }
+
+        uint64_t entry_regs[32];
+        memset(entry_regs, 0, sizeof(entry_regs));
+        if (single_plain_hex) {
+            entry_regs[0] = HLE_HANDLE_MAIN_THREAD;
+        } else {
+            entry_regs[0] = 0ULL;
+            entry_regs[1] = HLE_HANDLE_MAIN_THREAD;
+        }
+
+        if (is_va) {
+            fprintf(stderr, "[deck-recomp-runner] entry override: calling guest fn at 0x%llX\n",
+                    (unsigned long long)target_va);
+        } else {
+            fprintf(stderr, "[deck-recomp-runner] entry override: calling guest fn at 0x%llX (off 0x%llX)\n",
+                    (unsigned long long)target_va, parsed);
+        }
+        rc = (int)fn(api, entry_regs, sp);
+        fprintf(stderr, "[deck-recomp-runner] entry override returned %d x0=0x%llX x1=0x%llX x2=0x%llX\n",
+                rc, (unsigned long long)entry_regs[0], (unsigned long long)entry_regs[1],
+                (unsigned long long)entry_regs[2]);
     }
-    return entry(api);
+
+    free(seq);
+    return rc;
 }
 
 #ifdef _WIN32
@@ -579,7 +775,7 @@ static volatile int g_guest_done = 0;
 
 static void *guest_main_thread_fn(void *arg) {
     GuestMainArgs *ga = (GuestMainArgs *)arg;
-    ga->rc = run_guest_entry(ga->api, ga->handle, ga->entry);
+    ga->rc = run_guest_entry_sequence(ga->api, ga->handle, ga->entry);
     __atomic_store_n(&g_guest_done, 1, __ATOMIC_RELEASE);
     return NULL;
 }
@@ -632,6 +828,21 @@ int main(int argc, char **argv) {
             audio_test = 1;
         } else if (strcmp(argv[i], "--windowed") == 0) {
             windowed_flag = true;
+        } else if (strcmp(argv[i], "--init-array") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "missing value for --init-array (expected <va_hex>:<count>)\n");
+                return 2;
+            }
+            if (g_init_array_count >= MAX_INIT_ARRAY_SPECS) {
+                fprintf(stderr, "too many --init-array options (max %d)\n", MAX_INIT_ARRAY_SPECS);
+                return 2;
+            }
+            InitArraySpec spec_parsed;
+            if (!parse_init_array_spec(argv[++i], &spec_parsed)) {
+                fprintf(stderr, "bad --init-array spec '%s' (expected <va_hex>:<count>)\n", argv[i]);
+                return 2;
+            }
+            g_init_arrays[g_init_array_count++] = spec_parsed;
         }
     }
     {
@@ -998,16 +1209,16 @@ int main(int argc, char **argv) {
                 pthread_join(guest_main_thread, NULL);
                 rc = ga.rc;
             } else {
-                rc = run_guest_entry(&api, handle, entry);
+                rc = run_guest_entry_sequence(&api, handle, entry);
             }
             pthread_mutex_lock(&g_guest_gpu_mtx);
             g_input_pump_running = false;
             pthread_mutex_unlock(&g_guest_gpu_mtx);
         } else {
-            rc = run_guest_entry(&api, handle, entry);
+            rc = run_guest_entry_sequence(&api, handle, entry);
         }
     } else {
-        rc = run_guest_entry(&api, handle, entry);
+        rc = run_guest_entry_sequence(&api, handle, entry);
     }
     hle_threads_shutdown();
 #else
@@ -1059,7 +1270,7 @@ int main(int argc, char **argv) {
         pthread_mutex_unlock(&g_guest_gpu_mtx);
     }
 
-    int rc = run_guest_entry(&api, handle, entry);
+    int rc = run_guest_entry_sequence(&api, handle, entry);
     hle_threads_shutdown();
     if (input_pump_started) {
         g_input_pump_stop = 1;

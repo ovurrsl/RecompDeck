@@ -155,6 +155,75 @@ def _make_minimal_nso(init_pc: int = 0x20) -> bytes:
     return bytes(hdr) + bytes(text) + bytes(rodata) + bytes(data)
 
 
+def _make_horizon_nso(
+    init_pc: int = 0x20,
+    init_array_entries: tuple[int, ...] = (),
+    exports: tuple[tuple[str, int, int, int], ...] = (),
+) -> bytes:
+    """Create a synthetic NSO0 with MOD0, .dynamic, DT_INIT_ARRAY, and dynsym/dynstr."""
+    text = bytearray(0x400)
+    rodata = bytearray(0x800)
+    data = bytearray(0x200)
+
+    ro_mem = 0x400
+    da_mem = 0xC00
+    mod0_ro_off = 0x10
+    dyn_ro_off = 0x40
+    mod0_abs = ro_mem + mod0_ro_off
+    dyn_abs = ro_mem + dyn_ro_off
+
+    struct.pack_into("<3I", text, 0, 1, mod0_abs, dyn_abs)
+    if init_pc:
+        struct.pack_into("<I", text, init_pc, 0xD65F03C0)  # ret
+    for _name, val, _info, shndx in exports:
+        if shndx != 0 and 0 < val < len(text):
+            struct.pack_into("<I", text, val, 0xD65F03C0)  # ret
+
+    rodata[mod0_ro_off : mod0_ro_off + 4] = b"MOD0"
+    struct.pack_into("<i", rodata, mod0_ro_off + 4, dyn_abs - mod0_abs)
+
+    dyn_tags: list[tuple[int, int]] = []
+    if init_pc:
+        dyn_tags.append((12, init_pc))  # DT_INIT
+
+    if init_array_entries:
+        arr_da_off = 0x20
+        for idx, val in enumerate(init_array_entries):
+            struct.pack_into("<Q", data, arr_da_off + idx * 8, val)
+        dyn_tags.append((25, da_mem + arr_da_off))  # DT_INIT_ARRAY
+        dyn_tags.append((27, len(init_array_entries) * 8))  # DT_INIT_ARRAYSZ
+
+    if exports:
+        sym_ro_off = 0x200
+        str_ro_off = sym_ro_off + (1 + len(exports)) * 24
+        strtab = bytearray(b"\x00")
+        for idx, (name, val, info, shndx) in enumerate(exports, start=1):
+            noff = len(strtab)
+            strtab.extend(name.encode("ascii") + b"\x00")
+            struct.pack_into("<IBBHQQ", rodata, sym_ro_off + idx * 24, noff, info, 0, shndx, val, 4)
+        rodata[str_ro_off : str_ro_off + len(strtab)] = strtab
+        dyn_tags.append((6, ro_mem + sym_ro_off))  # DT_SYMTAB
+        dyn_tags.append((5, ro_mem + str_ro_off))  # DT_STRTAB
+        dyn_tags.append((10, len(strtab)))  # DT_STRSZ
+
+    dyn_tags.append((0, 0))  # DT_NULL
+    for idx, (tag, val) in enumerate(dyn_tags):
+        struct.pack_into("<qQ", rodata, dyn_ro_off + idx * 16, tag, val)
+
+    text_foff = 0x100
+    ro_foff = text_foff + len(text)
+    da_foff = ro_foff + len(rodata)
+
+    hdr = bytearray(0x100)
+    hdr[0:4] = b"NSO0"
+    struct.pack_into("<I", hdr, 0x0C, 0)
+    struct.pack_into("<3I", hdr, 0x10, text_foff, 0, len(text))
+    struct.pack_into("<3I", hdr, 0x20, ro_foff, ro_mem, len(rodata))
+    struct.pack_into("<3I", hdr, 0x30, da_foff, da_mem, len(data))
+    struct.pack_into("<I", hdr, 0x3C, 0x40)
+    return bytes(hdr) + bytes(text) + bytes(rodata) + bytes(data)
+
+
 class _RecompHostAPIv1(ctypes.Structure):
     _fields_ = [
         ("abi_version", ctypes.c_uint32),
@@ -661,6 +730,375 @@ class TestWinLiveBoot(unittest.TestCase):
             self.assertEqual(manifest["entry_offs"], "0x100000020,0x200000030,0x40")
             saved_manifest = json.loads((work / "segments_manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved_manifest["entry_offs"], "0x100000020,0x200000030,0x40")
+            self.assertEqual(saved_manifest["init_arrays"], [])
+
+    def test_horizon_startup_sequence_init_arrays_and_reuse(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exefs = root / "exefs"
+            romfs = root / "romfs"
+            exefs.mkdir()
+            romfs.mkdir()
+
+            stb_global_func = (1 << 4) | 2
+            stb_weak_func = (2 << 4) | 2
+            (exefs / "sdk").write_bytes(
+                _make_horizon_nso(
+                    init_pc=0x20,
+                    init_array_entries=(0x200, 0x220),
+                    exports=(
+                        ("_init_libc0", 0x40, stb_global_func, 1),
+                        ("nnosInitialize", 0x60, stb_global_func, 1),
+                        ("_init_libc1", 0x80, stb_global_func, 1),
+                        ("nninitInitializeSdkModule", 0xA0, stb_global_func, 1),
+                        ("nninitStartup", 0xC0, stb_weak_func, 1),
+                        ("_init_libc2", 0xE0, stb_global_func, 1),
+                    ),
+                )
+            )
+            (exefs / "subsdk0").write_bytes(
+                _make_horizon_nso(
+                    init_pc=0x30,
+                    init_array_entries=(0x240,),
+                )
+            )
+            (exefs / "main").write_bytes(
+                _make_horizon_nso(
+                    init_pc=0x50,
+                    init_array_entries=(0x260, 0x280, 0x2A0),
+                    exports=(
+                        ("nninitStartup", 0x100, stb_global_func, 1),
+                        ("nnMain", 0x140, stb_global_func, 1),
+                    ),
+                )
+            )
+
+            work = root / "work"
+            work.mkdir()
+            fake_zig = root / "zig.exe"
+            fake_zig.write_bytes(b"")
+
+            async def _fake_build(**kwargs):
+                out_dll = kwargs["output_so"]
+                out_dll.write_bytes(b"MZ")
+                out_dll.with_suffix(".recomp_pcs").write_bytes(b"RPCS\x00\x00\x00\x00")
+                return out_dll, None
+
+            with mock.patch.object(win_live_boot, "build_multi_module_to_libgame", side_effect=_fake_build) as m_build:
+                _dll1, _patches1, manifest1 = win_live_boot.prepare_and_build_modules(
+                    exefs_dir=exefs,
+                    romfs_dir=romfs,
+                    work_dir=work,
+                    cache_dir=root / "cache",
+                    title_id="01007EF00011E000",
+                    zig_bin=fake_zig,
+                    jobs=4,
+                    force_rebuild=False,
+                    keep_cache=True,
+                )
+                self.assertEqual(m_build.call_count, 1)
+
+                # Second invocation without NSO changes must reuse up-to-date libgame_multi.dll.
+                _dll2, _patches2, manifest2 = win_live_boot.prepare_and_build_modules(
+                    exefs_dir=exefs,
+                    romfs_dir=romfs,
+                    work_dir=work,
+                    cache_dir=root / "cache",
+                    title_id="01007EF00011E000",
+                    zig_bin=fake_zig,
+                    jobs=4,
+                    force_rebuild=False,
+                    keep_cache=True,
+                )
+                self.assertEqual(m_build.call_count, 1)
+
+            expected_init_arrays = [
+                {"module": "sdk", "va_hex": "0x7200000C20", "count": 2},
+                {"module": "subsdk0", "va_hex": "0x7300000C20", "count": 1},
+                {"module": "main", "va_hex": "0x7100000C20", "count": 3},
+            ]
+            self.assertEqual(manifest1["init_arrays"], expected_init_arrays)
+            self.assertEqual(manifest2["init_arrays"], expected_init_arrays)
+
+            expected_entry_offs = ",".join(
+                [
+                    "va:0x7200000040",  # _init_libc0
+                    "va:0x7200000060",  # nnosInitialize
+                    "va:0x7200000080",  # _init_libc1
+                    "va:0x72000000A0",  # nninitInitializeSdkModule
+                    "va:0x7100000100",  # nninitStartup (strong main override over weak sdk)
+                    "va:0x72000000E0",  # _init_libc2
+                    "va:0x7200000020",  # sdk DT_INIT
+                    "va:0x7300000030",  # subsdk0 DT_INIT
+                    "va:0x7100000050",  # main DT_INIT
+                    "init_arrays",
+                    "va:0x7100000140",  # nnMain
+                ]
+            )
+            self.assertEqual(manifest1["entry_offs"], expected_entry_offs)
+            saved = json.loads((work / "segments_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["entry_offs"], expected_entry_offs)
+            self.assertEqual(saved["init_arrays"], expected_init_arrays)
+
+    def test_launcher_passes_init_array_cli_args_and_entry_offs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ext = root / "extracted"
+            (ext / "exefs").mkdir(parents=True)
+            (ext / "romfs").mkdir(parents=True)
+            (ext / "exefs" / "main").write_bytes(_make_minimal_nso())
+            fake_zig = root / "zig.exe"
+            fake_zig.write_bytes(b"")
+            work = root / "work"
+            work.mkdir()
+            save = root / "saves"
+            out_dll = work / "libgame_multi.dll"
+            patches = work / "patches.bin"
+            ro_bin = work / "rodata.bin"
+            ro_bin.write_bytes(b"\x00" * 16)
+
+            fake_manifest = {
+                "title_id": "01007EF00011E000",
+                "loads": [{"path": str(ro_bin), "va_hex": "0x7100000400"}],
+                "init_arrays": [
+                    {"module": "sdk", "va_hex": "0x7200000C20", "count": 2},
+                    {"module": "main", "va_hex": "0x7100000C20", "count": 3},
+                ],
+                "entry_offs": "va:0x7200000060,init_arrays,va:0x7100000140",
+                "romfs_dir": str(ext / "romfs"),
+            }
+
+            recorded: dict[str, object] = {}
+
+            def _fake_run(cmd, env=None, **_kwargs):
+                recorded["cmd"] = list(cmd)
+                recorded["env"] = dict(env or {})
+                return subprocess.CompletedProcess(cmd, 0)
+
+            clean_env = {k: v for k, v in os.environ.items() if k != "RECOMPDECK_ENTRY_OFF"}
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+                win_live_boot, "ensure_win_runner_built"
+            ), mock.patch.object(
+                win_live_boot,
+                "prepare_and_build_modules",
+                return_value=(out_dll, patches, fake_manifest),
+            ), mock.patch.object(win_live_boot.subprocess, "run", side_effect=_fake_run):
+                rc = win_live_boot.main(
+                    [
+                        "--game-dir",
+                        str(ext),
+                        "--work-dir",
+                        str(work),
+                        "--save-dir",
+                        str(save),
+                        "--zig",
+                        str(fake_zig),
+                        "--headless",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            cmd = recorded["cmd"]
+            init_pairs = [
+                cmd[i + 1]
+                for i, tok in enumerate(cmd)
+                if tok == "--init-array" and i + 1 < len(cmd)
+            ]
+            self.assertEqual(init_pairs, ["0x7200000C20:2", "0x7100000C20:3"])
+            self.assertNotIn("--windowed", cmd)
+            self.assertEqual(recorded["env"]["RECOMPDECK_ENTRY_OFF"], fake_manifest["entry_offs"])
+            self.assertEqual(recorded["env"]["RECOMPDECK_HEADLESS"], "1")
+
+            win_cmd = win_live_boot.build_runner_launch_cmd(
+                runner_exe=root / "deck-recomp-runner.exe",
+                title_id="01007EF00011E000",
+                output_dll=out_dll,
+                patches_path=patches,
+                manifest=fake_manifest,
+                save_dir=save,
+                headless=False,
+            )
+            self.assertIn("--windowed", win_cmd)
+
+    def test_e2e_runner_horizon_init_arrays_va_and_legacy_entry(self):
+        if os.name != "nt":
+            self.skipTest("Windows runner execution test requires Windows")
+        zig_bin = _find_windows_zig()
+        if zig_bin is None:
+            self.skipTest("Portable Zig (%LOCALAPPDATA%\\RecompDeck-tools\\zig\\zig.exe) not found")
+
+        subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "build_win_runner.py"), "--zig", str(zig_bin)],
+            cwd=str(REPO_ROOT),
+            check=True,
+        )
+        runner_exe = REPO_ROOT / "native_runner" / "deck-recomp-runner.exe"
+        self.assertTrue(runner_exe.is_file())
+
+        guest_c = r"""
+#include <stdint.h>
+#include "recomp_host_api.h"
+
+#define HLE_MAIN_THREAD 0x103FULL
+#define LOG_VA 0x1000000000ULL
+
+static void append_step(const RecompHostAPI_v1 *api, uint64_t step) {
+    volatile uint64_t *log = (volatile uint64_t *)(api->guest_base + LOG_VA);
+    uint64_t idx = log[0];
+    log[1 + idx] = step;
+    log[0] = idx + 1;
+}
+
+static uint64_t fn_nnos_init(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t sp) {
+    (void)sp;
+    if (x[0] != 0ULL || x[1] != HLE_MAIN_THREAD) return 10ULL;
+    append_step(api, 1ULL);
+    return 0ULL;
+}
+
+static uint64_t fn_sdk_ctor0(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t sp) {
+    (void)sp;
+    if (x[0] != 0ULL || x[1] != HLE_MAIN_THREAD) return 11ULL;
+    append_step(api, 2ULL);
+    return 1234ULL;  /* void ctor scratch in x0 must not abort sequence */
+}
+
+static uint64_t fn_sdk_ctor1(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t sp) {
+    (void)sp;
+    if (x[0] != 0ULL || x[1] != HLE_MAIN_THREAD) return 12ULL;
+    append_step(api, 3ULL);
+    return 0ULL;
+}
+
+static uint64_t fn_main_ctor0(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t sp) {
+    (void)sp;
+    if (x[0] != 0ULL || x[1] != HLE_MAIN_THREAD) return 13ULL;
+    append_step(api, 4ULL);
+    return 0ULL;
+}
+
+static uint64_t fn_nn_main(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t sp) {
+    (void)sp;
+    if (x[0] != 0ULL || x[1] != HLE_MAIN_THREAD) return 14ULL;
+    const volatile uint64_t *log = (const volatile uint64_t *)(api->guest_base + LOG_VA);
+    if (log[0] != 4ULL) return 20ULL;
+    if (log[1] != 1ULL || log[2] != 2ULL || log[3] != 3ULL || log[4] != 4ULL) return 21ULL;
+    return 0ULL;
+}
+
+static uint64_t fn_legacy_single(const RecompHostAPI_v1 *api, uint64_t *x, uint64_t sp) {
+    (void)api;
+    (void)sp;
+    return (x[0] == HLE_MAIN_THREAD && x[1] == 0ULL) ? 42ULL : 99ULL;
+}
+
+typedef uint64_t (*recomp_fn_t)(const RecompHostAPI_v1 *, uint64_t *, uint64_t);
+
+__declspec(dllexport)
+int recomp_module_entry(const RecompHostAPI_v1 *api) {
+    (void)api;
+    return 0;
+}
+
+__declspec(dllexport)
+recomp_fn_t recomp_lookup_fn(uint64_t pc) {
+    if (pc == 0x7100000040ULL) return fn_legacy_single;
+    if (pc == 0x7200000100ULL) return fn_nnos_init;
+    if (pc == 0x7200000200ULL) return fn_sdk_ctor0;
+    if (pc == 0x7200000220ULL) return fn_sdk_ctor1;
+    if (pc == 0x7100000200ULL) return fn_main_ctor0;
+    if (pc == 0x7100000300ULL) return fn_nn_main;
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            root = Path(td)
+            src_c = root / "synth_guest.c"
+            dll_path = root / "libgame_multi.dll"
+            src_c.write_text(guest_c, encoding="utf-8")
+            subprocess.run(
+                [
+                    str(zig_bin),
+                    "cc",
+                    "-target",
+                    "x86_64-windows-gnu",
+                    "-shared",
+                    "-O2",
+                    f"-I{INCLUDE_DIR}",
+                    str(src_c),
+                    "-o",
+                    str(dll_path),
+                ],
+                check=True,
+            )
+
+            sdk_arr = root / "sdk_init_array.bin"
+            main_arr = root / "main_init_array.bin"
+            sdk_arr.write_bytes(struct.pack("<3Q", 0x7200000200, 0, 0x7200000220))
+            main_arr.write_bytes(struct.pack("<2Q", 0x7100000200, 0x7100009999))
+
+            base_env = os.environ.copy()
+            base_env["RECOMPDECK_HEADLESS"] = "1"
+            base_env["RECOMPDECK_DATA_DIR"] = str(root / "data")
+            base_env["RECOMPDECK_SAVE_DIR"] = str(root / "save")
+            base_env["RECOMPDECK_BLACKBOX_PATH"] = str(root / "bb.shm")
+
+            horizon_env = dict(base_env)
+            horizon_env["RECOMPDECK_ENTRY_OFF"] = "va:0x7200000100,init_arrays,va:0x7100000300"
+            res = subprocess.run(
+                [
+                    str(runner_exe),
+                    "--title-id",
+                    "01007EF00011E000",
+                    "--lib",
+                    str(dll_path),
+                    "--load",
+                    f"{sdk_arr}@0x7200001000",
+                    "--load",
+                    f"{main_arr}@0x7100001000",
+                    "--init-array",
+                    "0x7200001000:3",
+                    "--init-array",
+                    "0x7100001000:2",
+                    "--save-dir",
+                    str(root / "save"),
+                ],
+                env=horizon_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("[deck-recomp-runner] ran 3 init_array constructors", res.stderr)
+            self.assertIn("0x7100009999 not found", res.stderr)
+
+            legacy_env = dict(base_env)
+            legacy_env["RECOMPDECK_ENTRY_OFF"] = "0x40"
+            res_legacy = subprocess.run(
+                [
+                    str(runner_exe),
+                    "--title-id",
+                    "01007EF00011E000",
+                    "--lib",
+                    str(dll_path),
+                    "--save-dir",
+                    str(root / "save"),
+                ],
+                env=legacy_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_legacy.returncode, 42, res_legacy.stderr)
+
+            bad_cli = subprocess.run(
+                [str(runner_exe), "--lib", str(dll_path), "--init-array", "bad_spec"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(bad_cli.returncode, 2)
 
 
 if __name__ == "__main__":
