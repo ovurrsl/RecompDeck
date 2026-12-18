@@ -1,6 +1,14 @@
-# RecompDeck (Master Architecture v2.0)
+# RecompDeck (`v0.0.1-dev`)
 
-100% Native Linux ELF Static Recompilation Engine & Decky Loader Plugin for Steam Deck (`x86_64-linux-gnu.2.35`, `-mcpu=znver2 -O3 -fno-plt -fPIC -shared -Wl,-Bsymbolic -flto=thin`, RADV Vulkan, Zero Proton, Firmware-Free Boot).
+Native ARM64-to-x86_64 static recompilation engine & Decky Loader plugin for **SteamOS** (Steam Deck LCD, Steam Deck OLED, Steam Machine) and **Windows x64** (`-mcpu=znver2` / `-O3`, Vulkan + SDL3 + PipeWire/WASAPI, zero compatibility-layer translation overhead).
+
+> [!NOTE]
+> Active early development (`v0.0.1-dev`): focus is on full 3D rendering, live input, audio, and cross-platform stability across handheld LCD/OLED, Steam Machine, and Windows testbeds before polishing per-device graphics/FSR profiles.
+
+## Target Platforms
+- **SteamOS / Steam Deck (LCD & OLED)**: Zen 2 native compilation (`x86_64-linux-gnu.2.35`, `-fno-plt -Wl,-Bsymbolic -flto=thin`), RADV Vulkan, Decky Loader Quick Access & Studio UI, live 800p/1080p Dock transitions, Dual-LRA haptics, PipeWire audio.
+- **SteamOS / Steam Machine (2026)**: High-resolution Vulkan swapchain & performance/quality profile scaling.
+- **Windows x64 (`x86_64-windows-gnu`)**: Zig-compiled native runner (`deck-recomp-runner.exe`), desktop Vulkan + SDL3 windowing, live WASAPI audio, and automated diagnostics/verification harness.
 
 ## Architecture & Directory Layout
 - **Decky Dual-Mode UI & Orchestrator**:
