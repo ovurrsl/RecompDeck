@@ -314,7 +314,15 @@ class Plugin:
             for entry in sorted(GAMES_DIR.iterdir()):
                 if not entry.is_dir():
                     continue
-                has_so = (entry / "libgame.so").is_file() or (entry / "libgame_multi.so").is_file()
+                has_so = any(
+                    (entry / fname).is_file()
+                    for fname in (
+                        "libgame.so",
+                        "libgame_multi_opt2.so",
+                        "libgame_multi_opt.so",
+                        "libgame_multi.so",
+                    )
+                )
                 parked = (entry / "PARKED_ON_LAN").is_file()
                 if has_so or parked:
                     manifest_path = entry / "manifest.json"
@@ -700,13 +708,15 @@ class Plugin:
             except Exception:
                 manifest = {}
 
-        multi_so = game_dir / "libgame_multi.so"
-        single_so = game_dir / "libgame.so"
         explicit_lib: Optional[Path] = None
         if isinstance(manifest.get("lib_path"), str) and Path(manifest["lib_path"]).is_file():
             explicit_lib = Path(manifest["lib_path"])
-        elif multi_so.is_file():
-            explicit_lib = multi_so
+        else:
+            for cand_name in ("libgame_multi_opt2.so", "libgame_multi_opt.so", "libgame_multi.so"):
+                cand_path = game_dir / cand_name
+                if cand_path.is_file():
+                    explicit_lib = cand_path
+                    break
 
         if explicit_lib is not None:
             args: List[str] = [str(RUNNER_BIN), "--title-id", title_id, "--lib", str(explicit_lib)]
@@ -748,6 +758,7 @@ class Plugin:
                 if script_bytes:
                     script_path = game_dir / "patch_script.bin"
                     script_path.write_bytes(script_bytes)
+                    chown_deck(script_path)
                     args.extend(["--patch-script", str(script_path)])
             except Exception:
                 pass
@@ -757,6 +768,12 @@ class Plugin:
         env["RECOMPDECK_SOCK_PATH"] = str(IPC_SOCK_PATH)
         env["RECOMPDECK_BLACKBOX_PATH"] = str(BLACKBOX_SHM_PATH)
         env["RECOMPDECK_SAVE_DIR"] = str(save_dir)
+        patch_romfs_dir = game_dir / "patch_romfs"
+        if patch_romfs_dir.is_dir() and not env.get("RECOMPDECK_PATCH_ROMFS_DIR"):
+            env["RECOMPDECK_PATCH_ROMFS_DIR"] = str(patch_romfs_dir)
+        dlc_dir = game_dir / "dlc"
+        if dlc_dir.is_dir() and not env.get("RECOMPDECK_DLC_DIR"):
+            env["RECOMPDECK_DLC_DIR"] = str(dlc_dir)
         entry_offs = manifest.get("entry_offs")
         if isinstance(entry_offs, str) and entry_offs.strip() and not env.get("RECOMPDECK_ENTRY_OFF"):
             env["RECOMPDECK_ENTRY_OFF"] = entry_offs.strip()
@@ -773,16 +790,24 @@ class Plugin:
         await self._stop_dropzone()
         self._pause_builds()
         args, env = self._build_launch_spec(title_id)
+        DATA_ROOT.mkdir(parents=True, exist_ok=True)
+        chown_deck(DATA_ROOT)
         save_dir = Path(env["RECOMPDECK_SAVE_DIR"])
         save_dir.mkdir(parents=True, exist_ok=True)
         chown_deck(save_dir)
         self._game_running = True
         self._current_title_id = title_id
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            env=env,
-            **deck_proc_kwargs(),
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                env=env,
+                **deck_proc_kwargs(),
+            )
+        except Exception:
+            self._game_running = False
+            self._current_title_id = None
+            self._resume_builds()
+            return False
         asyncio.create_task(self._watch_game_exit(proc))
         return True
 

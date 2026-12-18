@@ -110,6 +110,7 @@ static uint64_t host_monotonic_ns(void) {
 }
 
 static void handle_signal(int sig) {
+    int saved_errno = errno;
     if (g_should_exit) {
         _exit(128 + sig);
     }
@@ -122,6 +123,7 @@ static void handle_signal(int sig) {
         (void)w;
     }
 #endif
+    errno = saved_errno;
 }
 
 static int host_flush_saves(void) {
@@ -1544,6 +1546,11 @@ int main(int argc, char **argv) {
         if (pthread_create(&ipc_thread, NULL, ipc_epoll_thread_main, &ipc_ctx) == 0) {
             ipc_thread_started = true;
             g_signal_stop_efd = ipc_ctx.stop_efd;
+            if (g_should_exit) {
+                uint64_t one = 1ULL;
+                ssize_t w = write(ipc_ctx.stop_efd, &one, sizeof(one));
+                (void)w;
+            }
         }
     }
 
