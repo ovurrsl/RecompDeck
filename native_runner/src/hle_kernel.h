@@ -169,6 +169,7 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *regs_x0_x7);
 uint32_t hle_service_lookup(const char *name);
 uint64_t hle_get_current_tls_va(void);
 uint8_t *hle_get_hid_shared_mem(void);
+uint32_t hle_pl_get_font_size(void);
 
 /* Minimal HidSharedMemory (0x40000) writer: npad[8] Handheld common + SixAxis state. */
 void hle_hid_write_buttons(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);

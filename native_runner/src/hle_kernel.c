@@ -6,13 +6,22 @@
 #include "../deck_hw/deck_input.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
 
 #define HLE_MAX_THREADS            60
 #define HLE_MAX_EVENTS             64
@@ -1601,9 +1610,111 @@ static uint32_t hle_pl_ttf_checksum(const uint8_t *p, size_t len) {
     return sum;
 }
 
-/* Seed a valid minimal sfnt (TrueType) font at offset 0 of pl:u shared memory. */
+static uint32_t g_pl_font_size = HLE_PL_FONT_SIZE;
+
+static int hle_pl_try_open_ttf(const char *path, size_t max_bytes, uint32_t *out_size, uint8_t hdr4[4]) {
+    if (!path || path[0] == '\0' || !out_size || !hdr4) return -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 12 ||
+        (uint64_t)st.st_size > (uint64_t)max_bytes ||
+        (uint64_t)st.st_size > (uint64_t)HLE_PL_SHMEM_SIZE) {
+        close(fd);
+        return -1;
+    }
+    ssize_t n = read(fd, hdr4, 4u);
+    if (n != 4) {
+        close(fd);
+        return -1;
+    }
+    uint32_t magic = ((uint32_t)hdr4[0] << 24) |
+                     ((uint32_t)hdr4[1] << 16) |
+                     ((uint32_t)hdr4[2] << 8) |
+                     (uint32_t)hdr4[3];
+    /* Accept plain TrueType/OpenType sfnt only; reject BFTTF or non-font files. */
+    if (magic != 0x00010000u && magic != 0x74727565u && magic != 0x4F54544Fu) {
+        close(fd);
+        return -1;
+    }
+    *out_size = (uint32_t)st.st_size;
+    return fd;
+}
+
+static int hle_pl_resolve_font_fd(size_t max_bytes, uint32_t *out_size, uint8_t hdr4[4]) {
+    static const char *const kSteamOsFontPaths[] = {
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    };
+    const char *env_path = getenv("RECOMPDECK_SHARED_FONT_PATH");
+    if (env_path != NULL) {
+        if (env_path[0] == '\0' || strcmp(env_path, "none") == 0) {
+            return -1;
+        }
+        return hle_pl_try_open_ttf(env_path, max_bytes, out_size, hdr4);
+    }
+    for (size_t i = 0u; i < sizeof(kSteamOsFontPaths) / sizeof(kSteamOsFontPaths[0]); i++) {
+        int fd = hle_pl_try_open_ttf(kSteamOsFontPaths[i], max_bytes, out_size, hdr4);
+        if (fd >= 0) {
+            return fd;
+        }
+    }
+    return -1;
+}
+
+uint32_t hle_pl_get_font_size(void) {
+    uint32_t fsz = 0u;
+    uint8_t hdr4[4] = {0};
+    int fd = hle_pl_resolve_font_fd(HLE_PL_SHMEM_SIZE, &fsz, hdr4);
+    if (fd >= 0) {
+        close(fd);
+        __atomic_store_n(&g_pl_font_size, fsz, __ATOMIC_RELEASE);
+        return fsz;
+    }
+    __atomic_store_n(&g_pl_font_size, HLE_PL_FONT_SIZE, __ATOMIC_RELEASE);
+    return HLE_PL_FONT_SIZE;
+}
+
+/* Seed pl:u shared memory with an installed SteamOS/Linux TTF font, or fall back to minimal stub sfnt. */
 static void hle_populate_pl_shm(uint8_t *dst, size_t size) {
     if (!dst || size < HLE_PL_FONT_SIZE) return;
+
+    uint32_t fsz = 0u;
+    uint8_t hdr4[4] = {0};
+    int fd = hle_pl_resolve_font_fd(size, &fsz, hdr4);
+    if (fd >= 0) {
+        memcpy(dst, hdr4, 4u);
+        size_t pos = 4u;
+        int ok = 1;
+        while (pos < (size_t)fsz) {
+            ssize_t got = read(fd, dst + pos, (size_t)fsz - pos);
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                ok = 0;
+                break;
+            }
+            if (got == 0) {
+                ok = 0;
+                break;
+            }
+            pos += (size_t)got;
+        }
+        close(fd);
+        if (ok) {
+            if ((size_t)fsz < HLE_PL_FONT_SIZE) {
+                memset(dst + fsz, 0, (size_t)HLE_PL_FONT_SIZE - (size_t)fsz);
+            }
+            __atomic_store_n(&g_pl_font_size, fsz, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+
+    __atomic_store_n(&g_pl_font_size, HLE_PL_FONT_SIZE, __ATOMIC_RELEASE);
     memset(dst, 0, HLE_PL_FONT_SIZE);
 
     static const char *const tags[9] = {
@@ -2476,7 +2587,7 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             uint64_t rc = hle_mem_map_shared((uint32_t)x[0], x[1], x[2], (uint32_t)x[3]);
             if (rc == 0ULL && (uint32_t)x[0] == HLE_HANDLE_PL_SHM &&
                 x[2] >= (uint64_t)HLE_PL_FONT_SIZE &&
-                hle_guest_range_ok(x[1], (uint64_t)HLE_PL_FONT_SIZE)) {
+                hle_guest_range_ok(x[1], x[2])) {
                 hle_populate_pl_shm(g_hle_guest_base + x[1], (size_t)x[2]);
             }
             if (g_ipc_trace) {

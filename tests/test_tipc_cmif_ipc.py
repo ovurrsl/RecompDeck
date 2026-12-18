@@ -2657,8 +2657,152 @@ int main(void) {
                 "-o", str(bin_file),
             ]
             subprocess.check_call(cmd)
-            out = subprocess.check_output([str(bin_file)], text=True).strip()
+            env = dict(os.environ, RECOMPDECK_SHARED_FONT_PATH="none")
+            out = subprocess.check_output([str(bin_file)], env=env, text=True).strip()
             self.assertIn("PL_NFP_UNIT_OK", out)
+
+    @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck runtime test only")
+    def test_pl_shared_font_loads_real_ttf_and_steamos_system_font(self):
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+static uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; memcpy(&v, p, 8); return v; }
+
+static void encode_b(uint8_t *d, uint64_t addr, uint64_t size) {
+    uint32_t d0 = (uint32_t)(size & 0xFFFFFFFFu);
+    uint32_t d1 = (uint32_t)(addr & 0xFFFFFFFFu);
+    uint32_t d2 = (uint32_t)((((addr >> 32) & 0xFu) << 28) |
+                             (((size >> 32) & 0xFu) << 24) |
+                             (((addr >> 36) & 0x3FFFFFu) << 2));
+    put_u32(d + 0, d0);
+    put_u32(d + 4, d1);
+    put_u32(d + 8, d2);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    uint32_t expected_sz = (uint32_t)strtoul(argv[1], NULL, 10);
+    const uint64_t shm_va = HLE_GUEST_ASLR_BASE + 0x1000000ULL;
+    const uint64_t scratch_va = HLE_GUEST_STACK_BASE;
+    const uint64_t arena_sz = HLE_GUEST_STACK_BASE + 0x100000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) return 2;
+
+    hle_kernel_init(arena, arena_sz);
+
+    uint64_t r[8] = {0};
+    r[0] = scratch_va;
+    r[1] = 0x10000ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_PHYSICAL_MEMORY, r) != 0ULL) return 3;
+
+    uint8_t tls[256];
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 10u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 2u); /* GetSize */
+    if (hle_ipc_handle_cmif(HLE_HANDLE_PL, tls, sizeof(tls)) != 0) return 4;
+    if (get_u64(tls + 24) != 0ULL || get_u32(tls + 32) != expected_sz) return 5;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 4u); /* GetSharedMemoryNativeHandle */
+    if (hle_ipc_handle_cmif(HLE_HANDLE_PL, tls, sizeof(tls)) != 0) return 6;
+    uint32_t pl_shm_h = get_u32(tls + 12);
+    if (pl_shm_h != HLE_HANDLE_PL_SHM) return 7;
+
+    memset(r, 0, sizeof(r));
+    r[0] = pl_shm_h; r[1] = shm_va; r[2] = HLE_PL_SHMEM_SIZE; r[3] = 1u;
+    if (hle_svc_dispatch(HLE_SVC_MAP_SHARED_MEMORY, r) != 0ULL) return 8;
+
+    const uint8_t *font = arena + shm_va;
+    uint32_t magic = ((uint32_t)font[0] << 24) | ((uint32_t)font[1] << 16) |
+                     ((uint32_t)font[2] << 8) | (uint32_t)font[3];
+    if (magic != 0x00010000u && magic != 0x74727565u && magic != 0x4F54544Fu) return 9;
+    if (argc >= 3 && strcmp(argv[2], "check_custom") == 0) {
+        if (font[4] != 0xDE || font[expected_sz - 1u] != 0xAD) return 10;
+    }
+
+    uint64_t types_va = scratch_va + 0x1000ULL;
+    uint64_t offs_va  = scratch_va + 0x2000ULL;
+    uint64_t sizes_va = scratch_va + 0x3000ULL;
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (3u << 24));
+    put_u32(tls + 4, 10u);
+    encode_b(tls + 8, types_va, 24ULL);
+    encode_b(tls + 20, offs_va, 24ULL);
+    encode_b(tls + 32, sizes_va, 24ULL);
+    put_u32(tls + 48, 0x49434653u); put_u32(tls + 56, 5u); /* GetSharedFontInOrderOfPriority */
+    if (hle_ipc_handle_cmif(HLE_HANDLE_PL, tls, sizeof(tls)) != 0) return 11;
+    if (get_u64(tls + 24) != 0ULL || get_u32(arena + sizes_va) != expected_sz) return 12;
+
+    memset(r, 0, sizeof(r));
+    r[0] = pl_shm_h; r[1] = shm_va; r[2] = HLE_PL_SHMEM_SIZE;
+    if (hle_svc_dispatch(HLE_SVC_UNMAP_SHARED_MEMORY, r) != 0ULL) return 13;
+    munmap(arena, (size_t)arena_sz);
+    printf("PL_TTF_OK:%u\n", expected_sz);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_pl_ttf.c"
+            bin_file = tdp / "test_pl_ttf"
+            c_file.write_text(harness, encoding="utf-8")
+            cmd = [
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                f"-I{RUNNER_DIR / 'include'}",
+                f"-I{RUNNER_DIR / 'deck_hw'}",
+                f"-I{RUNNER_DIR / 'src'}",
+                str(c_file),
+                str(RUNNER_DIR / "deck_hw" / "deck_input.c"),
+                *HLE_SRCS,
+                "-o", str(bin_file),
+            ]
+            subprocess.check_call(cmd)
+
+            # 1. Valid custom TTF overrides system probe and updates size + bytes
+            custom_ttf = tdp / "custom.ttf"
+            payload = bytearray(b"\x00\x01\x00\x00\xDE" + b"\x11" * (4219 - 6) + b"\xAD")
+            custom_ttf.write_bytes(payload)
+            out1 = subprocess.check_output(
+                [str(bin_file), str(len(payload)), "check_custom"],
+                env=dict(os.environ, RECOMPDECK_SHARED_FONT_PATH=str(custom_ttf)),
+                text=True,
+            ).strip()
+            self.assertEqual(out1, f"PL_TTF_OK:{len(payload)}")
+
+            # 2. Invalid/BFTTF magic falls back cleanly to minimal 0x1000 stub sfnt
+            bad_ttf = tdp / "bad.bfttf"
+            bad_ttf.write_bytes(b"bfttf_encrypted_payload_" + b"\x00" * 64)
+            out2 = subprocess.check_output(
+                [str(bin_file), str(0x1000)],
+                env=dict(os.environ, RECOMPDECK_SHARED_FONT_PATH=str(bad_ttf)),
+                text=True,
+            ).strip()
+            self.assertEqual(out2, f"PL_TTF_OK:{0x1000}")
+
+            # 3. On SteamOS/Linux with installed DejaVuSans.ttf, auto-detect real system font
+            sys_ttf = Path("/usr/share/fonts/TTF/DejaVuSans.ttf")
+            if sys_ttf.is_file():
+                clean_env = {k: v for k, v in os.environ.items() if k != "RECOMPDECK_SHARED_FONT_PATH"}
+                out3 = subprocess.check_output(
+                    [str(bin_file), str(sys_ttf.stat().st_size)],
+                    env=clean_env,
+                    text=True,
+                ).strip()
+                self.assertEqual(out3, f"PL_TTF_OK:{sys_ttf.stat().st_size}")
 
     def test_lm_logger_packet_decode_unit(self):
         if sys.platform == "win32":
