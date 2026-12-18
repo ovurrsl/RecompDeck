@@ -6,6 +6,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+
+static uint64_t dock_fnv1a_64(const char *s, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)(unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 static uint32_t dock_clamp_refresh_hz(uint32_t refresh_hz) {
     if (refresh_hz == 0u) return 60u;
@@ -123,6 +134,12 @@ void dock_state_init(DockState *state) {
     state->hdr_supported = false;
     state->max_refresh_hz = 60;
     state->target_fps_cap = 60;
+    state->limiter_cache_valid = false;
+    state->limiter_last_mtime = 0;
+    state->limiter_last_size = 0;
+    state->limiter_last_path_hash = 0;
+    state->limiter_last_path_len = 0;
+    memset(state->limiter_last_text, 0, sizeof(state->limiter_last_text));
 }
 
 void dock_update_display_and_controller(
@@ -243,6 +260,19 @@ DeckDeviceProfile dock_detect_steamos_profile(
     return state->device_profile;
 }
 
+static void dock_apply_limiter_hz(DockState *state, uint32_t hz) {
+    if (state->max_refresh_hz == 0u) {
+        state->max_refresh_hz = 60u;
+    }
+    if (hz == 0u) {
+        state->target_fps_cap = 0u;
+        state->gamescope_refresh_hz = state->max_refresh_hz;
+    } else {
+        state->gamescope_refresh_hz = hz;
+        state->target_fps_cap = hz;
+    }
+}
+
 void dock_sync_gamescope_perf(DeckDisplayState *state) {
     if (!state) return;
     if (state->max_refresh_hz == 0u) {
@@ -271,13 +301,80 @@ void dock_sync_gamescope_perf(DeckDisplayState *state) {
             parsed = dock_parse_u32_clamped(limiter_env, true, &hz);
         }
         if (parsed) {
-            if (hz == 0u) {
-                state->target_fps_cap = 0u;
-                state->gamescope_refresh_hz = state->max_refresh_hz;
-            } else {
-                state->gamescope_refresh_hz = hz;
-                state->target_fps_cap = hz;
-            }
+            dock_apply_limiter_hz(state, hz);
         }
     }
+}
+
+bool dock_poll_gamescope_limiter(DockState *state) {
+    if (!state) return false;
+    const char *limiter_env = getenv("GAMESCOPE_LIMITER_FILE");
+    if (!limiter_env || limiter_env[0] == '\0') {
+        state->limiter_cache_valid = false;
+        return false;
+    }
+
+    struct stat st;
+    if (stat(limiter_env, &st) != 0) {
+        state->limiter_cache_valid = false;
+        return false;
+    }
+#ifdef S_ISREG
+    if (!S_ISREG(st.st_mode)) {
+        state->limiter_cache_valid = false;
+        return false;
+    }
+#endif
+
+    size_t path_len = strlen(limiter_env);
+    uint64_t path_hash = dock_fnv1a_64(limiter_env, path_len);
+    int64_t mtime = (int64_t)st.st_mtime;
+    uint64_t fsize = (st.st_size >= 0) ? (uint64_t)st.st_size : 0u;
+    time_t now = time(NULL);
+
+    bool same_meta = state->limiter_cache_valid &&
+                     state->limiter_last_path_len == path_len &&
+                     state->limiter_last_path_hash == path_hash &&
+                     state->limiter_last_mtime == mtime &&
+                     state->limiter_last_size == fsize;
+    /* Short-circuit without file I/O once mtime is strictly older than the active 1s window. */
+    if (same_meta && now != (time_t)-1 && (int64_t)now > mtime + 1) {
+        return false;
+    }
+
+    char file_buf[128];
+    if (!dock_read_trimmed_file(limiter_env, file_buf, sizeof(file_buf))) {
+        return false;
+    }
+    if (same_meta && strcmp(file_buf, state->limiter_last_text) == 0) {
+        return false;
+    }
+
+    uint32_t hz = 0u;
+    if (!dock_parse_limiter_file_text(file_buf, &hz)) {
+        return false;
+    }
+
+    state->limiter_cache_valid = true;
+    state->limiter_last_mtime = mtime;
+    state->limiter_last_size = fsize;
+    state->limiter_last_path_hash = path_hash;
+    state->limiter_last_path_len = path_len;
+    snprintf(state->limiter_last_text, sizeof(state->limiter_last_text), "%s", file_buf);
+
+    dock_apply_limiter_hz(state, hz);
+    return true;
+}
+
+void dock_set_target_fps_cap(DockState *state, uint32_t fps_cap) {
+    if (!state) return;
+    if (fps_cap == 0u) {
+        dock_apply_limiter_hz(state, 0u);
+        return;
+    }
+    uint32_t clamped = dock_clamp_refresh_hz(fps_cap);
+    if (!state->vrr_supported && state->max_refresh_hz > 0u && clamped > state->max_refresh_hz) {
+        clamped = state->max_refresh_hz;
+    }
+    dock_apply_limiter_hz(state, clamped);
 }

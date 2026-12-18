@@ -3,6 +3,7 @@
 #define RECOMPDECK_DOCK_MONITOR_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -37,6 +38,12 @@ typedef struct DockState {
     bool hdr_supported;
     uint32_t max_refresh_hz;
     uint32_t target_fps_cap;
+    bool limiter_cache_valid;
+    int64_t limiter_last_mtime;
+    uint64_t limiter_last_size;
+    uint64_t limiter_last_path_hash;
+    size_t limiter_last_path_len;
+    char limiter_last_text[128];
 } DockState;
 
 typedef DockState DeckDisplayState;
@@ -58,6 +65,8 @@ DeckDeviceProfile dock_detect_steamos_profile(
     const char *product_name
 );
 void dock_sync_gamescope_perf(DeckDisplayState *state);
+bool dock_poll_gamescope_limiter(DockState *state);
+void dock_set_target_fps_cap(DockState *state, uint32_t fps_cap);
 
 #ifdef __cplusplus
 }

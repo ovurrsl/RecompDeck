@@ -86,11 +86,36 @@ class TestSteamOSPerfProfiles(unittest.TestCase):
 
         runner_c.write_text(
             r"""
+#define _POSIX_C_SOURCE 200809L
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "dock_monitor.h"
+
+static void test_set_env(const char *name, const char *val) {
+#ifdef _WIN32
+    _putenv_s(name, val ? val : "");
+#else
+    if (val && val[0] != '\0') {
+        setenv(name, val, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static void write_text_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    size_t len = strlen(text);
+    size_t written = fwrite(text, 1u, len, f);
+    assert(written == len);
+    fclose(f);
+}
 
 static void test_profiles_and_refresh_range(void) {
     DeckDisplayState s;
@@ -167,6 +192,108 @@ static void test_profiles_and_refresh_range(void) {
     assert(!s.warn_fixed_timestep_60hz);
 }
 
+static void test_target_fps_cap_clamping(void) {
+    DockState s;
+
+    /* Steam Deck LCD: max 60Hz, VRR off */
+    dock_state_init(&s);
+    dock_detect_steamos_profile(&s, "Jupiter", "Steam Deck");
+    assert(!s.vrr_supported && s.max_refresh_hz == 60u);
+    dock_set_target_fps_cap(&s, 90u);
+    assert(s.target_fps_cap == 60u && s.gamescope_refresh_hz == 60u);
+    dock_set_target_fps_cap(&s, 40u);
+    assert(s.target_fps_cap == 40u && s.gamescope_refresh_hz == 40u);
+    dock_set_target_fps_cap(&s, 15u);
+    assert(s.target_fps_cap == 30u && s.gamescope_refresh_hz == 30u);
+    dock_set_target_fps_cap(&s, 0u);
+    assert(s.target_fps_cap == 0u && s.gamescope_refresh_hz == 60u);
+
+    /* Steam Deck OLED: max 90Hz, VRR off */
+    dock_state_init(&s);
+    dock_detect_steamos_profile(&s, "Galileo", "Steam Deck");
+    assert(!s.vrr_supported && s.max_refresh_hz == 90u);
+    dock_set_target_fps_cap(&s, 90u);
+    assert(s.target_fps_cap == 90u && s.gamescope_refresh_hz == 90u);
+    dock_set_target_fps_cap(&s, 120u);
+    assert(s.target_fps_cap == 90u && s.gamescope_refresh_hz == 90u);
+    dock_set_target_fps_cap(&s, 45u);
+    assert(s.target_fps_cap == 45u && s.gamescope_refresh_hz == 45u);
+    dock_set_target_fps_cap(&s, 0u);
+    assert(s.target_fps_cap == 0u && s.gamescope_refresh_hz == 90u);
+
+    /* Steam Machine 2026: max 120Hz, VRR on */
+    dock_state_init(&s);
+    dock_detect_steamos_profile(&s, "Fremont", "Steam Machine");
+    assert(s.vrr_supported && s.max_refresh_hz == 120u);
+    dock_set_target_fps_cap(&s, 120u);
+    assert(s.target_fps_cap == 120u && s.gamescope_refresh_hz == 120u);
+    dock_set_target_fps_cap(&s, 240u);
+    assert(s.target_fps_cap == 120u && s.gamescope_refresh_hz == 120u);
+    dock_set_target_fps_cap(&s, 40u);
+    assert(s.target_fps_cap == 40u && s.gamescope_refresh_hz == 40u);
+    dock_set_target_fps_cap(&s, 0u);
+    assert(s.target_fps_cap == 0u && s.gamescope_refresh_hz == 120u);
+
+    /* VRR enabled on 90Hz panel allows caps above max_refresh_hz up to 120Hz */
+    s.max_refresh_hz = 90u;
+    s.vrr_supported = true;
+    dock_set_target_fps_cap(&s, 120u);
+    assert(s.target_fps_cap == 120u && s.gamescope_refresh_hz == 120u);
+}
+
+static void test_live_gamescope_limiter_poll(const char *path1, const char *path2) {
+    DockState s;
+    dock_state_init(&s);
+    dock_detect_steamos_profile(&s, "Galileo", "Steam Deck");
+
+    remove(path1);
+    remove(path2);
+    test_set_env("GAMESCOPE_LIMITER_FILE", path1);
+
+    /* Missing file -> false and existing state preserved */
+    assert(!dock_poll_gamescope_limiter(&s));
+    assert(s.gamescope_refresh_hz == 90u && s.target_fps_cap == 90u);
+
+    /* Mid-game transitions: 60 -> 40 -> 90 -> 0 */
+    write_text_file(path1, "60\n");
+    assert(dock_poll_gamescope_limiter(&s));
+    assert(s.gamescope_refresh_hz == 60u && s.target_fps_cap == 60u);
+    assert(!dock_poll_gamescope_limiter(&s));
+
+    write_text_file(path1, "40\n");
+    assert(dock_poll_gamescope_limiter(&s));
+    assert(s.gamescope_refresh_hz == 40u && s.target_fps_cap == 40u);
+    assert(!dock_poll_gamescope_limiter(&s));
+
+    write_text_file(path1, "90\n");
+    assert(dock_poll_gamescope_limiter(&s));
+    assert(s.gamescope_refresh_hz == 90u && s.target_fps_cap == 90u);
+    assert(!dock_poll_gamescope_limiter(&s));
+
+    write_text_file(path1, "0\n");
+    assert(dock_poll_gamescope_limiter(&s));
+    assert(s.target_fps_cap == 0u && s.gamescope_refresh_hz == 90u);
+    assert(!dock_poll_gamescope_limiter(&s));
+
+    /* Deleting file preserves last known values and returns false */
+    remove(path1);
+    assert(!dock_poll_gamescope_limiter(&s));
+    assert(s.target_fps_cap == 0u && s.gamescope_refresh_hz == 90u);
+
+    /* Switching GAMESCOPE_LIMITER_FILE path triggers immediate update */
+    write_text_file(path2, "45\n");
+    test_set_env("GAMESCOPE_LIMITER_FILE", path2);
+    assert(dock_poll_gamescope_limiter(&s));
+    assert(s.gamescope_refresh_hz == 45u && s.target_fps_cap == 45u);
+    assert(!dock_poll_gamescope_limiter(&s));
+
+    /* Unsetting env returns false and preserves values */
+    test_set_env("GAMESCOPE_LIMITER_FILE", NULL);
+    assert(!dock_poll_gamescope_limiter(&s));
+    assert(s.gamescope_refresh_hz == 45u && s.target_fps_cap == 45u);
+    remove(path2);
+}
+
 static void print_sync_snapshot(const char *board, const char *product) {
     DeckDisplayState s;
     dock_state_init(&s);
@@ -187,7 +314,13 @@ int main(int argc, char **argv) {
         print_sync_snapshot(argv[2], argv[3]);
         return 0;
     }
+    if (argc == 4 && strcmp(argv[1], "--poll") == 0) {
+        test_live_gamescope_limiter_poll(argv[2], argv[3]);
+        printf("C_LIVE_POLL_TESTS_OK\n");
+        return 0;
+    }
     test_profiles_and_refresh_range();
+    test_target_fps_cap_clamping();
     printf("C_PROFILE_UNIT_TESTS_OK\n");
     return 0;
 }
@@ -239,6 +372,15 @@ int main(int argc, char **argv) {
     def test_c_device_profiles_and_refresh_bounds(self) -> None:
         out = subprocess.check_output([str(self._runner_exe)], text=True)
         self.assertIn("C_PROFILE_UNIT_TESTS_OK", out)
+
+    def test_c_live_gamescope_limiter_poll(self) -> None:
+        p1 = self._tmpdir / "live_limiter_1.txt"
+        p2 = self._tmpdir / "live_limiter_2.txt"
+        out = subprocess.check_output(
+            [str(self._runner_exe), "--poll", str(p1), str(p2)],
+            text=True,
+        )
+        self.assertIn("C_LIVE_POLL_TESTS_OK", out)
 
     def test_gamescope_limiter_file_and_vrr_scenarios(self) -> None:
         limiter_file = self._tmpdir / "gamescope_limiter.txt"
@@ -316,6 +458,8 @@ int main(int argc, char **argv) {
             "DeckDisplayState",
             "dock_detect_steamos_profile",
             "dock_sync_gamescope_perf",
+            "dock_poll_gamescope_limiter",
+            "dock_set_target_fps_cap",
             "dock_profile_name",
         ):
             self.assertIn(sym, dock_h)
@@ -327,8 +471,24 @@ int main(int argc, char **argv) {
         self.assertIn("GAMESCOPE_LIMITER_FILE", dock_c)
         self.assertNotIn("refresh_hz == 40) ? 40 : 60", dock_c)
 
-        self.assertIn("dock_detect_steamos_profile", main_c)
-        self.assertIn("dock_sync_gamescope_perf", main_c)
+        self.assertNotIn("boot_dock_state", main_c)
+        self.assertIn("dock_state_init(&ipc_ctx.dock_state)", main_c)
+        self.assertIn("dock_detect_steamos_profile(&ipc_ctx.dock_state", main_c)
+        self.assertIn("dock_sync_gamescope_perf(&ipc_ctx.dock_state)", main_c)
+        self.assertIn("dock_poll_gamescope_limiter(&ctx->dock_state)", main_c)
+        self.assertIn("sync_gamescope_perf", main_c)
+        self.assertIn("dock_sync_gamescope_perf(&ctx->dock_state)", main_c)
+        self.assertIn("set_fps_cap", main_c)
+        self.assertIn("dock_set_target_fps_cap(&ctx->dock_state", main_c)
+        for json_key in (
+            '\\"device_profile\\"',
+            '\\"max_refresh_hz\\"',
+            '\\"target_fps_cap\\"',
+            '\\"vrr_supported\\"',
+            '\\"dynamic_fps_limiter\\"',
+            '\\"hdr_supported\\"',
+        ):
+            self.assertIn(json_key, main_c)
         self.assertIn("[deck-hw]", main_c)
 
         # Verify keyboard -> HID translation is strictly guarded by #ifdef _WIN32
