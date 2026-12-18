@@ -404,13 +404,25 @@ def stage_module_dir(mod_name: str, src_nso: Path) -> Path:
     return stage_dir
 
 
+_HORIZON_INIT_PREFIX = (
+    "_init_libc0",
+    "nnosInitialize",
+    "_init_libc1",
+    "nninitInitializeSdkModule",
+    "nninitStartup",
+    "_init_libc2",
+)
+_HORIZON_START_SYMS = frozenset((*_HORIZON_INIT_PREFIX, "nnMain"))
+
+
 def collect_extra_starts(mod_info, text_bytes: bytes, data_bytes: bytes, ti, base: int) -> list[int]:
     starts: set[int] = set()
     if mod_info.init_pc and 0 < mod_info.init_pc < ti.text_size:
         starts.add(base + mod_info.init_pc)
     for sym in mod_info.syms:
         if sym.shndx != 0 and 0 < sym.value < ti.text_size and (sym.value % 4) == 0:
-            if (sym.info & 0x0F) == 2:  # STT_FUNC
+            sym_type = sym.info & 0x0F
+            if sym_type == 2 or (sym_type == 0 and sym.name in _HORIZON_START_SYMS):
                 starts.add(base + sym.value)
     # Scan GOT/data slots referenced by dynamic relocations for initial text pointers
     for r_off, r_type, _sym_idx, _addend in mod_info.rela_entries:
@@ -485,18 +497,92 @@ patches_path = work_dir / "patches.bin"
 write_if_changed(patches_path, rdpa_blob)
 print(f"[prep] patches.bin: {rdpa_stats}")
 
-entry_offs = []
-for name in INIT_ORDER:
-    if name not in mod0_by_name:
-        continue
-    base_va, mod0 = mod0_by_name[name]
-    if mod0.init_pc:
-        entry_offs.append(f"0x{(base_va - MAIN_BASE) + mod0.init_pc:X}")
+def collect_exported_symbols(mod0_by_name):
+    ordered_names = [name for name, _ in MODULE_LAYOUT if name in mod0_by_name]
+    for name in mod0_by_name:
+        if name not in ordered_names:
+            ordered_names.append(name)
+
+    strong, weak, local = {}, {}, {}
+    for mod_name in ordered_names:
+        base_va, mod0 = mod0_by_name[mod_name]
+        for sym in mod0.syms:
+            if not sym.name or sym.shndx == 0:
+                continue
+            va = sym.value if sym.shndx == 0xFFF1 else (base_va + sym.value)
+            bind = sym.info >> 4
+            if bind == 1:
+                strong.setdefault(sym.name, va)
+            elif bind == 2:
+                weak.setdefault(sym.name, va)
+            elif bind == 0 and sym.value != 0:
+                local.setdefault(sym.name, va)
+
+    exported = dict(strong)
+    for name, va in weak.items():
+        exported.setdefault(name, va)
+    for name, va in local.items():
+        exported.setdefault(name, va)
+    return exported
+
+
+def collect_init_arrays(mod0_by_name):
+    init_arrays = []
+    for name in INIT_ORDER:
+        if name not in mod0_by_name:
+            continue
+        base_va, mod0 = mod0_by_name[name]
+        if getattr(mod0, "init_pc", 0):
+            continue
+        arr_off, arr_sz = mod0.init_array
+        if arr_off > 0 and arr_sz >= 8:
+            init_arrays.append(
+                {
+                    "module": name,
+                    "va_hex": f"0x{base_va + arr_off:X}",
+                    "count": arr_sz // 8,
+                }
+            )
+    return init_arrays
+
+
+def build_entry_offs(mod0_by_name, exported_syms, init_arrays):
+    if "nnosInitialize" in exported_syms and "nnMain" in exported_syms:
+        seq = []
+        for sym_name in _HORIZON_INIT_PREFIX:
+            va = exported_syms.get(sym_name)
+            if va:
+                seq.append(f"va:0x{va:X}")
+        for name in INIT_ORDER:
+            if name not in mod0_by_name:
+                continue
+            base_va, mod0 = mod0_by_name[name]
+            if mod0.init_pc:
+                seq.append(f"va:0x{base_va + mod0.init_pc:X}")
+        if init_arrays:
+            seq.append("init_arrays")
+        seq.append(f"va:0x{exported_syms['nnMain']:X}")
+        return seq
+
+    seq = []
+    for name in INIT_ORDER:
+        if name not in mod0_by_name:
+            continue
+        base_va, mod0 = mod0_by_name[name]
+        if mod0.init_pc:
+            seq.append(f"0x{(base_va - MAIN_BASE) + mod0.init_pc:X}")
+    return seq
+
+
+exported_syms = collect_exported_symbols(mod0_by_name)
+init_arrays = collect_init_arrays(mod0_by_name)
+entry_offs = build_entry_offs(mod0_by_name, exported_syms, init_arrays)
 
 manifest = {
     "title_id": title_id,
     "loads": loads,
     "modules": modules_meta,
+    "init_arrays": init_arrays,
     "entry_offs": ",".join(entry_offs),
     "romfs_dir": str(romfs_dir.resolve()) if romfs_dir.is_dir() else None,
 }
@@ -604,6 +690,16 @@ for item in m.get('loads', []):
     print(f\"{item['path']}@{item['va_hex']}\")
 " "$MANIFEST_PATH")
 
+INIT_ARRAY_ARGS=()
+while IFS= read -r spec; do
+  [[ -n "$spec" ]] && INIT_ARRAY_ARGS+=(--init-array "$spec")
+done < <(python3 -c "
+import json, sys
+m = json.load(open(sys.argv[1], encoding='utf-8'))
+for item in m.get('init_arrays', []):
+    print(f\"{item['va_hex']}:{item['count']}\")
+" "$MANIFEST_PATH")
+
 ENTRY_OFF_COMPUTED="$(python3 -c "
 import json, sys
 m = json.load(open(sys.argv[1], encoding='utf-8'))
@@ -649,6 +745,7 @@ exec "$RUNNER_BIN" \
   --lib "$WORK_DIR/libgame_multi.so" \
   --patches "$WORK_DIR/patches.bin" \
   ${LOAD_ARGS[@]+"${LOAD_ARGS[@]}"} \
+  ${INIT_ARRAY_ARGS[@]+"${INIT_ARRAY_ARGS[@]}"} \
   ${ROMFS_ARGS[@]+"${ROMFS_ARGS[@]}"} \
   --save-dir "$SAVE_DIR" \
   ${WINDOW_ARGS[@]+"${WINDOW_ARGS[@]}"}
