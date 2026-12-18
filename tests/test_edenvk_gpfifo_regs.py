@@ -105,6 +105,7 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "compute_code_addr",
             "comp_dbg#",
             "IsTracked3dTraceFrame",
+            "f0 + 240ULL",
             "frame3d_perf#",
             "first_3d_present",
             "ubo_prev_sz",
@@ -2888,6 +2889,9 @@ int main() {
         !IsTracked3dTraceFrame(&gpu, 480ULL) ||
         !IsTracked3dTraceFrame(&gpu, 540ULL) ||
         !IsTracked3dTraceFrame(&gpu, 600ULL) ||
+        !IsTracked3dTraceFrame(&gpu, 660ULL) ||
+        !IsTracked3dTraceFrame(&gpu, 780ULL) ||
+        !IsTracked3dTraceFrame(&gpu, 900ULL) ||
         IsTracked3dTraceFrame(&gpu, 421ULL)) {
         return 2;
     }
