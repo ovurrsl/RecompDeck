@@ -746,6 +746,9 @@ struct EdenVkMaxwellGpu {
     std::unordered_map<uint64_t, BatchUboEntry> batch_ubo_cache;
     std::unordered_map<uint64_t, std::vector<uint64_t>> batch_ubo_by_page;
     BatchPageMask batch_ubo_page_mask{};
+    std::unordered_map<uint64_t, BatchUboEntry> batch_ssbo_cache;
+    BatchPageMask batch_ssbo_page_mask{};
+    uint64_t batch_ring_gen = 1ULL;
     std::unordered_map<uint64_t, BatchStaticTexEntry> batch_static_tex_cache;
     BatchPageMask batch_static_tex_page_mask{};
     uint64_t batch_static_tex_tic_base = 0ULL;
@@ -3713,6 +3716,9 @@ void InvalidateBatchRingCaches(EdenVkMaxwellGpu *gpu) noexcept {
     gpu->batch_ubo_cache.clear();
     gpu->batch_ubo_by_page.clear();
     gpu->batch_ubo_page_mask.Reset();
+    gpu->batch_ssbo_cache.clear();
+    gpu->batch_ssbo_page_mask.Reset();
+    gpu->batch_ring_gen++;
     gpu->cb_inline_dirty = true;
     gpu->cb_inline_dirty_end = 0ULL;
 }
@@ -3799,6 +3805,18 @@ void InvalidateBatchCachesForRange(EdenVkMaxwellGpu *gpu, uint64_t start_va, uin
         if (gpu->batch_ubo_cache.empty()) {
             gpu->batch_ubo_by_page.clear();
             gpu->batch_ubo_page_mask.Reset();
+        }
+    }
+    if (!gpu->batch_ssbo_cache.empty() && gpu->batch_ssbo_page_mask.Overlaps(start_va, len)) {
+        for (auto it = gpu->batch_ssbo_cache.begin(); it != gpu->batch_ssbo_cache.end();) {
+            if (RangesOverlap(it->first, it->second.copied_bytes, start_va, len)) {
+                it = gpu->batch_ssbo_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (gpu->batch_ssbo_cache.empty()) {
+            gpu->batch_ssbo_page_mask.Reset();
         }
     }
     const uint64_t active_tic_span =
@@ -7884,6 +7902,11 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     uint64_t slice_bytes = 0ULL;
     BatchIbKey ib_key{};
     bool ib_cached_hit = false;
+    const uint64_t start_ring_gen = gpu->batch_ring_gen;
+    VkDeviceSize ib_cached_off = 0u;
+    std::array<VkDeviceSize, kMaxVertexStreams> vb_cached_off{};
+    uint32_t vb_hit_mask = 0u;
+    uint32_t vb_had_entry_mask = 0u;
     bool ib_scanned_max = false;
     uint32_t max_idx = 0u;
     uint64_t total_vb_bytes = 0ULL;
@@ -8180,6 +8203,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 bool ib_ok = true;
                 if (auto ibit = gpu->batch_ib_cache.find(ib_key); ibit != gpu->batch_ib_cache.end()) {
                     ib_cached_hit = true;
+                    ib_cached_off = ibit->second.ib_off;
                     if (need_non_instanced_vb) {
                         if (ibit->second.has_max_idx) {
                             max_idx = ibit->second.max_idx;
@@ -8253,8 +8277,11 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
 
                 uint64_t copy_sbytes = raw_sbytes;
                 if (auto vbit = gpu->batch_vb_cache.find(vs.addr); vbit != gpu->batch_vb_cache.end()) {
+                    vb_had_entry_mask |= (1u << s);
                     if (vbit->second.copied_bytes >= raw_sbytes) {
                         copy_sbytes = 0ULL;
+                        vb_cached_off[s] = vbit->second.vb_off;
+                        vb_hit_mask |= (1u << s);
                     } else {
                         uint64_t grow_sz = std::max<uint64_t>(raw_sbytes, vbit->second.copied_bytes * 2ULL);
                         if (limit_sz != 0u) {
@@ -8494,6 +8521,10 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
     std::array<VkDeviceSize, kMaxUboSlots> ubo_cached_off{};
     std::array<VkDeviceSize, kMaxUboSlots> ubo_cached_range{};
     ubo_cached_range.fill(kUboSlotSize);
+    uint32_t ubo_hit_mask = 0u;
+    uint32_t ssbo_hit_mask = 0u;
+    std::array<VkDeviceSize, 32> ssbo_cached_off{};
+    std::array<VkDeviceSize, 32> ssbo_cached_range{};
     size_t ubo_cnt = 0u;
     auto &ssbo_plan = gpu->scratch_ssbo_plan;
     ssbo_plan.clear();
@@ -8551,6 +8582,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 } else {
                     ubo_cached_off[s] = ubit->second.ubo_off;
                     ubo_cached_range[s] = ubit->second.slice_len;
+                    if (s < 32u) ubo_hit_mask |= (1u << s);
                 }
             }
             if (!pipe->ssbo_slots.empty()) {
@@ -8570,6 +8602,15 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                             const VkDeviceSize slice_len =
                                 std::min<VkDeviceSize>(kSsboSlotSize, std::max<VkDeviceSize>(256ULL, align256(avail)));
                             ssbo_plan[s] = {ssbo_va, avail, slice_len};
+                            if (!slot.is_written && s < 32u) {
+                                if (auto sit = gpu->batch_ssbo_cache.find(ssbo_va);
+                                    sit != gpu->batch_ssbo_cache.end() && sit->second.copied_bytes >= avail) {
+                                    ssbo_cached_off[s] = sit->second.ubo_off;
+                                    ssbo_cached_range[s] = sit->second.slice_len;
+                                    ssbo_hit_mask |= (1u << s);
+                                    continue;
+                                }
+                            }
                             need_ssbo += slice_len;
                         }
                     }
@@ -8636,6 +8677,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
         if (gpu->batch_open && !FlushPendingDraws(gpu)) {
             return -1;
         }
+        InvalidateBatchRingCaches(gpu);
         if (!EnsureHostVisibleBuffer(gpu, gpu->ssbo_buf, gpu->ssbo_alloc, gpu->ssbo_info, gpu->ssbo_cap,
                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                          VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
@@ -8762,14 +8804,16 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     continue;
                 }
                 const auto &vs = gpu->vbs[s];
-                auto vbit = gpu->batch_vb_cache.find(vs.addr);
-                if (vbit != gpu->batch_vb_cache.end() && vbit->second.copied_bytes >= stream_raw_sizes[s]) {
+                const bool ring_valid = (gpu->batch_ring_gen == start_ring_gen);
+                if (ring_valid && (vb_hit_mask & (1u << s)) != 0u) {
                     bound_vbs[s] = gpu->vb_buf;
-                    bound_vb_offsets[s] = vbit->second.vb_off;
+                    bound_vb_offsets[s] = vb_cached_off[s];
                     continue;
                 }
                 const uint64_t copy_len =
-                    (vbit != gpu->batch_vb_cache.end()) ? stream_copy_sizes[s] : stream_raw_sizes[s];
+                    (ring_valid && (vb_had_entry_mask & (1u << s)) != 0u)
+                        ? stream_copy_sizes[s]
+                        : stream_raw_sizes[s];
                 cur_vb = (cur_vb + 15ULL) & ~15ULL;
                 if (!CopyFromGpuVa(gpu, vs.addr, vb_base_ptr + cur_vb, copy_len)) {
                     vb_copy_ok = false;
@@ -8814,8 +8858,8 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
             if (perf_3d) {
                 tp_ib_copy_start = SteadyClock::now();
             }
-            if (auto ibit = gpu->batch_ib_cache.find(ib_key); ibit != gpu->batch_ib_cache.end()) {
-                ib_base = ibit->second.ib_off;
+            if (gpu->batch_ring_gen == start_ring_gen && ib_cached_hit) {
+                ib_base = ib_cached_off;
             } else {
                 ib_base = gpu->ib_cursor;
                 uint8_t *ib_dst = static_cast<uint8_t *>(gpu->ib_info.pMappedData) + ib_base;
@@ -8900,10 +8944,9 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 if (owner != s) {
                     bind_off = ubo_bound_off[owner];
                     bind_range = ubo_bound_range[owner];
-                } else if (auto ubit = gpu->batch_ubo_cache.find(plan.src_va);
-                           ubit != gpu->batch_ubo_cache.end() && ubit->second.copied_bytes >= plan.copy_sz) {
-                    bind_off = ubit->second.ubo_off;
-                    bind_range = ubit->second.slice_len;
+                } else if (gpu->batch_ring_gen == start_ring_gen && s < 32u && (ubo_hit_mask & (1u << s)) != 0u) {
+                    bind_off = ubo_cached_off[s];
+                    bind_range = ubo_cached_range[s];
                 } else {
                     const VkDeviceSize ubo_off = gpu->ubo_cursor;
                     uint8_t *dst_slice = ubo_base + ubo_off;
@@ -8945,19 +8988,28 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 VkDeviceSize bind_off = 0u;
                 VkDeviceSize bind_range = kSsboSlotSize;
                 if (plan.slice_len > 0u) {
-                    const VkDeviceSize ssbo_off = gpu->ssbo_cursor;
-                    uint8_t *dst_slice = ssbo_base + ssbo_off;
-                    uint64_t copied = 0ULL;
-                    if (plan.copy_sz > 0ULL && CopyFromGpuVa(gpu, plan.src_va, dst_slice, plan.copy_sz)) {
-                        copied = plan.copy_sz;
-                    }
-                    if (copied > 0ULL) {
-                        if (copied < plan.slice_len) {
-                            std::memset(dst_slice + copied, 0, static_cast<size_t>(plan.slice_len - copied));
+                    if (gpu->batch_ring_gen == start_ring_gen && !slot.is_written && s < 32u && (ssbo_hit_mask & (1u << s)) != 0u) {
+                        bind_off = ssbo_cached_off[s];
+                        bind_range = ssbo_cached_range[s];
+                    } else {
+                        const VkDeviceSize ssbo_off = gpu->ssbo_cursor;
+                        uint8_t *dst_slice = ssbo_base + ssbo_off;
+                        uint64_t copied = 0ULL;
+                        if (plan.copy_sz > 0ULL && CopyFromGpuVa(gpu, plan.src_va, dst_slice, plan.copy_sz)) {
+                            copied = plan.copy_sz;
                         }
-                        gpu->ssbo_cursor += plan.slice_len;
-                        bind_off = ssbo_off;
-                        bind_range = plan.slice_len;
+                        if (copied > 0ULL) {
+                            if (copied < plan.slice_len) {
+                                std::memset(dst_slice + copied, 0, static_cast<size_t>(plan.slice_len - copied));
+                            }
+                            gpu->ssbo_cursor += plan.slice_len;
+                            bind_off = ssbo_off;
+                            bind_range = plan.slice_len;
+                            if (!slot.is_written) {
+                                gpu->batch_ssbo_cache.insert_or_assign(plan.src_va, BatchUboEntry{ssbo_off, copied, plan.slice_len});
+                                gpu->batch_ssbo_page_mask.MarkRange(plan.src_va, copied);
+                            }
+                        }
                     }
                 }
                 gpu->scratch_buf_infos.push_back({gpu->ssbo_buf, bind_off, bind_range});

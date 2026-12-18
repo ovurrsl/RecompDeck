@@ -5952,6 +5952,21 @@ int main() {
         self.assertIn("InvalidateBatchCachesForRange(gpu, ssbo.guest_va, ssbo.copy_bytes);", src)
         self.assertNotIn("InvalidateAllBatchCaches(gpu);\n        }\n        ok = true;", src)
 
+    def test_renderpass_dedup_and_ssbo_cache_invariants(self):
+        src = Path("native_runner/gpu_edenvk/edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        # Single-lookup reuse inside ExecuteRenderPass guarded by batch_ring_gen
+        self.assertIn("const uint64_t start_ring_gen = gpu->batch_ring_gen;", src)
+        self.assertIn("VkDeviceSize ib_cached_off = 0u;", src)
+        self.assertIn("uint32_t vb_hit_mask = 0u;", src)
+        self.assertIn("uint32_t ubo_hit_mask = 0u;", src)
+        self.assertIn("if (gpu->batch_ring_gen == start_ring_gen && ib_cached_hit)", src)
+        self.assertIn("if (ring_valid && (vb_hit_mask & (1u << s)) != 0u)", src)
+        self.assertIn("else if (gpu->batch_ring_gen == start_ring_gen && s < 32u && (ubo_hit_mask & (1u << s)) != 0u)", src)
+        # Read-only SSBO batch cache
+        self.assertIn("batch_ssbo_cache", src)
+        self.assertIn("batch_ssbo_page_mask", src)
+        self.assertIn("if (!slot.is_written && s < 32u)", src)
+
 
 if __name__ == "__main__":
     unittest.main()
