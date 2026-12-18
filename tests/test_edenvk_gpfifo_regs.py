@@ -58,8 +58,12 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "0x00B2u",
             "0x08E3u",
             "0x08E4u",
-            "0x044Du",
+            "0x050Eu",
             "0x050Du",
+            "0x0620u",
+            "0x04EBu",
+            "0x04C7u",
+            "ApplyUploadMethod",
             "0x035Fu",
             "0x03F8u",
             "rt_cache",
@@ -134,6 +138,10 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "void ExecuteDmaCopyLaunch(EdenVkMaxwellGpu *gpu, uint32_t launch_val) {",
             "void ExecuteFermi2DBlit(EdenVkMaxwellGpu *gpu) {",
         )
+        cmp_blend_helpers = slice_between(
+            "VkCompareOp MapMaxwellCompareOp(uint32_t val) noexcept {",
+            "VkBlendOp MapMaxwellBlendOp(uint32_t val) noexcept {",
+        )
 
         # Python reference check for MME encodings: 0xC2014312, 0x06111B12, 0x84008212
         def decode_merge_fields(insn: int) -> tuple[int, int, int]:
@@ -144,6 +152,11 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
         self.assertEqual(decode_merge_fields(0x84008212), (0, 16, 16))
 
         harness_head = r"""
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES
+#endif
+#include "vulkan/vulkan_core.h"
+
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -174,6 +187,7 @@ struct EdenVkMaxwellGpu {
     int32_t vb_element_base = 0;
     uint32_t base_instance = 0;
     uint32_t instance_count = 1u;
+    bool depth_mode_zero_to_one = false;
     uint64_t depth_addr = 0;
     uint32_t depth_format = 0;
 
@@ -201,7 +215,17 @@ struct EdenVkMaxwellGpu {
     uint32_t dma_src_layer = 0;
     uint32_t dma_src_origin = 0;
     uint64_t dma_generation = 0;
+
+    struct {
+        uint64_t mme_calls = 0;
+        uint64_t mme_emitted_methods = 0;
+        uint32_t first_mme_macros[16]{};
+        uint32_t mme_unique_cnt = 0;
+        uint32_t logged_mme_calls = 0;
+    } trace{};
 };
+
+static inline bool GpuTraceEnabled() noexcept { return false; }
 
 int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value);
 """
@@ -223,13 +247,13 @@ int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value) {
         if (sp_id < gpu->syncpoints.size()) gpu->syncpoints[sp_id]++;
         return 0;
     }
-    case 0x035Fu: gpu->instance_count = value; return 0;
+    case 0x035Fu: gpu->depth_mode_zero_to_one = (value & 1u) != 0u; return 0;
     case 0x03F8u: gpu->depth_addr = (gpu->depth_addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32); return 0;
     case 0x03F9u: gpu->depth_addr = (gpu->depth_addr & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value); return 0;
     case 0x03FAu: gpu->depth_format = value; return 0;
-    case 0x044Du: gpu->vb_element_base = static_cast<int32_t>(value); return 0;
     case 0x0487u: gpu->rt_control = value; return 0;
-    case 0x050Du: gpu->base_instance = value; return 0;
+    case 0x050Du: gpu->vb_element_base = static_cast<int32_t>(value); return 0;
+    case 0x050Eu: gpu->base_instance = value; return 0;
     case 0x06C0u: gpu->query_addr = (gpu->query_addr & 0xFFFFFFFFULL) | (static_cast<uint64_t>(value) << 32); return 0;
     case 0x06C1u: gpu->query_addr = (gpu->query_addr & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(value); return 0;
     case 0x06C2u: gpu->query_seq = value; return 0;
@@ -356,16 +380,25 @@ int main() {
     std::memcpy(cb_w, arena.data() + 0x2010u, sizeof(cb_w));
     if (cb_w[0] != 0x11223344u || cb_w[1] != 0x55667788u || gpu.cb_pos != 0x18u) return 6;
 
-    /* 4. Base-vertex, base-instance, instance-count, depth target */
-    ApplyMaxwellMethod(&gpu, 0x044Du, static_cast<uint32_t>(-4));
-    ApplyMaxwellMethod(&gpu, 0x050Du, 3u);
-    ApplyMaxwellMethod(&gpu, 0x035Fu, 5u);
+    /* 4. Base-vertex, base-instance, depth-mode, depth target, compare/blend mapping */
+    ApplyMaxwellMethod(&gpu, 0x050Du, static_cast<uint32_t>(-4));
+    ApplyMaxwellMethod(&gpu, 0x050Eu, 3u);
+    ApplyMaxwellMethod(&gpu, 0x035Fu, 1u);
     ApplyMaxwellMethod(&gpu, 0x03F8u, 1u);
     ApplyMaxwellMethod(&gpu, 0x03F9u, 0x00040000u);
     ApplyMaxwellMethod(&gpu, 0x03FAu, 0x0Au);
-    if (gpu.vb_element_base != -4 || gpu.base_instance != 3u || gpu.instance_count != 5u ||
+    if (gpu.vb_element_base != -4 || gpu.base_instance != 3u || !gpu.depth_mode_zero_to_one ||
         gpu.depth_addr != 0x0000000100040000ULL || gpu.depth_format != 0x0Au) {
         return 7;
+    }
+    if (MapMaxwellCompareOp(8u) != VK_COMPARE_OP_ALWAYS ||
+        MapMaxwellCompareOp(4u) != VK_COMPARE_OP_LESS_OR_EQUAL ||
+        MapMaxwellCompareOp(0x0201u) != VK_COMPARE_OP_LESS ||
+        MapMaxwellBlendFactor(1u) != VK_BLEND_FACTOR_ZERO ||
+        MapMaxwellBlendFactor(2u) != VK_BLEND_FACTOR_ONE ||
+        MapMaxwellBlendFactor(0x4000u) != VK_BLEND_FACTOR_ZERO ||
+        MapMaxwellBlendFactor(0x4001u) != VK_BLEND_FACTOR_ONE) {
+        return 10;
     }
 
     /* 5. 0xB0B5 DMA Copy Pitch -> BlockLinear -> Pitch round-trip (32x16 RGBA8, gob_h_log2=1) */
@@ -412,7 +445,7 @@ int main() {
     return 0;
 }
 """
-        cpp_src = harness_head + "\n" + va_helpers + "\n" + bl_helpers + "\n" + mme_helpers + "\n" + dma_helpers + "\n" + harness_tail
+        cpp_src = harness_head + "\n" + cmp_blend_helpers + "\n" + va_helpers + "\n" + bl_helpers + "\n" + mme_helpers + "\n" + dma_helpers + "\n" + harness_tail
 
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
@@ -426,6 +459,7 @@ int main() {
                 exe_path = tdp / "host_mme_dma_test.exe"
                 build_cmd = (
                     f'"{vcvars}" >nul && cl /nologo /std:c++20 /utf-8 /EHsc /W4 '
+                    f'/DVK_NO_PROTOTYPES /I"{RUNNER_DIR / "third_party"}" '
                     f'"{cpp_path}" /Fe:"{exe_path}"'
                 )
                 subprocess.check_call(build_cmd, shell=True, cwd=td)
@@ -436,7 +470,7 @@ int main() {
                 if not cxx:
                     self.skipTest("No C++ compiler available")
                 bin_path = tdp / "host_mme_dma_test"
-                subprocess.check_call([cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", str(cpp_path), "-o", str(bin_path)])
+                subprocess.check_call([cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-DVK_NO_PROTOTYPES", f"-isystem{RUNNER_DIR / 'third_party'}", str(cpp_path), "-o", str(bin_path)])
                 out = subprocess.check_output([str(bin_path)], text=True)
                 self.assertIn("HOST_CPP_MME_BL_QUERY_OK", out)
 
