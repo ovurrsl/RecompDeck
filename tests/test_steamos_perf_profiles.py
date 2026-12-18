@@ -1,0 +1,355 @@
+# SPDX-License-Identifier: MIT
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.build_win_runner import discover_zig
+
+RUNNER_DIR = REPO_ROOT / "native_runner"
+DECK_HW_DIR = RUNNER_DIR / "deck_hw"
+GPU_DIR = RUNNER_DIR / "gpu_edenvk"
+SRC_DIR = RUNNER_DIR / "src"
+
+
+def _find_host_c_compiler() -> list[str]:
+    for cand in ("gcc", "clang", "cc"):
+        found = shutil.which(cand)
+        if found:
+            return [found]
+    try:
+        zig_bin = discover_zig()
+        return [str(zig_bin), "cc"]
+    except FileNotFoundError:
+        return []
+
+
+def _lines_outside_win32_guard(src_text: str) -> list[tuple[int, str]]:
+    """Return (line_no, line) for lines active when _WIN32 is NOT defined."""
+    active: list[tuple[int, str]] = []
+    # Stack entries: (is_win32_block, in_else_branch)
+    stack: list[tuple[bool, bool]] = []
+    win32_depth = 0
+    for idx, line in enumerate(src_text.splitlines(), start=1):
+        stripped = line.strip()
+        if re.match(r"^#\s*ifdef\s+_WIN32\b", stripped) or re.match(
+            r"^#\s*if\s+defined\s*\(\s*_WIN32\s*\)", stripped
+        ):
+            stack.append((True, False))
+            win32_depth += 1
+            continue
+        if re.match(r"^#\s*ifndef\s+_WIN32\b", stripped) or re.match(
+            r"^#\s*if\s+!\s*defined\s*\(\s*_WIN32\s*\)", stripped
+        ):
+            stack.append((False, False))
+            continue
+        if re.match(r"^#\s*if\b", stripped):
+            stack.append((False, False))
+            continue
+        if re.match(r"^#\s*else\b", stripped) and stack:
+            is_win32, in_else = stack[-1]
+            if is_win32 and not in_else:
+                win32_depth -= 1
+                stack[-1] = (True, True)
+            continue
+        if re.match(r"^#\s*endif\b", stripped) and stack:
+            is_win32, in_else = stack.pop()
+            if is_win32 and not in_else:
+                win32_depth -= 1
+            continue
+        if win32_depth == 0:
+            active.append((idx, line))
+    return active
+
+
+class TestSteamOSPerfProfiles(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmpdir_obj = tempfile.TemporaryDirectory()
+        cls._tmpdir = Path(cls._tmpdir_obj.name)
+        cls._cc = _find_host_c_compiler()
+        if not cls._cc:
+            raise unittest.SkipTest("No C compiler (gcc/clang/zig cc) available")
+
+        runner_c = cls._tmpdir / "test_dock_runner.c"
+        runner_exe = cls._tmpdir / ("test_dock_runner.exe" if sys.platform == "win32" else "test_dock_runner")
+
+        runner_c.write_text(
+            r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "dock_monitor.h"
+
+static void test_profiles_and_refresh_range(void) {
+    DeckDisplayState s;
+    dock_state_init(&s);
+    assert(s.device_profile == DECK_PROFILE_DEV_HOST);
+    assert(s.gamescope_refresh_hz == 60u);
+    assert(s.max_refresh_hz == 60u);
+    assert(s.target_fps_cap == 60u);
+    assert(!s.vrr_supported);
+    assert(!s.hdr_supported);
+    assert(!s.dynamic_fps_limiter);
+
+    /* Jupiter -> Steam Deck LCD (60Hz, no HDR) */
+    assert(dock_detect_steamos_profile(&s, "Jupiter", "Steam Deck") == DECK_PROFILE_STEAM_DECK_LCD);
+    assert(s.device_profile == DECK_PROFILE_STEAM_DECK_LCD);
+    assert(s.max_refresh_hz == 60u);
+    assert(s.gamescope_refresh_hz == 60u);
+    assert(!s.hdr_supported);
+    assert(!s.vrr_supported);
+    assert(strstr(dock_profile_name(s.device_profile), "LCD") != NULL);
+
+    /* Galileo -> Steam Deck OLED (90Hz, HDR) */
+    assert(dock_detect_steamos_profile(&s, "Galileo", "Steam Deck") == DECK_PROFILE_STEAM_DECK_OLED);
+    assert(s.device_profile == DECK_PROFILE_STEAM_DECK_OLED);
+    assert(s.max_refresh_hz == 90u);
+    assert(s.gamescope_refresh_hz == 90u);
+    assert(s.hdr_supported);
+    assert(!s.vrr_supported);
+    assert(strstr(dock_profile_name(s.device_profile), "OLED") != NULL);
+
+    /* Steam Machine 2026 (120Hz, VRR) */
+    assert(dock_detect_steamos_profile(&s, "Fremont", "Steam Machine") == DECK_PROFILE_STEAM_MACHINE_2026);
+    assert(s.device_profile == DECK_PROFILE_STEAM_MACHINE_2026);
+    assert(s.max_refresh_hz == 120u);
+    assert(s.gamescope_refresh_hz == 120u);
+    assert(s.vrr_supported);
+    assert(strstr(dock_profile_name(s.device_profile), "Steam Machine") != NULL);
+
+    /* Neptune board/product fallback -> Steam Machine 2026 */
+    assert(dock_detect_steamos_profile(&s, "Neptune", "SteamOS") == DECK_PROFILE_STEAM_MACHINE_2026);
+
+    /* Unknown -> Dev Host */
+    assert(dock_detect_steamos_profile(&s, "Unknown", "Unknown") == DECK_PROFILE_DEV_HOST);
+    assert(s.device_profile == DECK_PROFILE_DEV_HOST);
+    assert(s.max_refresh_hz == 60u);
+    assert(!s.vrr_supported);
+    assert(!s.hdr_supported);
+    assert(strcmp(dock_profile_name(s.device_profile), "Dev Host") == 0);
+
+    /* Empty / NULL fallback on non-SteamOS host -> Dev Host (no crash) */
+    assert(dock_detect_steamos_profile(&s, "", "") == DECK_PROFILE_DEV_HOST);
+    if (strcmp(dock_profile_name(dock_detect_steamos_profile(&s, NULL, NULL)), "") == 0) {
+        assert(0 && "profile name must be non-empty");
+    }
+
+    /* Full 30..120 Hz refresh rate support without legacy 40:60 lock */
+    const uint32_t rates[] = { 30u, 40u, 45u, 60u, 90u, 120u };
+    for (size_t i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+        dock_update_display_and_controller(&s, true, true, rates[i], true);
+        assert(s.gamescope_refresh_hz == rates[i]);
+        assert(s.target_fps_cap == rates[i]);
+        assert(s.render_width == 1920u && s.render_height == 1080u);
+        assert(s.fsr_enabled);
+        assert(s.builtin_demoted_to_p2);
+        assert(s.warn_fixed_timestep_60hz == (rates[i] < 60u));
+    }
+
+    /* Clamping below 30 / above 120 */
+    dock_update_display_and_controller(&s, false, false, 15u, true);
+    assert(s.gamescope_refresh_hz == 30u);
+    assert(s.render_width == 1280u && s.render_height == 800u);
+    dock_update_display_and_controller(&s, false, false, 240u, true);
+    assert(s.gamescope_refresh_hz == 120u);
+    assert(!s.warn_fixed_timestep_60hz);
+}
+
+static void print_sync_snapshot(const char *board, const char *product) {
+    DeckDisplayState s;
+    dock_state_init(&s);
+    dock_detect_steamos_profile(&s, board, product);
+    dock_sync_gamescope_perf(&s);
+    printf("profile=%d refresh=%u max=%u cap=%u vrr=%d dyn=%d hdr=%d\n",
+           (int)s.device_profile,
+           s.gamescope_refresh_hz,
+           s.max_refresh_hz,
+           s.target_fps_cap,
+           s.vrr_supported ? 1 : 0,
+           s.dynamic_fps_limiter ? 1 : 0,
+           s.hdr_supported ? 1 : 0);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "--sync") == 0) {
+        print_sync_snapshot(argv[2], argv[3]);
+        return 0;
+    }
+    test_profiles_and_refresh_range();
+    printf("C_PROFILE_UNIT_TESTS_OK\n");
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+
+        cmd = [
+            *cls._cc,
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{DECK_HW_DIR}",
+            str(runner_c),
+            str(DECK_HW_DIR / "dock_monitor.c"),
+            "-o",
+            str(runner_exe),
+        ]
+        subprocess.run(cmd, check=True)
+        cls._runner_exe = runner_exe
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "_tmpdir_obj"):
+            cls._tmpdir_obj.cleanup()
+
+    def _run_sync(self, board: str, product: str, extra_env: dict[str, str]) -> dict[str, int]:
+        env = os.environ.copy()
+        for k in (
+            "STEAM_GAMESCOPE_VRR_SUPPORTED",
+            "STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER",
+            "GAMESCOPE_LIMITER_FILE",
+        ):
+            env.pop(k, None)
+        env.update(extra_env)
+        out = subprocess.check_output(
+            [str(self._runner_exe), "--sync", board, product],
+            env=env,
+            text=True,
+        ).strip()
+        parsed: dict[str, int] = {}
+        for tok in out.split():
+            k, v = tok.split("=", 1)
+            parsed[k] = int(v)
+        return parsed
+
+    def test_c_device_profiles_and_refresh_bounds(self) -> None:
+        out = subprocess.check_output([str(self._runner_exe)], text=True)
+        self.assertIn("C_PROFILE_UNIT_TESTS_OK", out)
+
+    def test_gamescope_limiter_file_and_vrr_scenarios(self) -> None:
+        limiter_file = self._tmpdir / "gamescope_limiter.txt"
+
+        for hz in (30, 40, 45, 60, 90, 120):
+            limiter_file.write_text(f"{hz}\n", encoding="utf-8")
+            snap = self._run_sync(
+                "Galileo",
+                "Steam Deck",
+                {
+                    "GAMESCOPE_LIMITER_FILE": str(limiter_file),
+                    "STEAM_GAMESCOPE_VRR_SUPPORTED": "1",
+                    "STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER": "1",
+                },
+            )
+            self.assertEqual(snap["refresh"], hz)
+            self.assertEqual(snap["cap"], hz)
+            self.assertEqual(snap["max"], 90)
+            self.assertEqual(snap["vrr"], 1)
+            self.assertEqual(snap["dyn"], 1)
+            self.assertEqual(snap["hdr"], 1)
+
+        # Out-of-range clamp (15 -> 30, 240 -> 120) and 0 (unlimited cap)
+        limiter_file.write_text("fps=15\n", encoding="utf-8")
+        self.assertEqual(
+            self._run_sync("Jupiter", "Steam Deck", {"GAMESCOPE_LIMITER_FILE": str(limiter_file)})["refresh"],
+            30,
+        )
+        limiter_file.write_text("240", encoding="utf-8")
+        self.assertEqual(
+            self._run_sync("Jupiter", "Steam Deck", {"GAMESCOPE_LIMITER_FILE": str(limiter_file)})["refresh"],
+            120,
+        )
+        limiter_file.write_text("0\n", encoding="utf-8")
+        uncapped = self._run_sync("Galileo", "Steam Deck", {"GAMESCOPE_LIMITER_FILE": str(limiter_file)})
+        self.assertEqual(uncapped["cap"], 0)
+        self.assertEqual(uncapped["refresh"], 90)
+
+        # Direct numeric GAMESCOPE_LIMITER_FILE fallback + VRR override off on Steam Machine
+        direct = self._run_sync(
+            "Fremont",
+            "Steam Machine",
+            {
+                "GAMESCOPE_LIMITER_FILE": "45",
+                "STEAM_GAMESCOPE_VRR_SUPPORTED": "0",
+                "STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER": "0",
+            },
+        )
+        self.assertEqual(direct["refresh"], 45)
+        self.assertEqual(direct["cap"], 45)
+        self.assertEqual(direct["max"], 120)
+        self.assertEqual(direct["vrr"], 0)
+        self.assertEqual(direct["dyn"], 0)
+
+        # Unknown host defaults to DEV_HOST (60Hz, VRR off, HDR off)
+        dev_host = self._run_sync("Unknown", "Unknown", {})
+        self.assertEqual(dev_host["profile"], 0)
+        self.assertEqual(dev_host["refresh"], 60)
+        self.assertEqual(dev_host["vrr"], 0)
+        self.assertEqual(dev_host["hdr"], 0)
+
+    def test_source_wiring_and_win32_only_keyboard_hid(self) -> None:
+        dock_h = (DECK_HW_DIR / "dock_monitor.h").read_text(encoding="utf-8")
+        dock_c = (DECK_HW_DIR / "dock_monitor.c").read_text(encoding="utf-8")
+        main_c = (SRC_DIR / "main.c").read_text(encoding="utf-8")
+        deck_input_c = (DECK_HW_DIR / "deck_input.c").read_text(encoding="utf-8")
+        gpu_edenvk_c = (GPU_DIR / "gpu_edenvk.c").read_text(encoding="utf-8")
+
+        for sym in (
+            "DeckDeviceProfile",
+            "DECK_PROFILE_STEAM_DECK_LCD",
+            "DECK_PROFILE_STEAM_DECK_OLED",
+            "DECK_PROFILE_STEAM_MACHINE_2026",
+            "DECK_PROFILE_DEV_HOST",
+            "DeckDisplayState",
+            "dock_detect_steamos_profile",
+            "dock_sync_gamescope_perf",
+            "dock_profile_name",
+        ):
+            self.assertIn(sym, dock_h)
+
+        self.assertIn("/sys/class/dmi/id/board_name", dock_c)
+        self.assertIn("/sys/class/dmi/id/product_name", dock_c)
+        self.assertIn("STEAM_GAMESCOPE_VRR_SUPPORTED", dock_c)
+        self.assertIn("STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER", dock_c)
+        self.assertIn("GAMESCOPE_LIMITER_FILE", dock_c)
+        self.assertNotIn("refresh_hz == 40) ? 40 : 60", dock_c)
+
+        self.assertIn("dock_detect_steamos_profile", main_c)
+        self.assertIn("dock_sync_gamescope_perf", main_c)
+        self.assertIn("[deck-hw]", main_c)
+
+        # Verify keyboard -> HID translation is strictly guarded by #ifdef _WIN32
+        for path_label, text in (
+            ("gpu_edenvk.c", gpu_edenvk_c),
+            ("main.c", main_c),
+            ("deck_input.c", deck_input_c),
+        ):
+            non_win32 = "\n".join(line for _, line in _lines_outside_win32_guard(text))
+            self.assertNotIn(
+                "SDL_GetKeyboardState",
+                non_win32,
+                msg=f"{path_label} must guard SDL_GetKeyboardState with #ifdef _WIN32",
+            )
+            self.assertNotIn(
+                "get_keyboard_state",
+                non_win32,
+                msg=f"{path_label} must guard get_keyboard_state with #ifdef _WIN32",
+            )
+        self.assertIn("SDL_GetKeyboardState", gpu_edenvk_c)
+
+
+if __name__ == "__main__":
+    unittest.main()
