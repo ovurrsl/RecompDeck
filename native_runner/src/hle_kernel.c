@@ -57,6 +57,9 @@ typedef struct {
     uint32_t handle;
     uint32_t thread_id;
     int32_t priority;
+    int32_t ideal_core;
+    uint64_t affinity_mask;
+    int32_t current_core;
     uint64_t entry_pc;
     uint64_t arg;
     uint64_t stack_top;
@@ -88,6 +91,9 @@ static uint32_t g_next_thread_handle = 0x2001u;
 static uint32_t g_next_tmem_handle = 0x3001u;
 static uint32_t g_next_dyn_event_handle = 0x4001u;
 static int32_t g_main_thread_prio = 44;
+static int32_t g_main_ideal_core = -1;
+static uint64_t g_main_affinity_mask = 0x7ULL;
+static int32_t g_main_current_core = 0;
 static uint64_t g_alias_gen = 1ULL;
 
 #define HLE_MAX_TMEMS 64
@@ -322,6 +328,9 @@ void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size) {
     g_next_tmem_handle = 0x3001u;
     g_next_dyn_event_handle = 0x4001u;
     g_main_thread_prio = 44;
+    g_main_ideal_core = -1;
+    g_main_affinity_mask = 0x7ULL;
+    __atomic_store_n(&g_main_current_core, 0, __ATOMIC_RELEASE);
     g_alias_gen = 1ULL;
     memset(g_mapped_aliases, 0, sizeof(g_mapped_aliases));
     memset(g_tmems, 0, sizeof(g_tmems));
@@ -1306,6 +1315,53 @@ static HleThreadSlot *hle_find_thread_slot_locked(uint32_t handle) {
     return NULL;
 }
 
+static int32_t hle_pick_core(int32_t ideal, uint64_t mask) {
+    uint64_t eff = mask & 0x7ULL;
+    if (eff == 0ULL) eff = 0x7ULL;
+    if (ideal >= 0 && ideal <= 2 && ((eff >> (uint32_t)ideal) & 1ULL) != 0ULL) {
+        return ideal;
+    }
+    for (int32_t c = 0; c <= 2; c++) {
+        if ((eff & (1ULL << (uint32_t)c)) != 0ULL) {
+            return c;
+        }
+    }
+    return 0;
+}
+
+/* Caller must hold g_sched_mtx. */
+static int hle_resolve_thread_core_ptrs_locked(
+    uint32_t th,
+    int32_t **out_ideal,
+    uint64_t **out_mask,
+    int32_t **out_core
+) {
+    if (th == 0xFFFF8000u) {
+        if (g_cur_thread_slot) {
+            *out_ideal = &g_cur_thread_slot->ideal_core;
+            *out_mask = &g_cur_thread_slot->affinity_mask;
+            if (out_core) *out_core = &g_cur_thread_slot->current_core;
+        } else {
+            *out_ideal = &g_main_ideal_core;
+            *out_mask = &g_main_affinity_mask;
+            if (out_core) *out_core = &g_main_current_core;
+        }
+        return 1;
+    }
+    if (th == HLE_HANDLE_MAIN_THREAD) {
+        *out_ideal = &g_main_ideal_core;
+        *out_mask = &g_main_affinity_mask;
+        if (out_core) *out_core = &g_main_current_core;
+        return 1;
+    }
+    HleThreadSlot *ts = hle_find_thread_slot_locked(th);
+    if (!ts) return 0;
+    *out_ideal = &ts->ideal_core;
+    *out_mask = &ts->affinity_mask;
+    if (out_core) *out_core = &ts->current_core;
+    return 1;
+}
+
 /* Caller must hold g_sched_mtx. */
 static HleEventSlot *hle_find_event_slot_locked(uint32_t handle) {
     if (handle == 0u) return NULL;
@@ -1782,6 +1838,16 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             slot->handle = slot->thread_id = g_next_thread_handle++;
             int32_t req_prio = (int32_t)x[4];
             slot->priority = (req_prio >= 0 && req_prio <= 63) ? req_prio : 44;
+            int32_t req_core = (int32_t)x[5];
+            if (req_core >= 0 && req_core <= 2) {
+                slot->ideal_core = req_core;
+                slot->affinity_mask = (1ULL << (uint32_t)req_core);
+                __atomic_store_n(&slot->current_core, req_core, __ATOMIC_RELEASE);
+            } else {
+                slot->ideal_core = -1;
+                slot->affinity_mask = 0x7ULL;
+                __atomic_store_n(&slot->current_core, 0, __ATOMIC_RELEASE);
+            }
             slot->entry_pc = x[1];
             slot->arg = x[2];
             slot->stack_top = x[3];
@@ -2152,17 +2218,97 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             x[0] = 0;
             return 0;
         }
-        case HLE_SVC_GET_THREAD_CORE_MASK:
-            x[0] = 0;
-            x[1] = 0xFFFFFFFFULL; /* IdealCoreDontCare (-1) */
-            x[2] = 0x7ULL;
-            return 0;
-        case HLE_SVC_SET_THREAD_CORE_MASK:
-            x[0] = 0;
-            return 0;
-        case HLE_SVC_GET_CURRENT_PROCESSOR_NUMBER:
-            x[0] = 0;
-            return 0;
+        case HLE_SVC_GET_THREAD_CORE_MASK: {
+            uint32_t th = (uint32_t)x[2];
+            int32_t *ideal_ptr = NULL;
+            uint64_t *mask_ptr = NULL;
+            int32_t ideal = -1;
+            uint64_t mask = 0x7ULL;
+            pthread_mutex_lock(&g_sched_mtx);
+            int found = hle_resolve_thread_core_ptrs_locked(th, &ideal_ptr, &mask_ptr, NULL);
+            if (found) {
+                ideal = *ideal_ptr;
+                mask = *mask_ptr;
+            }
+            pthread_mutex_unlock(&g_sched_mtx);
+            if (!found) {
+                x[0] = HLE_RESULT_INVALID_HANDLE;
+                return HLE_RESULT_INVALID_HANDLE;
+            }
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcGetThreadCoreMask(h=0x%x) -> ideal=%d, mask=0x%llx\n",
+                        th, (int)ideal, (unsigned long long)mask);
+            }
+            x[0] = 0ULL;
+            x[1] = (uint64_t)(uint32_t)ideal;
+            x[2] = mask;
+            return 0ULL;
+        }
+        case HLE_SVC_SET_THREAD_CORE_MASK: {
+            uint32_t th = (uint32_t)x[0];
+            int32_t req_ideal = (int32_t)x[1];
+            uint64_t req_mask = x[2];
+            if (req_ideal < -3 || req_ideal > 2) {
+                if (g_ipc_trace) {
+                    fprintf(stderr, "[IPC] svcSetThreadCoreMask(h=0x%x, ideal=%d, mask=0x%llx) -> 0x%llx\n",
+                            th, (int)req_ideal, (unsigned long long)req_mask,
+                            (unsigned long long)HLE_RESULT_INVALID_HANDLE);
+                }
+                x[0] = HLE_RESULT_INVALID_HANDLE;
+                return HLE_RESULT_INVALID_HANDLE;
+            }
+            int32_t *ideal_ptr = NULL;
+            uint64_t *mask_ptr = NULL;
+            int32_t *core_ptr = NULL;
+            int32_t new_ideal = -1;
+            uint64_t new_mask = 0x7ULL;
+            int32_t new_core = 0;
+            pthread_mutex_lock(&g_sched_mtx);
+            int found = hle_resolve_thread_core_ptrs_locked(th, &ideal_ptr, &mask_ptr, &core_ptr);
+            if (found) {
+                new_ideal = *ideal_ptr;
+                new_mask = *mask_ptr;
+                if (req_ideal == -2) {
+                    new_ideal = 0;
+                    new_mask = ((req_mask & 0x7ULL) != 0ULL) ? (req_mask & 0x7ULL) : 0x7ULL;
+                } else {
+                    if (req_ideal != -3) {
+                        new_ideal = req_ideal;
+                    }
+                    if ((req_mask & 0x7ULL) != 0ULL) {
+                        new_mask = req_mask & 0x7ULL;
+                    }
+                }
+                new_core = hle_pick_core(new_ideal, new_mask);
+                *ideal_ptr = new_ideal;
+                *mask_ptr = new_mask;
+                __atomic_store_n(core_ptr, new_core, __ATOMIC_RELEASE);
+            }
+            pthread_mutex_unlock(&g_sched_mtx);
+            if (!found) {
+                if (g_ipc_trace) {
+                    fprintf(stderr, "[IPC] svcSetThreadCoreMask(h=0x%x, ideal=%d, mask=0x%llx) -> 0x%llx\n",
+                            th, (int)req_ideal, (unsigned long long)req_mask,
+                            (unsigned long long)HLE_RESULT_INVALID_HANDLE);
+                }
+                x[0] = HLE_RESULT_INVALID_HANDLE;
+                return HLE_RESULT_INVALID_HANDLE;
+            }
+            if (g_ipc_trace) {
+                fprintf(stderr, "[IPC] svcSetThreadCoreMask(h=0x%x, ideal=%d, mask=0x%llx) -> ideal=%d, mask=0x%llx, core=%d\n",
+                        th, (int)req_ideal, (unsigned long long)req_mask,
+                        (int)new_ideal, (unsigned long long)new_mask, (int)new_core);
+            }
+            x[0] = 0ULL;
+            return 0ULL;
+        }
+        case HLE_SVC_GET_CURRENT_PROCESSOR_NUMBER: {
+            uint64_t core = (uint64_t)(uint32_t)__atomic_load_n(
+                g_cur_thread_slot ? &g_cur_thread_slot->current_core : &g_main_current_core,
+                __ATOMIC_ACQUIRE);
+            x[0] = core;
+            return core;
+        }
         case HLE_SVC_SIGNAL_EVENT:
             hle_event_signal((uint32_t)x[0]);
             x[0] = 0;

@@ -1027,6 +1027,285 @@ int main(void) {
 }
 """
 
+C_CORE_AFFINITY_HARNESS = r"""
+#define _DEFAULT_SOURCE
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "recomp_host_api.h"
+#include "hle/hle_services.h"
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+    { HLE_GUEST_TLS_BASE, 0x20000ULL },
+};
+const size_t GUEST_WINDOWS_COUNT = 2;
+
+/* Stub non-owned service families so only owned files need compiling. */
+int hle_svc_fs_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_vi_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_media_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+void hle_fs_reset_state(void) {}
+void hle_vi_reset(void) {}
+void hle_nvdrv_reset(void) {}
+
+typedef struct {
+    uint64_t proc_ret_1;
+    uint64_t proc_x0_1;
+    uint64_t ideal_1;
+    uint64_t mask_1;
+    uint64_t proc_ret_2;
+    uint64_t proc_x0_2;
+    uint64_t ideal_2;
+    uint64_t mask_2;
+    uint32_t phase1_done;
+    uint32_t phase2_done;
+    uint32_t err;
+} WorkerCoreInfo;
+
+static WorkerCoreInfo g_core_info[3];
+static uint32_t g_go_phase2 = 0u;
+
+static void core_sleep_ms(uint64_t ms) {
+    uint64_t r[8] = { ms * 1000000ULL };
+    (void)hle_svc_dispatch(HLE_SVC_SLEEP_THREAD, r);
+}
+
+static uint64_t core_worker_entry(const void *api_ptr, uint64_t *caller_x, uint64_t sp) {
+    (void)sp;
+    const RecompHostAPI_v1 *api = (const RecompHostAPI_v1 *)api_ptr;
+    size_t idx = (size_t)caller_x[0];
+    if (idx >= 3u || !api || !api->svc_dispatch) return 1ULL;
+
+    uint64_t r[8];
+    memset(r, 0, sizeof(r));
+    r[0] = 0xBAD000ULL;
+    g_core_info[idx].proc_ret_1 = api->svc_dispatch(HLE_SVC_GET_CURRENT_PROCESSOR_NUMBER, r);
+    g_core_info[idx].proc_x0_1 = r[0];
+
+    memset(r, 0, sizeof(r));
+    r[2] = 0xFFFF8000ULL;
+    if (api->svc_dispatch(HLE_SVC_GET_THREAD_CORE_MASK, r) != 0ULL) {
+        g_core_info[idx].err = 1u;
+    }
+    g_core_info[idx].ideal_1 = r[1];
+    g_core_info[idx].mask_1 = r[2];
+    __atomic_store_n(&g_core_info[idx].phase1_done, 1u, __ATOMIC_RELEASE);
+
+    while (!__atomic_load_n(&g_go_phase2, __ATOMIC_ACQUIRE)) {
+        core_sleep_ms(1);
+    }
+
+    if (idx == 2u) {
+        memset(r, 0, sizeof(r));
+        r[0] = 0xFFFF8000ULL;
+        r[1] = 1ULL;
+        r[2] = (1ULL << 1);
+        if (api->svc_dispatch(HLE_SVC_SET_THREAD_CORE_MASK, r) != 0ULL) {
+            g_core_info[idx].err = 2u;
+        }
+    }
+
+    memset(r, 0, sizeof(r));
+    r[0] = 0xBAD001ULL;
+    g_core_info[idx].proc_ret_2 = api->svc_dispatch(HLE_SVC_GET_CURRENT_PROCESSOR_NUMBER, r);
+    g_core_info[idx].proc_x0_2 = r[0];
+
+    memset(r, 0, sizeof(r));
+    r[2] = 0xFFFF8000ULL;
+    if (api->svc_dispatch(HLE_SVC_GET_THREAD_CORE_MASK, r) != 0ULL) {
+        g_core_info[idx].err = 3u;
+    }
+    g_core_info[idx].ideal_2 = r[1];
+    g_core_info[idx].mask_2 = r[2];
+    __atomic_store_n(&g_core_info[idx].phase2_done, 1u, __ATOMIC_RELEASE);
+    return 0ULL;
+}
+
+static hle_guest_fn_t core_test_lookup(uint64_t pc) {
+    return (pc == 0x7100002000ULL) ? core_worker_entry : NULL;
+}
+
+static int check_proc_num(uint64_t expected) {
+    uint64_t r[8];
+    memset(r, 0, sizeof(r));
+    r[0] = 0xCAFEULL;
+    uint64_t ret = hle_svc_dispatch(HLE_SVC_GET_CURRENT_PROCESSOR_NUMBER, r);
+    return (ret == expected && r[0] == expected) ? 0 : -1;
+}
+
+static int check_core_mask(uint32_t th, uint64_t exp_ideal, uint64_t exp_mask) {
+    uint64_t r[8];
+    memset(r, 0, sizeof(r));
+    r[2] = (uint64_t)th;
+    uint64_t ret = hle_svc_dispatch(HLE_SVC_GET_THREAD_CORE_MASK, r);
+    return (ret == 0ULL && r[0] == 0ULL && r[1] == exp_ideal && r[2] == exp_mask) ? 0 : -1;
+}
+
+int main(void) {
+    uint64_t arena_sz = HLE_GUEST_STACK_BASE + HLE_GUEST_STACK_REGION_SIZE + 0x10000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+    for (size_t i = 0; i < GUEST_WINDOWS_COUNT; i++) {
+        if (mprotect(arena + GUEST_WINDOWS[i].base, (size_t)GUEST_WINDOWS[i].size,
+                     PROT_READ | PROT_WRITE) != 0) return 2;
+    }
+
+    hle_kernel_init(arena, arena_sz);
+
+    /* 1. Main thread defaults */
+    if (check_core_mask(HLE_HANDLE_MAIN_THREAD, 0xFFFFFFFFULL, 0x7ULL) != 0) return 3;
+    if (check_core_mask(0xFFFF8000u, 0xFFFFFFFFULL, 0x7ULL) != 0) return 4;
+    if (check_proc_num(0ULL) != 0) return 5;
+
+    /* 2. SetThreadCoreMask transitions, NoUpdate (-3), DontCare (-1), ProcessDefault (-2) */
+    uint64_t r[8];
+    memset(r, 0, sizeof(r)); r[0] = 0xFFFF8000ULL; r[1] = 2ULL; r[2] = 0x7ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_CORE_MASK, r) != 0ULL) return 6;
+    if (check_core_mask(HLE_HANDLE_MAIN_THREAD, 2ULL, 0x7ULL) != 0) return 7;
+    if (check_proc_num(2ULL) != 0) return 8;
+
+    /* NoUpdate (-3) preserves ideal=2 when still in mask 0x6 */
+    memset(r, 0, sizeof(r)); r[0] = HLE_HANDLE_MAIN_THREAD; r[1] = (uint64_t)(uint32_t)-3; r[2] = 0x6ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_CORE_MASK, r) != 0ULL) return 9;
+    if (check_core_mask(0xFFFF8000u, 2ULL, 0x6ULL) != 0) return 10;
+    if (check_proc_num(2ULL) != 0) return 11;
+
+    /* NoUpdate (-3) picks lowest valid bit when old ideal=0 is excluded by mask=0x6 -> core 1 */
+    memset(r, 0, sizeof(r)); r[0] = HLE_HANDLE_MAIN_THREAD; r[1] = 0ULL; r[2] = 0x7ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_CORE_MASK, r) != 0ULL) return 12;
+    memset(r, 0, sizeof(r)); r[0] = HLE_HANDLE_MAIN_THREAD; r[1] = (uint64_t)(uint32_t)-3; r[2] = 0x6ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_CORE_MASK, r) != 0ULL) return 13;
+    if (check_core_mask(HLE_HANDLE_MAIN_THREAD, 0ULL, 0x6ULL) != 0) return 14;
+    if (check_proc_num(1ULL) != 0) return 15;
+
+    /* DontCare (-1) with mask=0x6 -> core 1; mask=0x4 -> core 2 */
+    memset(r, 0, sizeof(r)); r[0] = HLE_HANDLE_MAIN_THREAD; r[1] = (uint64_t)(uint32_t)-1; r[2] = 0x6ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_CORE_MASK, r) != 0ULL) return 16;
+    if (check_core_mask(HLE_HANDLE_MAIN_THREAD, 0xFFFFFFFFULL, 0x6ULL) != 0) return 17;
+    if (check_proc_num(1ULL) != 0) return 18;
+
+    memset(r, 0, sizeof(r)); r[0] = HLE_HANDLE_MAIN_THREAD; r[1] = (uint64_t)(uint32_t)-1; r[2] = 0x4ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_CORE_MASK, r) != 0ULL) return 19;
+    if (check_core_mask(HLE_HANDLE_MAIN_THREAD, 0xFFFFFFFFULL, 0x4ULL) != 0) return 20;
+    if (check_proc_num(2ULL) != 0) return 21;
+
+    /* ProcessDefault (-2) -> ideal 0, mask 0x7, core 0 */
+    memset(r, 0, sizeof(r)); r[0] = HLE_HANDLE_MAIN_THREAD; r[1] = (uint64_t)(uint32_t)-2; r[2] = 0ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_CORE_MASK, r) != 0ULL) return 22;
+    if (check_core_mask(HLE_HANDLE_MAIN_THREAD, 0ULL, 0x7ULL) != 0) return 23;
+    if (check_proc_num(0ULL) != 0) return 24;
+
+    /* 3. Invalid enum & invalid handle errors (0xE401) */
+    memset(r, 0, sizeof(r)); r[0] = HLE_HANDLE_MAIN_THREAD; r[1] = (uint64_t)(uint32_t)-4; r[2] = 0x7ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_CORE_MASK, r) != 0xE401ULL || r[0] != 0xE401ULL) return 25;
+    memset(r, 0, sizeof(r)); r[0] = HLE_HANDLE_MAIN_THREAD; r[1] = 3ULL; r[2] = 0x7ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_CORE_MASK, r) != 0xE401ULL || r[0] != 0xE401ULL) return 26;
+    memset(r, 0, sizeof(r)); r[0] = 0xDEADULL; r[1] = 1ULL; r[2] = 0x2ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_CORE_MASK, r) != 0xE401ULL || r[0] != 0xE401ULL) return 27;
+    memset(r, 0, sizeof(r)); r[2] = 0xDEADULL;
+    if (hle_svc_dispatch(HLE_SVC_GET_THREAD_CORE_MASK, r) != 0xE401ULL || r[0] != 0xE401ULL) return 28;
+    if (check_core_mask(HLE_HANDLE_MAIN_THREAD, 0ULL, 0x7ULL) != 0) return 29;
+
+    /* hle_kernel_init resets main-thread core state back to (-1, 0x7, 0) */
+    memset(r, 0, sizeof(r)); r[0] = HLE_HANDLE_MAIN_THREAD; r[1] = 2ULL; r[2] = 0x4ULL;
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_CORE_MASK, r) != 0ULL) return 30;
+    hle_kernel_init(arena, arena_sz);
+    if (check_core_mask(HLE_HANDLE_MAIN_THREAD, 0xFFFFFFFFULL, 0x7ULL) != 0) return 31;
+    if (check_proc_num(0ULL) != 0) return 32;
+
+    /* 4. Concurrent worker threads: core=1, core=2, and core=-2 pinned via SetThreadCoreMask(h, -1, 1<<2) */
+    RecompHostAPI_v1 api;
+    memset(&api, 0, sizeof(api));
+    api.abi_version = RECOMP_HOST_ABI_VERSION_1;
+    api.struct_size = sizeof(api);
+    api.guest_base = arena;
+    api.guest_arena_size = arena_sz;
+    api.svc_dispatch = hle_svc_dispatch;
+    api.get_tpidrro_el0 = hle_get_current_tls_va;
+    hle_set_thread_runtime(core_test_lookup, &api);
+
+    memset(g_core_info, 0, sizeof(g_core_info));
+    __atomic_store_n(&g_go_phase2, 0u, __ATOMIC_RELEASE);
+
+    uint64_t init_cores[3] = { 1ULL, 2ULL, (uint64_t)(uint32_t)-2 };
+    uint32_t th[3] = { 0u, 0u, 0u };
+    for (uint64_t i = 0; i < 3ULL; i++) {
+        memset(r, 0, sizeof(r));
+        r[1] = 0x7100002000ULL;
+        r[2] = i;
+        r[3] = HLE_GUEST_STACK_BASE + 0x80000ULL + i * 0x4000ULL;
+        r[4] = 28ULL;
+        r[5] = init_cores[i];
+        if (hle_svc_dispatch(HLE_SVC_CREATE_THREAD, r) != 0ULL || r[1] == 0ULL) return 33;
+        th[i] = (uint32_t)r[1];
+    }
+    if (check_core_mask(th[0], 1ULL, 0x2ULL) != 0) return 34;
+    if (check_core_mask(th[1], 2ULL, 0x4ULL) != 0) return 35;
+    if (check_core_mask(th[2], 0xFFFFFFFFULL, 0x7ULL) != 0) return 36;
+
+    /* Pin worker 2 from default (-1, 0x7) to Core 2 via SetThreadCoreMask(h, -1, 1<<2) */
+    memset(r, 0, sizeof(r)); r[0] = th[2]; r[1] = (uint64_t)(uint32_t)-1; r[2] = (1ULL << 2);
+    if (hle_svc_dispatch(HLE_SVC_SET_THREAD_CORE_MASK, r) != 0ULL) return 37;
+    if (check_core_mask(th[2], 0xFFFFFFFFULL, 0x4ULL) != 0) return 38;
+
+    for (size_t i = 0; i < 3u; i++) {
+        memset(r, 0, sizeof(r)); r[0] = th[i];
+        if (hle_svc_dispatch(HLE_SVC_START_THREAD, r) != 0ULL) return 39;
+    }
+    for (size_t i = 0; i < 3u; i++) {
+        while (!__atomic_load_n(&g_core_info[i].phase1_done, __ATOMIC_ACQUIRE)) {
+            core_sleep_ms(1);
+        }
+    }
+    /* Main thread remains core 0 while all three workers are simultaneously active */
+    if (check_proc_num(0ULL) != 0) return 40;
+
+    __atomic_store_n(&g_go_phase2, 1u, __ATOMIC_RELEASE);
+    for (size_t i = 0; i < 3u; i++) {
+        uint32_t wait_h[1] = { th[i] };
+        memcpy(arena + HLE_GUEST_STACK_BASE + 0x1000ULL, wait_h, sizeof(wait_h));
+        memset(r, 0, sizeof(r));
+        r[1] = HLE_GUEST_STACK_BASE + 0x1000ULL;
+        r[2] = 1ULL;
+        r[3] = (uint64_t)(-1LL);
+        if (hle_svc_dispatch(HLE_SVC_WAIT_SYNC, r) != 0ULL) return 41;
+    }
+    for (size_t i = 0; i < 3u; i++) {
+        memset(r, 0, sizeof(r)); r[0] = th[i];
+        (void)hle_svc_dispatch(HLE_SVC_CLOSE_HANDLE, r);
+    }
+
+    for (size_t i = 0; i < 3u; i++) {
+        if (!g_core_info[i].phase1_done || !g_core_info[i].phase2_done || g_core_info[i].err != 0u) {
+            return 42;
+        }
+    }
+    if (g_core_info[0].proc_ret_1 != 1ULL || g_core_info[0].proc_x0_1 != 1ULL ||
+        g_core_info[0].ideal_1 != 1ULL || g_core_info[0].mask_1 != 0x2ULL) return 43;
+    if (g_core_info[1].proc_ret_1 != 2ULL || g_core_info[1].proc_x0_1 != 2ULL ||
+        g_core_info[1].ideal_1 != 2ULL || g_core_info[1].mask_1 != 0x4ULL) return 44;
+    if (g_core_info[2].proc_ret_1 != 2ULL || g_core_info[2].proc_x0_1 != 2ULL ||
+        g_core_info[2].ideal_1 != 0xFFFFFFFFULL || g_core_info[2].mask_1 != 0x4ULL) return 45;
+
+    if (g_core_info[0].proc_ret_2 != 1ULL || g_core_info[0].proc_x0_2 != 1ULL) return 46;
+    if (g_core_info[1].proc_ret_2 != 2ULL || g_core_info[1].proc_x0_2 != 2ULL) return 47;
+    if (g_core_info[2].proc_ret_2 != 1ULL || g_core_info[2].proc_x0_2 != 1ULL ||
+        g_core_info[2].ideal_2 != 1ULL || g_core_info[2].mask_2 != 0x2ULL) return 48;
+
+    hle_threads_shutdown();
+    hle_set_thread_runtime(NULL, NULL);
+    munmap(arena, (size_t)arena_sz);
+    printf("CORE_AFFINITY_OK\n");
+    return 0;
+}
+"""
+
 
 def _find_msvc_vcvars():
     candidates = [
@@ -1099,6 +1378,10 @@ class TestKernelSyncAndSvc(unittest.TestCase):
     def test_hid_atomic_storage_seqlock_and_wraparound_unit(self):
         out = self._compile_and_run_c_harness(C_HID_SEQLOCK_HARNESS)
         self.assertIn("HID_SEQLOCK_OK", out)
+
+    def test_per_thread_core_affinity_and_processor_number_unit(self):
+        out = self._compile_and_run_c_harness(C_CORE_AFFINITY_HARNESS)
+        self.assertIn("CORE_AFFINITY_OK", out)
 
 
 if __name__ == "__main__":
