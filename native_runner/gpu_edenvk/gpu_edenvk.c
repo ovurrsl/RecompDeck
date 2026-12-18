@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 
 static pthread_mutex_t g_edenvk_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_edenvk_input_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 void edenvk_config_init(EdenVkConfig *cfg, uint32_t requested_shader_threads) {
     if (!cfg) return;
@@ -407,9 +408,11 @@ static int edenvk_create_swapchain_locked(EdenVkContext *ctx, int req_width, int
     } else {
         int px_w = req_width;
         int px_h = req_height;
-        EdenVkSdlSyms *syms = (EdenVkSdlSyms *)ctx->sdl_syms;
-        if ((px_w <= 0 || px_h <= 0) && ctx->sdl_window && syms && syms->get_window_size_in_pixels) {
-            syms->get_window_size_in_pixels(ctx->sdl_window, &px_w, &px_h);
+        if (px_w <= 0 || px_h <= 0) {
+            pthread_mutex_lock(&g_edenvk_input_mtx);
+            if (px_w <= 0) px_w = (int)ctx->win_w;
+            if (px_h <= 0) px_h = (int)ctx->win_h;
+            pthread_mutex_unlock(&g_edenvk_input_mtx);
         }
         if (px_w <= 0) px_w = ctx->swapchain_width ? (int)ctx->swapchain_width : 1280;
         if (px_h <= 0) px_h = ctx->swapchain_height ? (int)ctx->swapchain_height : 800;
@@ -482,8 +485,29 @@ static int edenvk_create_swapchain_locked(EdenVkContext *ctx, int req_width, int
     ctx->swapchain_color_space = (uint32_t)fmt.colorSpace;
     ctx->swapchain_composite_alpha = (uint32_t)comp_alpha;
     ctx->swapchain_present_mode = (uint32_t)pmode;
+    pthread_mutex_lock(&g_edenvk_input_mtx);
     ctx->swapchain_resize_needed = 0u;
+    pthread_mutex_unlock(&g_edenvk_input_mtx);
     return 0;
+}
+
+static void edenvk_cache_window_pixel_size(EdenVkContext *ctx, void *win, int fallback_w, int fallback_h) {
+    if (!ctx) return;
+    int pw = fallback_w > 0 ? fallback_w : 0;
+    int ph = fallback_h > 0 ? fallback_h : 0;
+    EdenVkSdlSyms *syms = (EdenVkSdlSyms *)ctx->sdl_syms;
+    if (win && syms && syms->get_window_size_in_pixels) {
+        int tmp_w = 0;
+        int tmp_h = 0;
+        if (syms->get_window_size_in_pixels(win, &tmp_w, &tmp_h) && tmp_w > 0 && tmp_h > 0) {
+            pw = tmp_w;
+            ph = tmp_h;
+        }
+    }
+    pthread_mutex_lock(&g_edenvk_input_mtx);
+    ctx->win_w = (pw > 0) ? (uint32_t)pw : 0u;
+    ctx->win_h = (ph > 0) ? (uint32_t)ph : 0u;
+    pthread_mutex_unlock(&g_edenvk_input_mtx);
 }
 
 static VkPhysicalDevice edenvk_pick_physical_device(
@@ -653,6 +677,7 @@ int edenvk_create_window_surface(EdenVkContext *ctx, const char *title, int widt
 
     ctx->sdl_window = win;
     ctx->vk_surface = (void *)surf;
+    edenvk_cache_window_pixel_size(ctx, win, width, height);
     return 0;
 }
 
@@ -679,6 +704,7 @@ int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int wi
         edenvk_destroy_device(ctx);
         return -1;
     }
+    edenvk_cache_window_pixel_size(ctx, ctx->sdl_window, width, height);
 
     uint32_t ext_cnt = 0;
     const char * const *exts = syms->vk_get_instance_extensions(&ext_cnt);
@@ -807,7 +833,10 @@ int edenvk_present_solid_color(EdenVkContext *ctx, float r, float g, float b) {
     VkQueue queue = (VkQueue)ctx->graphics_queue;
 
     volkLoadDevice(dev);
-    if (ctx->swapchain_resize_needed) {
+    pthread_mutex_lock(&g_edenvk_input_mtx);
+    uint32_t resize_needed = ctx->swapchain_resize_needed;
+    pthread_mutex_unlock(&g_edenvk_input_mtx);
+    if (resize_needed) {
         (void)edenvk_recreate_swapchain(ctx, 0, 0);
     }
 
@@ -943,12 +972,23 @@ static int32_t edenvk_clamp_stick_i32(int32_t v) {
     return v;
 }
 
-static int edenvk_poll_events_locked(EdenVkContext *ctx) {
+static int edenvk_poll_events_unlocked(
+    EdenVkContext *ctx,
+    uint64_t *out_buttons,
+    int32_t *out_lx,
+    int32_t *out_ly,
+    int32_t *out_rx,
+    int32_t *out_ry
+) {
     if (!ctx || !ctx->sdl_lib) return 0;
     EdenVkSdlSyms *syms = edenvk_ensure_sdl_syms(ctx);
     if (!syms) return 0;
 
     int should_quit = 0;
+    uint32_t resize_needed = 0u;
+    int has_win_size = 0;
+    uint32_t win_w = 0u;
+    uint32_t win_h = 0u;
     if (syms->poll_event) {
         union { uint64_t align[16]; uint8_t bytes[128]; } ev;
         memset(&ev, 0, sizeof(ev));
@@ -957,9 +997,19 @@ static int edenvk_poll_events_locked(EdenVkContext *ctx) {
             memcpy(&ev_type, ev.bytes, 4);
             if (ev_type == 0x100u) { /* SDL_EVENT_QUIT */
                 should_quit = 1;
-            } else if (ev_type == 0x206u || ev_type == 0x207u) {
-                /* SDL_EVENT_WINDOW_RESIZED / SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED */
-                ctx->swapchain_resize_needed = 1u;
+            } else if (ev_type == 0x206u) {
+                /* SDL_EVENT_WINDOW_RESIZED */
+                resize_needed = 1u;
+            } else if (ev_type == 0x207u) {
+                /* SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED */
+                int32_t pw = 0;
+                int32_t ph = 0;
+                memcpy(&pw, ev.bytes + 20, 4);
+                memcpy(&ph, ev.bytes + 24, 4);
+                win_w = (pw > 0) ? (uint32_t)pw : 0u;
+                win_h = (ph > 0) ? (uint32_t)ph : 0u;
+                has_win_size = 1;
+                resize_needed = 1u;
             } else if (ev_type == 0x650u && !ctx->sdl_gamepad && syms->open_gamepad) {
                 /* SDL_EVENT_GAMEPAD_ADDED */
                 uint32_t which = 0;
@@ -1051,8 +1101,31 @@ static int edenvk_poll_events_locked(EdenVkContext *ctx) {
         }
     }
 #endif
-    if (mask != ctx->last_buttons || lx != ctx->last_lx || ly != ctx->last_ly ||
-        rx != ctx->last_rx || ry != ctx->last_ry) {
+    int changed = 0;
+    pthread_mutex_lock(&g_edenvk_input_mtx);
+    if (resize_needed) {
+        ctx->swapchain_resize_needed = 1u;
+    }
+    if (has_win_size) {
+        ctx->win_w = win_w;
+        ctx->win_h = win_h;
+    }
+    changed = (mask != ctx->last_buttons || lx != ctx->last_lx || ly != ctx->last_ly ||
+               rx != ctx->last_rx || ry != ctx->last_ry);
+    ctx->last_buttons = mask;
+    ctx->last_lx = lx;
+    ctx->last_ly = ly;
+    ctx->last_rx = rx;
+    ctx->last_ry = ry;
+    pthread_mutex_unlock(&g_edenvk_input_mtx);
+
+    if (out_buttons) *out_buttons = mask;
+    if (out_lx) *out_lx = lx;
+    if (out_ly) *out_ly = ly;
+    if (out_rx) *out_rx = rx;
+    if (out_ry) *out_ry = ry;
+
+    if (changed) {
         static int trace_on = -1;
         static uint32_t logged = 0;
         if (trace_on < 0) {
@@ -1065,20 +1138,12 @@ static int edenvk_poll_events_locked(EdenVkContext *ctx) {
             fflush(stderr);
         }
     }
-    ctx->last_buttons = mask;
-    ctx->last_lx = lx;
-    ctx->last_ly = ly;
-    ctx->last_rx = rx;
-    ctx->last_ry = ry;
     return should_quit;
 }
 
 int edenvk_poll_events(EdenVkContext *ctx) {
     if (!ctx || !ctx->sdl_lib) return 0;
-    pthread_mutex_lock(&g_edenvk_mtx);
-    int should_quit = edenvk_poll_events_locked(ctx);
-    pthread_mutex_unlock(&g_edenvk_mtx);
-    return should_quit;
+    return edenvk_poll_events_unlocked(ctx, NULL, NULL, NULL, NULL, NULL);
 }
 
 int edenvk_get_gamepad_state(
@@ -1096,13 +1161,13 @@ int edenvk_get_gamepad_state(
     if (out_ry) *out_ry = 0;
     if (!ctx) return -1;
 
-    pthread_mutex_lock(&g_edenvk_mtx);
+    pthread_mutex_lock(&g_edenvk_input_mtx);
     if (out_buttons) *out_buttons = ctx->last_buttons;
     if (out_lx) *out_lx = ctx->last_lx;
     if (out_ly) *out_ly = ctx->last_ly;
     if (out_rx) *out_rx = ctx->last_rx;
     if (out_ry) *out_ry = ctx->last_ry;
-    pthread_mutex_unlock(&g_edenvk_mtx);
+    pthread_mutex_unlock(&g_edenvk_input_mtx);
     return 0;
 }
 
@@ -1121,15 +1186,7 @@ int edenvk_poll_events_and_gamepad(
     if (out_ry) *out_ry = 0;
     if (!ctx || !ctx->sdl_lib) return 0;
 
-    pthread_mutex_lock(&g_edenvk_mtx);
-    int should_quit = edenvk_poll_events_locked(ctx);
-    if (out_buttons) *out_buttons = ctx->last_buttons;
-    if (out_lx) *out_lx = ctx->last_lx;
-    if (out_ly) *out_ly = ctx->last_ly;
-    if (out_rx) *out_rx = ctx->last_rx;
-    if (out_ry) *out_ry = ctx->last_ry;
-    pthread_mutex_unlock(&g_edenvk_mtx);
-    return should_quit;
+    return edenvk_poll_events_unlocked(ctx, out_buttons, out_lx, out_ly, out_rx, out_ry);
 }
 
 void edenvk_destroy_device(EdenVkContext *ctx) {
