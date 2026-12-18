@@ -2644,4 +2644,238 @@ int main(void) {
             out = subprocess.check_output([str(bin_file)], text=True).strip()
             self.assertIn("PL_NFP_UNIT_OK", out)
 
+    def test_lm_logger_packet_decode_unit(self):
+        if sys.platform == "win32":
+            zig = _find_windows_zig()
+            if not zig:
+                self.skipTest("zig.exe not available on Windows")
+        else:
+            cc = shutil.which("gcc") or shutil.which("cc")
+            if not cc:
+                self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _DEFAULT_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+int hle_svc_am_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_fs_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_vi_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_media_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+void hle_svc_am_reset(void) {}
+void hle_fs_reset_state(void) {}
+void hle_vi_reset(void) {}
+void hle_nvdrv_reset(void) {}
+
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+static uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; memcpy(&v, p, 8); return v; }
+
+static void encode_x(uint8_t *d, uint64_t addr, uint64_t size, uint32_t counter) {
+    uint32_t d0 = (uint32_t)(counter & 0x3Fu) |
+                  ((uint32_t)((addr >> 36) & 0x7u) << 6) |
+                  ((uint32_t)((addr >> 32) & 0xFu) << 12) |
+                  ((uint32_t)(size & 0xFFFFu) << 16);
+    uint32_t d1 = (uint32_t)(addr & 0xFFFFFFFFu);
+    put_u32(d + 0, d0);
+    put_u32(d + 4, d1);
+}
+
+static void encode_ab(uint8_t *d, uint64_t addr, uint64_t size) {
+    uint32_t d0 = (uint32_t)(size & 0xFFFFFFFFu);
+    uint32_t d1 = (uint32_t)(addr & 0xFFFFFFFFu);
+    uint32_t d2 = (uint32_t)((((addr >> 32) & 0xFu) << 28) |
+                             (((size >> 32) & 0xFu) << 24) |
+                             (((addr >> 36) & 0x3FFFFFu) << 2));
+    put_u32(d + 0, d0);
+    put_u32(d + 4, d1);
+    put_u32(d + 8, d2);
+}
+
+static size_t append_tlv(uint8_t *dst, size_t pos, uint8_t key, const void *data, size_t len) {
+    dst[pos++] = key;
+    size_t v = len;
+    do {
+        uint8_t b = (uint8_t)(v & 0x7Fu);
+        v >>= 7;
+        if (v != 0u) b |= 0x80u;
+        dst[pos++] = b;
+    } while (v != 0u);
+    if (len > 0u) {
+        memcpy(dst + pos, data, len);
+        pos += len;
+    }
+    return pos;
+}
+
+int main(void) {
+    const uint64_t arena_sz = HLE_GUEST_STACK_BASE + 0x200000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+    if (mprotect(arena + HLE_GUEST_STACK_BASE, 0x100000ULL, PROT_READ | PROT_WRITE) != 0) return 2;
+
+    hle_kernel_init(arena, arena_sz);
+
+    uint64_t r[8] = {0};
+    r[0] = HLE_GUEST_STACK_BASE;
+    r[1] = 0x100000ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_PHYSICAL_MEMORY, r) != 0ULL) return 3;
+
+    uint64_t pkt_va = HLE_GUEST_STACK_BASE + 0x10000ULL;
+    uint8_t *pkt = arena + pkt_va;
+    uint8_t tls[256];
+
+    /* 1. sm:GetService("lm") -> HLE_HANDLE_LM -> OpenLogger (cmd=0) -> HLE_HANDLE_LM_LOGGER */
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 10u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 1u);
+    memcpy(tls + 32, "lm\0\0\0\0\0\0", 8);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_SM, tls, sizeof(tls)) != 0) return 4;
+    uint32_t lm_h = get_u32(tls + 12);
+    if (lm_h != HLE_HANDLE_LM || get_u64(tls + 24) != 0ULL) return 5;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(lm_h, tls, sizeof(tls)) != 0) return 6;
+    uint32_t log_h = get_u32(tls + 12);
+    if (log_h != HLE_HANDLE_LM_LOGGER || get_u64(tls + 24) != 0ULL) return 7;
+
+    /* 2. Log via X descriptor (with dummy A={0,0}); includes non-printable byte sanitization */
+    memset(pkt, 0, 512);
+    put_u64(pkt + 0, 1ULL);
+    put_u64(pkt + 8, 0x42ULL);
+    pkt[18] = 2u; /* severity = 2 */
+    size_t pos = 24u;
+    pos = append_tlv(pkt, pos, 6u, "core", 4u);
+    pos = append_tlv(pkt, pos, 4u, "boot.cpp", 8u);
+    pos = append_tlv(pkt, pos, 5u, "main_init", 9u);
+    uint32_t line_no = 42u;
+    pos = append_tlv(pkt, pos, 3u, &line_no, 4u);
+    const char raw_msg[] = "hello\n\x01world";
+    pos = append_tlv(pkt, pos, 2u, raw_msg, sizeof(raw_msg) - 1u);
+    put_u32(pkt + 20, (uint32_t)(pos - 24u));
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 16) | (1u << 20)); /* x=1, a=1 */
+    put_u32(tls + 4, 8u);
+    encode_x(tls + 8, pkt_va, pos, 0u);
+    encode_ab(tls + 16, 0ULL, 0ULL);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u); /* Log */
+    if (hle_ipc_handle_cmif(log_h, tls, sizeof(tls)) != 0 ||
+        get_u32(tls + 16) != 0x4F434653u || get_u64(tls + 24) != 0ULL) return 8;
+
+    /* 3. Log via A descriptor fallback (dummy X={0,0}) */
+    memset(pkt, 0, 512);
+    put_u64(pkt + 0, 1ULL);
+    put_u64(pkt + 8, 7ULL);
+    pkt[18] = 1u;
+    pos = 24u;
+    pos = append_tlv(pkt, pos, 4u, "sys.c", 5u);
+    line_no = 99u;
+    pos = append_tlv(pkt, pos, 3u, &line_no, 4u);
+    pos = append_tlv(pkt, pos, 2u, "fallback_a", 10u);
+    put_u32(pkt + 20, (uint32_t)(pos - 24u));
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 16) | (1u << 20));
+    put_u32(tls + 4, 8u);
+    encode_x(tls + 8, 0ULL, 0ULL, 0u);
+    encode_ab(tls + 16, pkt_va, pos);
+    put_u32(tls + 32, 0x49434653u); put_u32(tls + 40, 0u);
+    if (hle_ipc_handle_cmif(log_h, tls, sizeof(tls)) != 0 ||
+        get_u32(tls + 16) != 0x4F434653u || get_u64(tls + 24) != 0ULL) return 9;
+
+    /* 4. Short header-only (24B), truncated/oversized TLV, missing buffer, and SetDestination (cmd=1) */
+    memset(pkt, 0, 64);
+    put_u64(pkt + 8, 8ULL);
+    pkt[18] = 3u;
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 16));
+    put_u32(tls + 4, 8u);
+    encode_x(tls + 8, pkt_va, 24u, 0u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(log_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 10;
+
+    pkt[24] = 2u; pkt[25] = 0xFFu; pkt[26] = 0xFFu; pkt[27] = 0xFFu; pkt[28] = 0x7Fu;
+    put_u32(pkt + 20, 8u);
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 16));
+    put_u32(tls + 4, 8u);
+    encode_x(tls + 8, pkt_va, 32u, 0u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(log_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 11;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 8u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 0u);
+    if (hle_ipc_handle_cmif(log_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 12;
+
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u); put_u32(tls + 4, 9u);
+    put_u32(tls + 16, 0x49434653u); put_u32(tls + 24, 1u); /* SetDestination */
+    if (hle_ipc_handle_cmif(log_h, tls, sizeof(tls)) != 0 || get_u64(tls + 24) != 0ULL) return 13;
+
+    munmap(arena, (size_t)arena_sz);
+    printf("LM_LOGGER_UNIT_OK\n");
+    return 0;
+}
+"""
+        sys_srcs = [
+            str(RUNNER_DIR / "src" / "hle_kernel.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_mem.c"),
+            str(RUNNER_DIR / "src" / "hle" / "hle_svc_sys.c"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_lm_logger.c"
+            c_file.write_text(harness, encoding="utf-8")
+            if sys.platform == "win32":
+                exe_file = tdp / "test_lm_logger.exe"
+                cmd = [
+                    str(zig), "cc", "-target", "x86_64-windows-gnu",
+                    "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *sys_srcs,
+                    "-lws2_32", "-o", str(exe_file),
+                ]
+                subprocess.check_call(cmd)
+                res = subprocess.run([str(exe_file)], capture_output=True, text=True, check=True)
+            else:
+                bin_file = tdp / "test_lm_logger"
+                cmd = [
+                    cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *sys_srcs,
+                    "-ldl", "-lm", "-o", str(bin_file),
+                ]
+                subprocess.check_call(cmd)
+                res = subprocess.run([str(bin_file)], capture_output=True, text=True, check=True)
+            self.assertIn("LM_LOGGER_UNIT_OK", res.stdout)
+            self.assertIn("[LM] sev=2 tid=0x42 mod=core boot.cpp:42 main_init(): hello  world", res.stderr)
+            self.assertIn("[LM] sev=1 tid=0x7 sys.c:99: fallback_a", res.stderr)
+            self.assertNotIn("\x01", res.stderr)
+
 

@@ -101,7 +101,7 @@ typedef struct {
 } HleTransferMemSlot;
 static HleTransferMemSlot g_tmems[HLE_MAX_TMEMS];
 
-#define HLE_MAX_MAPPED_ALIASES 64
+#define HLE_MAX_MAPPED_ALIASES 128
 typedef struct {
     int active;
     int mapped;
@@ -1517,7 +1517,7 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
         case HLE_SVC_MAP_MEMORY: {
             /* svcMapMemory(dst=x0, src=x1, size=x2): both ranges live in the
                same arena, so this is a host memmove when mapped.  For the stack
-               alias region [0x70200000, 0x71000000), reserve the slot first, copy
+               alias region [0x70200000, 0x80000000), reserve the slot first, copy
                bytes before publishing mapped=1 so readers never observe half-copied
                alias memory, and reject overlaps cleanly. */
             uint64_t dst = x[0];
@@ -1629,8 +1629,8 @@ uint64_t hle_svc_dispatch(uint32_t svc_id, uint64_t *x) {
             /* svcQueryMemory(info*=x0, addr=x2): write the 40-byte MemoryInfo
                (base,size,state,attr,perm,type) through x0; PageInfo comes
                back in register x1 (real kernel ABI — x1 is NOT a pointer).
-               The stack region [0x70000000, 0x71000000) reports main stack (2 MiB)
-               as mapped and [0x70200000, 0x71000000) as Free except active aliases;
+               The stack region [0x70000000, 0x80000000) reports main stack (2 MiB)
+               as mapped and [0x70200000, 0x80000000) as Free except active aliases;
                the heap region [0x1000000000, +4 GiB) reports committed vs Free. */
             uint64_t addr = x[2] & ~0xFFFULL;
             uint64_t size = 0x1000;

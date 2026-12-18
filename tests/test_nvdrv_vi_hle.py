@@ -913,6 +913,53 @@ int main(void) {
     if (hle_nvdrv_resolve_gpu_va(dyn_va + 0x2100ULL, &resolved_cpu, &avail) != 0) return 32;
     if (resolved_cpu != buf_va + 0x8100ULL || avail != 0x3F00ULL) return 33;
 
+    /* 7. 64 KiB big-page MAP_BUFFER_EX on a 4 KiB-sized nvmap (0x2000 -> aligned 0x10000) */
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, 0x2000u);
+    if (nv_ioctl1(nvmap_fd, (3u << 30) | (8u << 16) | (0x01u << 8) | 0x01u, in_va, 8u, out_va, 8u) != 0u) return 34;
+    uint32_t small_h = get_u32(out_p + 4);
+    if (small_h == 0u) return 35;
+
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, small_h);
+    put_u32(in_p + 12, 0x1000u);
+    put_u64(in_p + 24, buf_va + 0x10000ULL);
+    if (nv_ioctl1(nvmap_fd, (3u << 30) | (32u << 16) | (0x01u << 8) | 0x04u, in_va, 32u, out_va, 32u) != 0u) return 36;
+
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      0u, small_h, 0x10000u, 0ULL, 0x10000ULL, 0ULL) != 0u) return 37;
+    uint64_t big64_va = get_u64(out_p + 32);
+    if (big64_va == 0ULL || (big64_va & 0xFFFFULL) != 0ULL) return 38;
+    if (hle_nvdrv_resolve_gpu_va(big64_va + 0x100ULL, &resolved_cpu, &avail) != 0) return 39;
+    if (resolved_cpu != buf_va + 0x10100ULL || avail != 0xFF00ULL) return 40;
+
+    /* Genuinely oversized big-page map_sz (0x20000 > align_up(0x2000, 0x10000)) fails with HLE_NV_EVAL (11) */
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      0u, small_h, 0x10000u, 0ULL, 0x20000ULL, 0ULL) != 11u ||
+        get_u64(out_p + 32) != 0ULL) return 41;
+
+    /* Zero remaining bytes (buffer_offset == m->size) with non-zero map_sz still fails */
+    if (map_buffer_ex(as_fd, in_p, in_va, out_p, out_va,
+                      0u, small_h, 0x10000u, 0x2000ULL, 0x10000ULL, 0ULL) != 11u ||
+        get_u64(out_p + 32) != 0ULL) return 42;
+
+    /* 8. REMAP with 64 KiB page (flags=0x2000) on 0x2000 nvmap: 1 page succeeds, 2 pages fails */
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, 0x2000u); /* flags=0x2000 -> pg=0x10000 */
+    put_u32(in_p + 4, small_h);
+    put_u32(in_p + 8, 0u);
+    put_u32(in_p + 12, (uint32_t)(big64_va / 0x10000ULL));
+    put_u32(in_p + 16, 1u);
+    if (nv_ioctl1(as_fd, (3u << 30) | (20u << 16) | (0x41u << 8) | 0x14u, in_va, 20u, out_va, 20u) != 0u) return 43;
+
+    memset(in_p, 0, 64); memset(out_p, 0, 64);
+    put_u32(in_p + 0, 0x2000u);
+    put_u32(in_p + 4, small_h);
+    put_u32(in_p + 8, 0u);
+    put_u32(in_p + 12, (uint32_t)(big64_va / 0x10000ULL));
+    put_u32(in_p + 16, 2u);
+    if (nv_ioctl1(as_fd, (3u << 30) | (20u << 16) | (0x41u << 8) | 0x14u, in_va, 20u, out_va, 20u) != 11u) return 44;
+
     munmap(arena, (size_t)arena_sz);
     printf("NVDRV_MAP_BUFFER_EX_0X100_OK\n");
     return 0;
