@@ -379,6 +379,137 @@ int main(void) {
                 out = subprocess.check_output([str(bin_file)], text=True).strip()
             self.assertIn("HID_VIB_CMIF_OK", out)
 
+    def test_live_lra_hidraw_and_sdl_fallback(self):
+        zig = _find_windows_zig()
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if sys.platform == "win32" and not zig:
+            self.skipTest("zig.exe not available")
+        if sys.platform != "win32" and not cc:
+            self.skipTest("No C compiler available")
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            sysfs_sd = tdp / "sysfs_sd"
+            dev_sd = tdp / "dev_sd"
+            (sysfs_sd / "hidraw0" / "device").mkdir(parents=True)
+            (sysfs_sd / "hidraw2" / "device").mkdir(parents=True)
+            dev_sd.mkdir()
+            (sysfs_sd / "hidraw0" / "device" / "uevent").write_text(
+                "HID_ID=0003:000028DE:00001205\nHID_PHYS=usb-0000:04:00.4-3/input0\n",
+                encoding="utf-8",
+            )
+            (sysfs_sd / "hidraw2" / "device" / "uevent").write_text(
+                "HID_ID=0003:000028DE:00001205\nHID_PHYS=usb-0000:04:00.4-3/input2\n",
+                encoding="utf-8",
+            )
+            (dev_sd / "hidraw0").write_bytes(b"")
+            (dev_sd / "hidraw2").write_bytes(b"")
+
+            sysfs_ds = tdp / "sysfs_ds"
+            dev_ds = tdp / "dev_ds"
+            (sysfs_ds / "hidraw1" / "device").mkdir(parents=True)
+            dev_ds.mkdir()
+            (sysfs_ds / "hidraw1" / "device" / "uevent").write_text(
+                "HID_ID=0003:0000054C:00000CE6\n",
+                encoding="utf-8",
+            )
+            (dev_ds / "hidraw1").write_bytes(b"")
+
+            empty_dir = tdp / "empty_sysfs"
+            empty_dir.mkdir()
+
+            c_src = f"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "lra_haptics.h"
+
+static int g_rumble_calls = 0;
+static uint16_t g_last_low = 0, g_last_high = 0;
+static uint32_t g_last_dur = 0;
+
+bool edenvk_rumble_active_gamepad(uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms) {{
+    g_rumble_calls++;
+    g_last_low = low_freq;
+    g_last_high = high_freq;
+    g_last_dur = duration_ms;
+    return true;
+}}
+
+int main(void) {{
+    NnHidVibrationValue left = {{ 0.8f, 160.0f, 0.2f, 240.0f }};
+    NnHidVibrationValue right = {{ 0.4f, 140.0f, 0.1f, 200.0f }};
+    NnHidVibrationValue zero = {{ 0.0f, 0.0f, 0.0f, 0.0f }};
+    uint8_t report[64];
+
+    /* 1. No-hardware / empty sysfs fallback -> SDL rumble hook */
+    lra_set_test_roots("{empty_dir.as_posix()}", "{dev_sd.as_posix()}");
+    (void)lra_submit_live_vibration(&left, &right, report);
+    if (report[0] != 0x8Fu || report[1] != 0x07u) return 10;
+
+#ifdef __linux__
+    /* 2. Steam Deck 28DE:1205 prefers input2 (hidraw2) over input0 (hidraw0) and sends 0x8F */
+    lra_set_test_roots("{sysfs_sd.as_posix()}", "{dev_sd.as_posix()}");
+    if (!lra_submit_live_vibration(&left, &right, report)) return 20;
+    if (report[0] != 0x8Fu || report[1] != 0x07u || report[2] != 0x00u) return 21;
+    /* Stop transition always dispatches immediately */
+    if (!lra_submit_live_vibration(&zero, &zero, report)) return 22;
+    lra_hidraw_close();
+
+    /* 3. DualSense 054C:0CE6 sends 48B 0x02 USB report */
+    lra_set_test_roots("{sysfs_ds.as_posix()}", "{dev_ds.as_posix()}");
+    if (!lra_submit_live_vibration(&left, &right, report)) return 30;
+    if (report[0] != 0x02u || report[1] != 0x03u || report[3] == 0u || report[4] == 0u) return 31;
+    lra_hidraw_close();
+#else
+    /* Windows path uses SDL rumble fallback cleanly */
+    if (g_rumble_calls < 1 || g_last_low == 0 || g_last_dur == 0) return 40;
+    if (!lra_submit_live_vibration(&zero, &zero, report)) return 41;
+    if (g_last_low != 0 || g_last_dur != 0) return 42;
+#endif
+
+    lra_set_test_roots(NULL, NULL);
+    printf("LIVE_LRA_HAPTICS_OK\\n");
+    return 0;
+}}
+"""
+            c_file = tdp / "test_live_lra.c"
+            c_file.write_text(c_src, encoding="utf-8")
+            if sys.platform == "win32":
+                exe_file = tdp / "test_live_lra.exe"
+                subprocess.check_call([
+                    str(zig), "cc", "-target", "x86_64-windows-gnu",
+                    "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    str(c_file),
+                    str(RUNNER_DIR / "deck_hw" / "lra_haptics.c"),
+                    "-o", str(exe_file),
+                ])
+                out = subprocess.check_output([str(exe_file)], text=True).strip()
+                self.assertIn("LIVE_LRA_HAPTICS_OK", out)
+            else:
+                bin_file = tdp / "test_live_lra"
+                subprocess.check_call([
+                    cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    str(c_file),
+                    str(RUNNER_DIR / "deck_hw" / "lra_haptics.c"),
+                    "-o", str(bin_file),
+                ])
+                out = subprocess.check_output([str(bin_file)], text=True).strip()
+                self.assertIn("LIVE_LRA_HAPTICS_OK", out)
+                # Verify hidraw2 (input2) received 0x8F + zero stop (128 bytes), hidraw0 stayed empty
+                self.assertEqual((dev_sd / "hidraw0").read_bytes(), b"")
+                sd_bytes = (dev_sd / "hidraw2").read_bytes()
+                self.assertEqual(len(sd_bytes), 128)
+                self.assertEqual(sd_bytes[0], 0x8F)
+                self.assertEqual(sd_bytes[64], 0x8F)
+                self.assertEqual(sd_bytes[64 + 3], 0)
+                ds_bytes = (dev_ds / "hidraw1").read_bytes()
+                self.assertEqual(len(ds_bytes), 48)
+                self.assertEqual(ds_bytes[0], 0x02)
+                self.assertEqual(ds_bytes[1], 0x03)
+
     @unittest.skipIf(sys.platform == "win32", "Linux/Steam Deck C compile test only")
     def test_hid_audout_audren_hwopus_standalone_and_full_audio_unit(self):
         cc = shutil.which("gcc") or shutil.which("cc")
