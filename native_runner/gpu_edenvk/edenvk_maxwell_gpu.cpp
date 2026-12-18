@@ -3121,9 +3121,13 @@ CachedRenderTarget *FindCachedRtAttachmentByGpuVa(
         }
     }
 
+    if (!fast_rt) {
+        return nullptr;
+    }
+
     const bool need_dim_scan =
         expected_w > 0u && expected_h > 0u &&
-        (!fast_rt || !fast_rt->initialized ||
+        (!fast_rt->initialized ||
          (gpu->has_active_rt && fast_rt->key == gpu->active_rt_key) ||
          fast_rt->key.width != expected_w || fast_rt->key.height != expected_h);
     if (need_dim_scan) {
@@ -3346,9 +3350,13 @@ CachedColorTarget *FindCachedColorTarget(
         }
     }
 
+    if (!fast_ct) {
+        return nullptr;
+    }
+
     const bool need_dim_scan =
         expected_w > 0u && expected_h > 0u &&
-        (!fast_ct || !fast_ct->initialized || IsColorTargetActiveInRt(gpu, fast_ct->key) ||
+        (!fast_ct->initialized || IsColorTargetActiveInRt(gpu, fast_ct->key) ||
          fast_ct->key.width != expected_w || fast_ct->key.height != expected_h);
     if (need_dim_scan) {
         const uint64_t target_cpu_va = get_cpu_va();
@@ -3374,32 +3382,6 @@ CachedColorTarget *FindCachedColorTarget(
         if (best_ct) {
             return best_ct;
         }
-    }
-
-    if (!fast_ct) {
-        const uint64_t target_cpu_va = get_cpu_va();
-        CachedColorTarget *best_ct = nullptr;
-        for (auto &[cand_key, cand] : gpu->color_cache) {
-            if (cand.image == VK_NULL_HANDLE) {
-                continue;
-            }
-            bool match = (cand_key.addr == gpu_va);
-            if (!match && target_cpu_va != 0ULL) {
-                uint64_t cand_cpu_va = 0ULL;
-                if (ResolveGpuVa(gpu, cand_key.addr, 1ULL, cand_cpu_va) &&
-                    cand_cpu_va == target_cpu_va) {
-                    match = true;
-                }
-            }
-            if (match) {
-                if (!best_ct ||
-                    (cand.initialized && !best_ct->initialized) ||
-                    (cand.initialized == best_ct->initialized && cand.last_use_seq > best_ct->last_use_seq)) {
-                    best_ct = &cand;
-                }
-            }
-        }
-        return best_ct;
     }
 
     return fast_ct;
