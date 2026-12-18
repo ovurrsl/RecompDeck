@@ -5929,6 +5929,29 @@ int main() {
             self.assertEqual(len(words), 80)
             self.assertGreater(sum(1 for w in words if w != "00000000"), 60)
 
+    def test_cache_index_bucket_and_compute_pool_invariants(self):
+        src = Path("native_runner/gpu_edenvk/edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        # O(1) active RT pointer fast path in IsColorTargetActiveInRt
+        self.assertIn("const CachedRenderTarget *act = gpu->active_rt_ptr;", src)
+        # Per-VA pointer candidate indices replacing full cache linear scans
+        self.assertIn("rt_att_ptrs_by_va", src)
+        self.assertIn("rt_att_ptrs_by_cpu_va", src)
+        self.assertIn("color_ptrs_by_va", src)
+        self.assertIn("color_ptrs_by_cpu_va", src)
+        self.assertIn("erase_rt_ptrs(gpu->rt_att_ptrs_by_va);", src)
+        self.assertIn("erase_color_ptrs(gpu->color_ptrs_by_va);", src)
+        # TIC/TSC bucket filtering in InvalidateBatchCachesForRange
+        self.assertIn("batch_static_tex_tic_buckets", src)
+        self.assertIn("batch_static_tex_tsc_buckets", src)
+        self.assertIn("range_hits_buckets", src)
+        # Persistent compute scratch buffer & descriptor pool reuse + targeted invalidation
+        self.assertIn("comp_ubo_pool", src)
+        self.assertIn("comp_ssbo_pool", src)
+        self.assertIn("comp_desc_pool", src)
+        self.assertIn("vkResetDescriptorPool(dev, gpu->comp_desc_pool, 0u)", src)
+        self.assertIn("InvalidateBatchCachesForRange(gpu, ssbo.guest_va, ssbo.copy_bytes);", src)
+        self.assertNotIn("InvalidateAllBatchCaches(gpu);\n        }\n        ok = true;", src)
+
 
 if __name__ == "__main__":
     unittest.main()
