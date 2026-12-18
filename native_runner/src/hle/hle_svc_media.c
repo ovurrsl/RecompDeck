@@ -1765,7 +1765,14 @@ static MediaOpusSlot g_opus_slots[MEDIA_HWOPUS_MAX_SLOTS];
 static void hwopus_ensure_lib_locked(void) {
     if (g_opus_lib.probed) return;
     g_opus_lib.probed = 1;
+#ifdef _WIN32
+    void *so = dlopen("opus.dll", RTLD_LAZY | RTLD_LOCAL);
+    if (!so) {
+        so = dlopen("libopus-0.dll", RTLD_LAZY | RTLD_LOCAL);
+    }
+#else
     void *so = dlopen("libopus.so.0", RTLD_LAZY | RTLD_LOCAL);
+#endif
     if (!so) return;
     void *s_create = dlsym(so, "opus_decoder_create");
     void *s_decode = dlsym(so, "opus_decode");

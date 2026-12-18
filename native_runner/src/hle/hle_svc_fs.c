@@ -14,6 +14,53 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
+#ifdef _WIN32
+static ssize_t fs_win32_pread(int fd, void *dst, size_t len, uint64_t offset) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    DWORD to_read = (len > 0x10000000u) ? 0x10000000u : (DWORD)len;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)(offset & 0xFFFFFFFFULL);
+    ov.OffsetHigh = (DWORD)(offset >> 32);
+    DWORD got = 0;
+    if (!ReadFile(h, dst, to_read, &got, &ov)) {
+        if (GetLastError() == ERROR_HANDLE_EOF) {
+            return 0;
+        }
+        errno = EIO;
+        return -1;
+    }
+    return (ssize_t)got;
+}
+
+static ssize_t fs_win32_pwrite(int fd, const void *src, size_t len, uint64_t offset) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    DWORD to_write = (len > 0x10000000u) ? 0x10000000u : (DWORD)len;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)(offset & 0xFFFFFFFFULL);
+    ov.OffsetHigh = (DWORD)(offset >> 32);
+    DWORD put = 0;
+    if (!WriteFile(h, src, to_write, &put, &ov)) {
+        errno = EIO;
+        return -1;
+    }
+    return (ssize_t)put;
+}
+#endif
+
 /* Forward declarations for symbols introduced alongside kernel-author's integration. */
 void hle_fs_set_save_root(const char *save_dir);
 int hle_fs_close_handle(uint32_t handle);
@@ -62,12 +109,22 @@ static int fs_mkdir_p(const char *dir_path) {
     memcpy(buf, dir_path, len + 1u);
 
     for (size_t i = 1; i < len; i++) {
-        if (buf[i] == '/') {
+        if (buf[i] == '/'
+#ifdef _WIN32
+            || buf[i] == '\\'
+#endif
+        ) {
+#ifdef _WIN32
+            if (i == 2 && buf[1] == ':') {
+                continue;
+            }
+#endif
+            char saved = buf[i];
             buf[i] = '\0';
             if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
                 return -1;
             }
-            buf[i] = '/';
+            buf[i] = saved;
         }
     }
     if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
@@ -153,7 +210,11 @@ static int fs_remove_children_recursive(const char *dir_path) {
             continue;
         }
         struct stat st;
+#ifdef _WIN32
+        if (stat(child, &st) != 0) {
+#else
         if (lstat(child, &st) != 0) {
+#endif
             rc = -1;
             continue;
         }
@@ -185,7 +246,12 @@ static void fs_resolve_save_root(char *out, size_t cap) {
         snprintf(out, cap, "%s", env);
         return;
     }
+#ifdef _WIN32
+    const char *tmp = getenv("TEMP");
+    snprintf(out, cap, "%s/recompdeck_save", (tmp && tmp[0] != '\0') ? tmp : ".");
+#else
     snprintf(out, cap, "/tmp/recompdeck_save");
+#endif
 }
 
 /* =========================================================================
@@ -473,14 +539,22 @@ static int romfs_build_from_dir(const char *root_path, RomfsImage *img) {
         }
         DIR *dp = opendir(dir_path);
         if (!dp) continue;
+#ifndef _WIN32
         int dfd = dirfd(dp);
+#endif
 
         size_t ents_cnt = 0u;
         struct dirent *de;
         while ((de = readdir(dp)) != NULL) {
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
             struct stat st;
+#ifdef _WIN32
+            char ent_path[2304];
+            int epn = snprintf(ent_path, sizeof(ent_path), "%s/%s", dir_path, de->d_name);
+            if (epn <= 0 || (size_t)epn >= sizeof(ent_path) || stat(ent_path, &st) != 0) continue;
+#else
             if (fstatat(dfd, de->d_name, &st, 0) != 0) continue;
+#endif
             int is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
             if (!is_dir && !S_ISREG(st.st_mode)) continue;
 
@@ -695,7 +769,7 @@ static int romfs_ensure_loaded(void) {
 
     int rc = -1;
     if (S_ISREG(st.st_mode)) {
-        int fd = open(root_copy, O_RDONLY | O_CLOEXEC);
+        int fd = open(root_copy, O_RDONLY | O_CLOEXEC | O_BINARY);
         if (fd >= 0) {
             g_romfs_img.mode = ROMFS_BACKING_BIN;
             g_romfs_img.bin_fd = fd;
@@ -771,7 +845,7 @@ static int romfs_lru_acquire_fd(RomfsImage *img, uint32_t span_idx, int *out_tra
 
     char path[2048];
     if (romfs_build_span_host_path(img, span_idx, path, sizeof(path)) != 0) return -1;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
     if (fd < 0) return -1;
 
     pthread_mutex_lock(&g_romfs_io_mtx);
@@ -835,7 +909,11 @@ static void romfs_lru_release_fd(RomfsImage *img, int fd, int is_transient) {
 static int pread_exact(int fd, uint8_t *dst, size_t len, uint64_t offset) {
     size_t done = 0u;
     while (done < len) {
+#ifdef _WIN32
+        ssize_t r = fs_win32_pread(fd, dst + done, len - done, offset + done);
+#else
         ssize_t r = pread(fd, dst + done, len - done, (off_t)(offset + done));
+#endif
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return -1;
         done += (size_t)r;
@@ -1095,11 +1173,15 @@ int64_t hle_fs_read_file(const char *rel_path, void *dst, uint64_t offset, size_
     if (!dst || size == 0u) return -1;
     char full_path[1024];
     if (hle_fs_build_path(rel_path, full_path, sizeof(full_path)) != 0) return -1;
-    int fd = open(full_path, O_RDONLY | O_CLOEXEC);
+    int fd = open(full_path, O_RDONLY | O_CLOEXEC | O_BINARY);
     if (fd < 0) return -1;
     size_t got = 0u;
     while (got < size) {
+#ifdef _WIN32
+        ssize_t r = fs_win32_pread(fd, (uint8_t *)dst + got, size - got, offset + got);
+#else
         ssize_t r = pread(fd, (uint8_t *)dst + got, size - got, (off_t)(offset + got));
+#endif
         if (r < 0 && errno == EINTR) continue;
         if (r < 0) {
             close(fd);
@@ -1293,7 +1375,7 @@ static void fs_dispatch_filesystem(HleCmifCtx *ctx, const char *fs_root, int rea
             memcpy(&fsz, ctx->tls_buf + ctx->off + 24u, 8);
             if (fsz < 0) { *ctx->out_result = FS_RESULT_INVALID_SIZE; return; }
 
-            int fd = open(full_src, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            int fd = open(full_src, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_BINARY, 0644);
             if (fd < 0) {
                 *ctx->out_result = fs_errno_to_result(errno);
                 return;
@@ -1393,6 +1475,16 @@ static void fs_dispatch_filesystem(HleCmifCtx *ctx, const char *fs_root, int rea
                 return;
             }
             struct stat st;
+#ifdef _WIN32
+            if (stat(full_src, &st) != 0) {
+                *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
+                return;
+            }
+            if (stat(full_dst, &st) == 0) {
+                *ctx->out_result = FS_RESULT_PATH_ALREADY_EXISTS;
+                return;
+            }
+#else
             if (lstat(full_src, &st) != 0) {
                 *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
                 return;
@@ -1401,6 +1493,7 @@ static void fs_dispatch_filesystem(HleCmifCtx *ctx, const char *fs_root, int rea
                 *ctx->out_result = FS_RESULT_PATH_ALREADY_EXISTS;
                 return;
             }
+#endif
             if (rename(full_src, full_dst) != 0) {
                 *ctx->out_result = fs_errno_to_result(errno);
                 return;
@@ -1445,7 +1538,7 @@ static void fs_dispatch_filesystem(HleCmifCtx *ctx, const char *fs_root, int rea
                 return;
             }
             int oflags = ((mode & 3u) == 3u) ? O_RDWR : ((mode & 2u) ? O_WRONLY : O_RDONLY);
-            int fd = open(full_src, oflags | O_CLOEXEC);
+            int fd = open(full_src, oflags | O_CLOEXEC | O_BINARY);
             if (fd < 0) {
                 *ctx->out_result = fs_errno_to_result(errno);
                 return;
@@ -1484,14 +1577,22 @@ static void fs_dispatch_filesystem(HleCmifCtx *ctx, const char *fs_root, int rea
                 *ctx->out_result = FS_RESULT_PATH_NOT_FOUND;
                 return;
             }
+#ifndef _WIN32
             int dfd = dirfd(dp);
+#endif
             FsDirEntryRecord *recs = NULL;
             size_t cnt = 0u, cap = 0u;
             struct dirent *de;
             while ((de = readdir(dp)) != NULL) {
                 if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
                 struct stat st;
+#ifdef _WIN32
+                char ent_path[FS_MAX_PATH + 300];
+                int epn = snprintf(ent_path, sizeof(ent_path), "%s/%s", full_src, de->d_name);
+                if (epn <= 0 || (size_t)epn >= sizeof(ent_path) || stat(ent_path, &st) != 0) continue;
+#else
                 if (fstatat(dfd, de->d_name, &st, 0) != 0) continue;
+#endif
                 int is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
                 if (is_dir && !(mode & 1u)) continue;
                 if (!is_dir && !S_ISREG(st.st_mode)) continue;
@@ -1534,11 +1635,13 @@ static void fs_dispatch_filesystem(HleCmifCtx *ctx, const char *fs_root, int rea
         case 10u: {
             /* Commit */
             if (read_only) { *ctx->out_result = FS_RESULT_TARGET_LOCKED; return; }
+#ifndef _WIN32
             int dfd = open(fs_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (dfd >= 0) {
                 fsync(dfd);
                 close(dfd);
             }
+#endif
             *ctx->out_result = FS_RESULT_OK;
             return;
         }
@@ -1662,7 +1765,11 @@ static void fs_dispatch_file(HleCmifCtx *ctx, int fd, uint32_t open_mode) {
 
             size_t total_read = 0u;
             while (total_read < (size_t)max_len) {
+#ifdef _WIN32
+                ssize_t r = fs_win32_pread(fd, gb + ob->addr + total_read, (size_t)max_len - total_read, (uint64_t)offset + total_read);
+#else
                 ssize_t r = pread(fd, gb + ob->addr + total_read, (size_t)max_len - total_read, (off_t)((uint64_t)offset + total_read));
+#endif
                 if (r < 0 && errno == EINTR) continue;
                 if (r < 0) {
                     *ctx->out_result = fs_errno_to_result(errno);
@@ -1711,7 +1818,11 @@ static void fs_dispatch_file(HleCmifCtx *ctx, int fd, uint32_t open_mode) {
 
             size_t total_written = 0u;
             while (total_written < (size_t)write_len) {
+#ifdef _WIN32
+                ssize_t w = fs_win32_pwrite(fd, gb + ib->addr + total_written, (size_t)write_len - total_written, (uint64_t)offset + total_written);
+#else
                 ssize_t w = pwrite(fd, gb + ib->addr + total_written, (size_t)write_len - total_written, (off_t)((uint64_t)offset + total_written));
+#endif
                 if (w < 0 && errno == EINTR) continue;
                 if (w <= 0) {
                     *ctx->out_result = fs_errno_to_result(errno);
@@ -1841,6 +1952,7 @@ static void fs_dispatch_commit_mgr(HleCmifCtx *ctx) {
     }
     if (ctx->cmd_id == 1u) {
         /* Commit */
+#ifndef _WIN32
         char save_root[512];
         fs_resolve_save_root(save_root, sizeof(save_root));
         int dfd = open(save_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1848,6 +1960,7 @@ static void fs_dispatch_commit_mgr(HleCmifCtx *ctx) {
             fsync(dfd);
             close(dfd);
         }
+#endif
         *ctx->out_result = FS_RESULT_OK;
         return;
     }

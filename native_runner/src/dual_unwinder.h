@@ -40,6 +40,7 @@ const RecompArm64Context *dual_unwinder_get_arm_context(void);
 void dual_unwinder_snapshot_regs(const uint64_t *x0_x30, uint64_t sp, uint64_t pc);
 
 void dual_unwinder_install_handlers(void);
+void dual_unwinder_set_guest_arena(const void *guest_base, uint64_t arena_size);
 
 #ifdef __cplusplus
 }

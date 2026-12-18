@@ -16,12 +16,17 @@ int nvdec_vaapi_init(NvdecVaapiContext *ctx, NvdecCodec codec, const char *rende
 
     const char *node = render_node_override ? render_node_override : "/dev/dri/renderD128";
     snprintf(ctx->render_node, sizeof(ctx->render_node), "%s", node);
+#ifdef _WIN32
+    snprintf(ctx->va_driver_name, sizeof(ctx->va_driver_name), "win32");
+    ctx->hw_accel_available = false;
+#else
     snprintf(ctx->va_driver_name, sizeof(ctx->va_driver_name), "radeonsi");
 
     /* Ensure LIBVA targets Steam Deck AMD RDNA2 radeonsi_drv_video.so */
     setenv("LIBVA_DRIVER_NAME", "radeonsi", 0);
 
     ctx->hw_accel_available = (access(ctx->render_node, R_OK) == 0);
+#endif
     ctx->initialized = true;
     return 0;
 }

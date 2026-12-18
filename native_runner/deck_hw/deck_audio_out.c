@@ -77,6 +77,7 @@ static void audio_data_callback(ma_device *dev, void *pOutput, const void *pInpu
     }
 }
 
+#ifndef _WIN32
 static void probe_runtime_dir_for_pulse(void) {
     if (getenv("XDG_RUNTIME_DIR") != NULL) {
         return;
@@ -173,6 +174,10 @@ static bool pulse_server_responsive(void) {
     dlclose(lib);
     return ok;
 }
+#else
+static void probe_runtime_dir_for_pulse(void) {}
+static bool pulse_server_responsive(void) { return true; }
+#endif
 
 static bool init_device_locked(uint32_t lat_ms) {
     ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
@@ -220,11 +225,19 @@ static bool ensure_audio_init_locked(void) {
 
     probe_runtime_dir_for_pulse();
 
+#ifdef _WIN32
+    const ma_backend backends_full[] = {
+        ma_backend_wasapi,
+        ma_backend_winmm,
+        ma_backend_null,
+    };
+#else
     const ma_backend backends_full[] = {
         ma_backend_pulseaudio,
         ma_backend_alsa,
         ma_backend_null,
     };
+#endif
     const ma_backend backends_fallback[] = {
         ma_backend_null,
     };
