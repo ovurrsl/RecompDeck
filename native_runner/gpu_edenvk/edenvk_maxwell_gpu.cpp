@@ -935,7 +935,8 @@ void PrintGpuTraceSummary(const EdenVkMaxwellGpu *gpu, const char *reason) {
 }
 
 bool IsTracked3dTraceFrame(const EdenVkMaxwellGpu *gpu, uint64_t frame_num) noexcept {
-    if (frame_num == 1680ULL || frame_num == 1920ULL || frame_num == 2100ULL) {
+    if (frame_num == 1680ULL || frame_num == 1920ULL ||
+        frame_num == 2000ULL || frame_num == 2100ULL) {
         return true;
     }
     if (!gpu || gpu->trace.first_3d_present == 0ULL) {
@@ -943,7 +944,8 @@ bool IsTracked3dTraceFrame(const EdenVkMaxwellGpu *gpu, uint64_t frame_num) noex
     }
     const uint64_t f0 = gpu->trace.first_3d_present;
     return frame_num == f0 + 2ULL || frame_num == f0 + 15ULL ||
-           frame_num == f0 + 60ULL || frame_num == f0 + 120ULL;
+           frame_num == f0 + 60ULL || frame_num == f0 + 120ULL ||
+           frame_num == f0 + 180ULL;
 }
 
 bool IsCreamTraceCollectFrame(const EdenVkMaxwellGpu *gpu) noexcept {
@@ -8864,6 +8866,18 @@ extern "C" int edenvk_maxwell_gpu_submit_gpfifo(
         if (GpuTraceEnabled()) {
             if (!copy_ok) {
                 gpu->trace.gpfifo_copy_fail++;
+                if (gpu->trace.gpfifo_copy_fail <= 12ULL) {
+                    std::fprintf(
+                        stderr,
+                        "[GPU_TRACE] gpfifo_fail#%u pres=%llu hdr=0x%016llx gpu_va=0x%llx words=%u\n",
+                        static_cast<unsigned>(gpu->trace.gpfifo_copy_fail),
+                        static_cast<unsigned long long>(gpu->trace.present_calls),
+                        static_cast<unsigned long long>(hdr),
+                        static_cast<unsigned long long>(gpu_va),
+                        word_count
+                    );
+                    std::fflush(stderr);
+                }
             } else {
                 gpu->trace.pb_words_total += word_count;
             }

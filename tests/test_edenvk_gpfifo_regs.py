@@ -114,6 +114,7 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "frame_ns_ubo",
             "frame_ns_tex",
             "frame_ns_sub",
+            "gpfifo_fail#",
         ):
             self.assertIn(req_sym, mgpu_cpp)
 
@@ -2874,6 +2875,7 @@ int main() {
     EdenVkMaxwellGpu gpu{};
     if (!IsTracked3dTraceFrame(&gpu, 1680ULL) ||
         !IsTracked3dTraceFrame(&gpu, 1920ULL) ||
+        !IsTracked3dTraceFrame(&gpu, 2000ULL) ||
         !IsTracked3dTraceFrame(&gpu, 2100ULL) ||
         IsTracked3dTraceFrame(&gpu, 100ULL)) {
         return 1;
@@ -2883,6 +2885,7 @@ int main() {
         !IsTracked3dTraceFrame(&gpu, 435ULL) ||
         !IsTracked3dTraceFrame(&gpu, 480ULL) ||
         !IsTracked3dTraceFrame(&gpu, 540ULL) ||
+        !IsTracked3dTraceFrame(&gpu, 600ULL) ||
         IsTracked3dTraceFrame(&gpu, 421ULL)) {
         return 2;
     }

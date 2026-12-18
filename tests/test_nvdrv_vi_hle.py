@@ -1117,6 +1117,415 @@ int main(void) {
                 out = subprocess.check_output([str(bin_file)], text=True).strip()
             self.assertIn("NVDRV_MAP_BUFFER_EX_0X100_OK", out)
 
+    def test_nvdrv_syncpt_inflight_source_invariants(self):
+        nvdrv_src = (RUNNER_DIR / "src" / "hle" / "hle_svc_nvdrv.c").read_text(encoding="utf-8")
+
+        for sym in (
+            "#define HLE_NV_ETIMEDOUT   5u",
+            "g_nv_syncpt_max[HLE_NV_SYNCPT_MAX]",
+            "g_nv_inflight_submits",
+            "g_nv_submit_cv",
+            "static void nv_wait_inflight_locked(void)",
+            "pthread_cond_wait(&g_nv_submit_cv, &g_nv_mtx)",
+            "pthread_cond_broadcast(&g_nv_submit_cv)",
+        ):
+            self.assertIn(sym, nvdrv_src)
+
+        reset_s = nvdrv_src.index("void hle_nvdrv_reset(void) {")
+        reset_e = nvdrv_src.index("static uint16_t rd16(", reset_s)
+        reset_fn = nvdrv_src[reset_s:reset_e]
+        self.assertIn("memset(g_nv_syncpt_max, 0, sizeof(g_nv_syncpt_max));", reset_fn)
+        self.assertIn("g_nv_inflight_submits = 0u;", reset_fn)
+
+        nvmap_s = nvdrv_src.index("static uint32_t nv_ioctl_nvmap_locked(")
+        nvmap_e = nvdrv_src.index("static uint32_t nv_syncpt_wait_locked(", nvmap_s)
+        nvmap_fn = nvdrv_src[nvmap_s:nvmap_e]
+        free_s = nvmap_fn.index("case 0x05u: { /* FREE */")
+        free_e = nvmap_fn.index("case 0x09u:", free_s)
+        free_case = nvmap_fn[free_s:free_e]
+        self.assertLess(free_case.index("nv_wait_inflight_locked();"), free_case.index("memset(m, 0, sizeof(*m));"))
+
+        ctrl_s = nvdrv_src.index("static uint32_t nv_syncpt_wait_locked(")
+        ctrl_e = nvdrv_src.index("static void nv_write_gm20b_characteristics(", ctrl_s)
+        ctrl_fn = nvdrv_src[ctrl_s:ctrl_e]
+        self.assertIn("return HLE_NV_ETIMEDOUT;", ctrl_fn)
+        self.assertIn("g_nv_syncpt_max[id]", ctrl_fn)
+        self.assertIn("pthread_cond_wait(&g_nv_submit_cv, &g_nv_mtx);", ctrl_fn)
+
+        as_s = nvdrv_src.index("static uint32_t nv_ioctl_as_gpu_locked(")
+        as_e = nvdrv_src.index("typedef struct {", as_s)
+        as_fn = nvdrv_src[as_s:as_e]
+        for case_hdr, body_marker in (
+            ("case 0x03u: /* FREE_SPACE */", "nv_erase_range_locked("),
+            ("case 0x05u: /* UNMAP_BUFFER */", "nv_erase_map_at_locked("),
+            ("if (flags & 0x100u) {", "nv_clear_maps_overlapping_locked("),
+            ("case 0x14u: { /* REMAP */", "nv_clear_maps_overlapping_locked("),
+        ):
+            cs = as_fn.index(case_hdr)
+            self.assertLess(as_fn.index("nv_wait_inflight_locked();", cs), as_fn.index(body_marker, cs))
+
+        disp_s = nvdrv_src.index("int hle_svc_nvdrv_dispatch(HleCmifCtx *ctx) {")
+        disp_fn = nvdrv_src[disp_s:]
+        self.assertGreaterEqual(disp_fn.count("g_nv_inflight_submits++"), 1)
+        self.assertIn("nv_wait_inflight_locked();", disp_fn)
+        self.assertIn("pthread_cond_broadcast(&g_nv_submit_cv);", disp_fn)
+
+    def test_nvdrv_syncpt_inflight_multithreaded_unit(self):
+        if sys.platform == "win32":
+            zig = _find_windows_zig()
+            if not zig:
+                self.skipTest("zig.exe not available on Windows")
+        else:
+            cc = shutil.which("gcc") or shutil.which("cc")
+            if not cc:
+                self.skipTest("No C compiler available")
+
+        harness = r"""
+#define _POSIX_C_SOURCE 200809L
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include "hle_kernel.h"
+#include "hle/hle_services.h"
+
+extern int hle_nvdrv_resolve_gpu_va(uint64_t gpu_va, uint64_t *out_cpu_va, uint64_t *out_avail_bytes);
+
+const struct { uint64_t base, size; } GUEST_WINDOWS[] = {
+    { HLE_GUEST_STACK_BASE, HLE_GUEST_STACK_REGION_SIZE },
+};
+const size_t GUEST_WINDOWS_COUNT = 1;
+
+int hle_svc_am_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_fs_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_sys_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_vi_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+int hle_svc_media_dispatch(HleCmifCtx *ctx) { (void)ctx; return 0; }
+void hle_svc_am_reset(void) {}
+void hle_fs_reset_state(void) {}
+void hle_vi_reset(void) {}
+
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+static uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; memcpy(&v, p, 8); return v; }
+
+static void encode_ab(uint8_t *d, uint64_t addr, uint64_t size) {
+    uint32_t d0 = (uint32_t)(size & 0xFFFFFFFFu);
+    uint32_t d1 = (uint32_t)(addr & 0xFFFFFFFFu);
+    uint32_t d2 = (uint32_t)((((addr >> 32) & 0xFu) << 28) |
+                             (((size >> 32) & 0xFu) << 24) |
+                             (((addr >> 36) & 0x3FFFFFu) << 2));
+    put_u32(d + 0, d0);
+    put_u32(d + 4, d1);
+    put_u32(d + 8, d2);
+}
+
+static int nv_open(uint8_t *in_p, uint64_t in_va, const char *path, uint32_t *out_fd) {
+    uint8_t tls[256];
+    memset(tls, 0, sizeof(tls));
+    size_t plen = strlen(path) + 1u;
+    memcpy(in_p, path, plen);
+    put_u32(tls + 0, 4u | (1u << 20));
+    put_u32(tls + 4, 8u);
+    encode_ab(tls + 8, in_va, plen);
+    put_u32(tls + 32, 0x49434653u);
+    put_u32(tls + 40, 0u);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0) return -1;
+    if (get_u32(tls + 36) != 0u) return -2;
+    *out_fd = get_u32(tls + 32);
+    return 0;
+}
+
+static uint32_t nv_ioctl1(uint32_t fd, uint32_t cmd, uint64_t in_va, size_t in_sz, uint64_t out_va, size_t out_sz) {
+    uint8_t tls[256];
+    memset(tls, 0, sizeof(tls));
+    put_u32(tls + 0, 4u | (1u << 20) | (1u << 24));
+    put_u32(tls + 4, 12u);
+    encode_ab(tls + 8, in_va, in_sz);
+    encode_ab(tls + 20, out_va, out_sz);
+    put_u32(tls + 32, 0x49434653u);
+    put_u32(tls + 40, 1u);
+    put_u32(tls + 48, fd);
+    put_u32(tls + 52, cmd);
+    if (hle_ipc_handle_cmif(HLE_HANDLE_NVDRV, tls, sizeof(tls)) != 0) return 0xFFFFFFFFu;
+    return get_u32(tls + 32);
+}
+
+static pthread_mutex_t g_test_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_test_cv = PTHREAD_COND_INITIALIZER;
+static int g_submit_started = 0;
+static int g_submit_finished = 0;
+static int g_submit_resolve_ok = 0;
+static uint64_t g_watched_gpu_va = 0ULL;
+static uint64_t g_expected_cpu_va = 0ULL;
+
+static int slow_gpu_submit(const void *buf, size_t sz) {
+    (void)buf;
+    if (sz == 0u) return -1;
+
+    pthread_mutex_lock(&g_test_mtx);
+    g_submit_started = 1;
+    pthread_cond_broadcast(&g_test_cv);
+    pthread_mutex_unlock(&g_test_mtx);
+
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 40000000L; /* 40ms */
+    nanosleep(&ts, NULL);
+
+    uint64_t cpu_va = 0ULL, avail = 0ULL;
+    int rrc = hle_nvdrv_resolve_gpu_va(g_watched_gpu_va, &cpu_va, &avail);
+
+    pthread_mutex_lock(&g_test_mtx);
+    g_submit_resolve_ok = (rrc == 0 && cpu_va == g_expected_cpu_va && avail >= 0x1000ULL);
+    g_submit_finished = 1;
+    pthread_cond_broadcast(&g_test_cv);
+    pthread_mutex_unlock(&g_test_mtx);
+    return 0;
+}
+
+typedef struct {
+    uint32_t gpu_fd;
+    uint8_t *in_p;
+    uint64_t in_va;
+    uint8_t *out_p;
+    uint64_t out_va;
+    uint64_t gpfifo_va;
+    uint32_t ioctl_err;
+    uint32_t out_syncpt;
+    uint32_t out_val;
+} SubmitArgs;
+
+static void *submit_thread_fn(void *arg) {
+    SubmitArgs *a = (SubmitArgs *)arg;
+    memset(a->in_p, 0, 64);
+    memset(a->out_p, 0, 64);
+    put_u64(a->in_p + 0, a->gpfifo_va);
+    put_u32(a->in_p + 8, 1u);     /* num_entries */
+    put_u32(a->in_p + 12, 0x20u); /* flags: syncpt_incr */
+    put_u32(a->in_p + 20, 1u);    /* incr by 1 */
+    a->ioctl_err = nv_ioctl1(
+        a->gpu_fd,
+        (3u << 30) | (24u << 16) | (0x48u << 8) | 0x08u,
+        a->in_va, 24u, a->out_va, 24u
+    );
+    a->out_syncpt = get_u32(a->out_p + 16);
+    a->out_val = get_u32(a->out_p + 20);
+    return NULL;
+}
+
+static void reset_sync_flags(void) {
+    pthread_mutex_lock(&g_test_mtx);
+    g_submit_started = 0;
+    g_submit_finished = 0;
+    g_submit_resolve_ok = 0;
+    pthread_mutex_unlock(&g_test_mtx);
+}
+
+static void wait_submit_started(void) {
+    pthread_mutex_lock(&g_test_mtx);
+    while (!g_submit_started) {
+        pthread_cond_wait(&g_test_cv, &g_test_mtx);
+    }
+    pthread_mutex_unlock(&g_test_mtx);
+}
+
+int main(void) {
+    const uint64_t arena_sz = HLE_GUEST_STACK_BASE + 0x200000ULL;
+    uint8_t *arena = (uint8_t *)mmap(NULL, (size_t)arena_sz, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+    if (mprotect(arena + HLE_GUEST_STACK_BASE, 0x100000ULL, PROT_READ | PROT_WRITE) != 0) return 2;
+
+    hle_kernel_init(arena, arena_sz);
+    hle_set_gpu_hooks(slow_gpu_submit, NULL);
+
+    uint64_t r[8] = {0};
+    r[0] = HLE_GUEST_STACK_BASE;
+    r[1] = 0x100000ULL;
+    if (hle_svc_dispatch(HLE_SVC_MAP_PHYSICAL_MEMORY, r) != 0ULL) return 3;
+
+    uint64_t sub_in_va  = HLE_GUEST_STACK_BASE + 0x1000ULL;
+    uint64_t sub_out_va = HLE_GUEST_STACK_BASE + 0x2000ULL;
+    uint64_t ctl_in_va  = HLE_GUEST_STACK_BASE + 0x3000ULL;
+    uint64_t ctl_out_va = HLE_GUEST_STACK_BASE + 0x4000ULL;
+    uint64_t gpfifo_va  = HLE_GUEST_STACK_BASE + 0x5000ULL;
+    uint64_t buf_va     = HLE_GUEST_STACK_BASE + 0x10000ULL;
+
+    uint8_t *sub_in_p  = arena + sub_in_va;
+    uint8_t *sub_out_p = arena + sub_out_va;
+    uint8_t *ctl_in_p  = arena + ctl_in_va;
+    uint8_t *ctl_out_p = arena + ctl_out_va;
+
+    uint32_t nvmap_fd = 0u, as_fd = 0u, gpu_fd = 0u, ctrl_fd = 0u;
+    if (nv_open(ctl_in_p, ctl_in_va, "/dev/nvmap", &nvmap_fd) != 0) return 4;
+    if (nv_open(ctl_in_p, ctl_in_va, "/dev/nvhost-as-gpu", &as_fd) != 0) return 5;
+    if (nv_open(ctl_in_p, ctl_in_va, "/dev/nvhost-gpu", &gpu_fd) != 0) return 6;
+    if (nv_open(ctl_in_p, ctl_in_va, "/dev/nvhost-ctrl", &ctrl_fd) != 0) return 7;
+
+    /* Bind AS -> GPU channel and allocate GPFIFO/syncpt */
+    memset(ctl_in_p, 0, 64); memset(ctl_out_p, 0, 64);
+    put_u32(ctl_in_p + 0, gpu_fd);
+    if (nv_ioctl1(as_fd, (3u << 30) | (4u << 16) | (0x41u << 8) | 0x01u, ctl_in_va, 4u, ctl_out_va, 4u) != 0u) return 8;
+
+    memset(ctl_in_p, 0, 64); memset(ctl_out_p, 0, 64);
+    put_u32(ctl_in_p + 0, 64u);
+    if (nv_ioctl1(gpu_fd, (3u << 30) | (24u << 16) | (0x48u << 8) | 0x18u, ctl_in_va, 24u, ctl_out_va, 24u) != 0u) return 9;
+    uint32_t syncpt_id = get_u32(ctl_out_p + 12);
+    if (syncpt_id == 0u) return 10;
+
+    /* Create, alloc, and map a GPU buffer */
+    memset(ctl_in_p, 0, 64); memset(ctl_out_p, 0, 64);
+    put_u32(ctl_in_p + 0, 0x10000u);
+    if (nv_ioctl1(nvmap_fd, (3u << 30) | (8u << 16) | (0x01u << 8) | 0x01u, ctl_in_va, 8u, ctl_out_va, 8u) != 0u) return 11;
+    uint32_t nvm_h = get_u32(ctl_out_p + 4);
+
+    memset(ctl_in_p, 0, 64); memset(ctl_out_p, 0, 64);
+    put_u32(ctl_in_p + 0, nvm_h);
+    put_u32(ctl_in_p + 12, 0x1000u);
+    put_u64(ctl_in_p + 24, buf_va);
+    if (nv_ioctl1(nvmap_fd, (3u << 30) | (32u << 16) | (0x01u << 8) | 0x04u, ctl_in_va, 32u, ctl_out_va, 32u) != 0u) return 12;
+
+    memset(ctl_in_p, 0, 64); memset(ctl_out_p, 0, 64);
+    put_u32(ctl_in_p + 8, nvm_h);
+    put_u32(ctl_in_p + 12, 0x1000u);
+    put_u64(ctl_in_p + 24, 0x10000ULL);
+    if (nv_ioctl1(as_fd, (3u << 30) | (40u << 16) | (0x41u << 8) | 0x06u, ctl_in_va, 40u, ctl_out_va, 40u) != 0u) return 13;
+    uint64_t gpu_va = get_u64(ctl_out_p + 32);
+    if (gpu_va == 0ULL) return 14;
+
+    g_watched_gpu_va = gpu_va + 0x200ULL;
+    g_expected_cpu_va = buf_va + 0x200ULL;
+    put_u64(arena + gpfifo_va, gpu_va | (4ULL << 42));
+
+    /* Case 1: Slow submit in-flight -> SYNCPT_WAIT(timeout=0) returns 5; timeout=-1 blocks until done */
+    reset_sync_flags();
+    SubmitArgs sargs;
+    memset(&sargs, 0, sizeof(sargs));
+    sargs.gpu_fd = gpu_fd;
+    sargs.in_p = sub_in_p;
+    sargs.in_va = sub_in_va;
+    sargs.out_p = sub_out_p;
+    sargs.out_va = sub_out_va;
+    sargs.gpfifo_va = gpfifo_va;
+
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, submit_thread_fn, &sargs) != 0) return 15;
+    wait_submit_started();
+
+    /* SYNCPT_READ == 0, SYNCPT_READ_MAX == 1 while submit is in-flight */
+    memset(ctl_in_p, 0, 64); memset(ctl_out_p, 0, 64);
+    put_u32(ctl_in_p + 0, syncpt_id);
+    if (nv_ioctl1(ctrl_fd, (3u << 30) | (8u << 16) | (0x00u << 8) | 0x14u, ctl_in_va, 8u, ctl_out_va, 8u) != 0u) return 16;
+    if (get_u32(ctl_out_p + 4) != 0u) return 17;
+
+    memset(ctl_in_p, 0, 64); memset(ctl_out_p, 0, 64);
+    put_u32(ctl_in_p + 0, syncpt_id);
+    if (nv_ioctl1(ctrl_fd, (3u << 30) | (8u << 16) | (0x00u << 8) | 0x1Au, ctl_in_va, 8u, ctl_out_va, 8u) != 0u) return 18;
+    if (get_u32(ctl_out_p + 4) != 1u) return 19;
+
+    /* SYNCPT_WAIT(timeout=0) returns HLE_NV_ETIMEDOUT (5) */
+    memset(ctl_in_p, 0, 64); memset(ctl_out_p, 0, 64);
+    put_u32(ctl_in_p + 0, syncpt_id);
+    put_u32(ctl_in_p + 4, 1u);
+    put_u32(ctl_in_p + 8, 0u);
+    if (nv_ioctl1(ctrl_fd, (3u << 30) | (12u << 16) | (0x00u << 8) | 0x16u, ctl_in_va, 12u, ctl_out_va, 12u) != 5u) return 20;
+
+    /* SYNCPT_WAITEX(timeout=0) returns 5 and writes current value 0 at offset 12 */
+    memset(ctl_in_p, 0, 64); memset(ctl_out_p, 0, 64);
+    put_u32(ctl_in_p + 0, syncpt_id);
+    put_u32(ctl_in_p + 4, 1u);
+    put_u32(ctl_in_p + 8, 0u);
+    put_u32(ctl_out_p + 12, 0xDEADu);
+    if (nv_ioctl1(ctrl_fd, (3u << 30) | (16u << 16) | (0x00u << 8) | 0x19u, ctl_in_va, 16u, ctl_out_va, 16u) != 5u) return 21;
+    if (get_u32(ctl_out_p + 12) != 0u) return 22;
+
+    /* SYNCPT_WAIT(timeout=-1) blocks until slow_gpu_submit finishes */
+    memset(ctl_in_p, 0, 64); memset(ctl_out_p, 0, 64);
+    put_u32(ctl_in_p + 0, syncpt_id);
+    put_u32(ctl_in_p + 4, 1u);
+    put_u32(ctl_in_p + 8, 0xFFFFFFFFu);
+    if (nv_ioctl1(ctrl_fd, (3u << 30) | (12u << 16) | (0x00u << 8) | 0x16u, ctl_in_va, 12u, ctl_out_va, 12u) != 0u) return 23;
+
+    pthread_mutex_lock(&g_test_mtx);
+    int fin1 = g_submit_finished;
+    int res1 = g_submit_resolve_ok;
+    pthread_mutex_unlock(&g_test_mtx);
+    if (!fin1 || !res1) return 24;
+
+    pthread_join(tid, NULL);
+    if (sargs.ioctl_err != 0u || sargs.out_syncpt != syncpt_id || sargs.out_val != 1u) return 25;
+
+    memset(ctl_in_p, 0, 64); memset(ctl_out_p, 0, 64);
+    put_u32(ctl_in_p + 0, syncpt_id);
+    if (nv_ioctl1(ctrl_fd, (3u << 30) | (8u << 16) | (0x00u << 8) | 0x14u, ctl_in_va, 8u, ctl_out_va, 8u) != 0u) return 26;
+    if (get_u32(ctl_out_p + 4) != 1u) return 27;
+
+    /* Case 2: UNMAP_BUFFER blocks while slow submit is in-flight so GPU VA stays valid throughout */
+    reset_sync_flags();
+    if (pthread_create(&tid, NULL, submit_thread_fn, &sargs) != 0) return 28;
+    wait_submit_started();
+
+    memset(ctl_in_p, 0, 64); memset(ctl_out_p, 0, 64);
+    put_u64(ctl_in_p + 0, gpu_va);
+    if (nv_ioctl1(as_fd, (3u << 30) | (8u << 16) | (0x41u << 8) | 0x05u, ctl_in_va, 8u, ctl_out_va, 8u) != 0u) return 29;
+
+    pthread_mutex_lock(&g_test_mtx);
+    int fin2 = g_submit_finished;
+    int res2 = g_submit_resolve_ok;
+    pthread_mutex_unlock(&g_test_mtx);
+    if (!fin2 || !res2) return 30;
+
+    pthread_join(tid, NULL);
+    if (sargs.ioctl_err != 0u || sargs.out_val != 2u) return 31;
+
+    uint64_t post_cpu = 0ULL, post_avail = 0ULL;
+    if (hle_nvdrv_resolve_gpu_va(g_watched_gpu_va, &post_cpu, &post_avail) == 0) return 32;
+
+    munmap(arena, (size_t)arena_sz);
+    printf("NVDRV_SYNCPT_INFLIGHT_MT_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_file = tdp / "test_nv_syncpt_mt.c"
+            c_file.write_text(harness, encoding="utf-8")
+            if sys.platform == "win32":
+                exe_file = tdp / "test_nv_syncpt_mt.exe"
+                cmd = [
+                    str(zig), "cc", "-target", "x86_64-windows-gnu",
+                    "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
+                    f"-I{RUNNER_DIR / 'include' / 'win32_compat'}",
+                    "-include", "win32_posix_shim.h",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *NVDRV_UNIT_SRCS,
+                    "-lws2_32", "-o", str(exe_file),
+                ]
+                subprocess.check_call(cmd)
+                out = subprocess.check_output([str(exe_file)], text=True).strip()
+            else:
+                bin_file = tdp / "test_nv_syncpt_mt"
+                cmd = [
+                    cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    f"-I{RUNNER_DIR / 'include'}",
+                    f"-I{RUNNER_DIR / 'deck_hw'}",
+                    f"-I{RUNNER_DIR / 'src'}",
+                    str(c_file),
+                    *NVDRV_UNIT_SRCS,
+                    "-ldl", "-lm", "-o", str(bin_file),
+                ]
+                subprocess.check_call(cmd)
+                out = subprocess.check_output([str(bin_file)], text=True).strip()
+            self.assertIn("NVDRV_SYNCPT_INFLIGHT_MT_OK", out)
+
 
 if __name__ == "__main__":
     unittest.main()
