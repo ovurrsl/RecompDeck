@@ -12,8 +12,13 @@
 #define MA_NO_ENGINE
 #define MA_NO_GENERATION
 #define MA_ENABLE_ONLY_SPECIFIC_BACKENDS
+#ifdef _WIN32
+#define MA_ENABLE_WASAPI
+#define MA_ENABLE_WINMM
+#else
 #define MA_ENABLE_PULSEAUDIO
 #define MA_ENABLE_ALSA
+#endif
 #define MA_ENABLE_NULL
 
 #include "miniaudio.h"

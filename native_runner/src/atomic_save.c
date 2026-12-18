@@ -10,6 +10,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
 static int atomic_validate_rel_path(const char *rel_path) {
     if (!rel_path || rel_path[0] == '\0') return -1;
     if (rel_path[0] == '/' || rel_path[0] == '\\') return -1;
@@ -26,12 +30,22 @@ static int atomic_mkdir_p(const char *dir_path) {
     memcpy(buf, dir_path, len + 1u);
 
     for (size_t i = 1; i < len; i++) {
-        if (buf[i] == '/') {
+        if (buf[i] == '/'
+#ifdef _WIN32
+            || buf[i] == '\\'
+#endif
+        ) {
+#ifdef _WIN32
+            if (i == 2 && buf[1] == ':') {
+                continue;
+            }
+#endif
+            char saved = buf[i];
             buf[i] = '\0';
             if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
                 return -1;
             }
-            buf[i] = '/';
+            buf[i] = saved;
         }
     }
     if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
@@ -43,6 +57,12 @@ static int atomic_mkdir_p(const char *dir_path) {
 static int atomic_mkdir_parents(const char *file_path) {
     if (!file_path || file_path[0] == '\0') return -1;
     const char *slash = strrchr(file_path, '/');
+#ifdef _WIN32
+    const char *bslash = strrchr(file_path, '\\');
+    if (bslash && (!slash || bslash > slash)) {
+        slash = bslash;
+    }
+#endif
     if (!slash || slash == file_path) return 0;
     size_t dir_len = (size_t)(slash - file_path);
     char dir_buf[1024];
@@ -53,6 +73,9 @@ static int atomic_mkdir_parents(const char *file_path) {
 }
 
 static void atomic_fsync_parent(const char *file_path) {
+#ifdef _WIN32
+    (void)file_path;
+#else
     const char *slash = strrchr(file_path, '/');
     if (!slash || slash == file_path) return;
     size_t dir_len = (size_t)(slash - file_path);
@@ -65,6 +88,7 @@ static void atomic_fsync_parent(const char *file_path) {
         fsync(fd);
         close(fd);
     }
+#endif
 }
 
 int atomic_save_stage(const char *save_root, const char *rel_path, const void *data, size_t size) {
@@ -77,7 +101,7 @@ int atomic_save_stage(const char *save_root, const char *rel_path, const void *d
 
     if (atomic_mkdir_parents(stage_file) != 0) return -1;
 
-    int fd = open(stage_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd = open(stage_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_BINARY, 0644);
     if (fd < 0) return -1;
 
     const unsigned char *ptr = (const unsigned char *)data;
@@ -109,16 +133,24 @@ int atomic_save_commit(const char *save_root, const char *rel_path) {
 
     if (atomic_mkdir_parents(final_file) != 0) return -1;
 
+#ifdef _WIN32
+    if (!MoveFileExA(stage_file, final_file, MOVEFILE_REPLACE_EXISTING)) {
+        return -1;
+    }
+#else
     if (rename(stage_file, final_file) != 0) {
         return -1;
     }
+#endif
 
     atomic_fsync_parent(final_file);
+#ifndef _WIN32
     int dir_fd = open(save_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir_fd >= 0) {
         fsync(dir_fd);
         close(dir_fd);
     }
+#endif
     return 0;
 }
 

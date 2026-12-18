@@ -6,6 +6,10 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
 const char *deck_swkbd_gamescope_uri(bool multiline) {
     return multiline ? "steam://open/keyboard?mode=multiline" : "steam://open/keyboard";
 }
@@ -22,7 +26,7 @@ int deck_virtual_amiibo_load(VirtualAmiiboState *state, const char *bin_path) {
     if (!state || !bin_path) return -1;
     memset(state, 0, sizeof(*state));
 
-    int fd = open(bin_path, O_RDONLY | O_CLOEXEC);
+    int fd = open(bin_path, O_RDONLY | O_CLOEXEC | O_BINARY);
     if (fd < 0) return -1;
 
     ssize_t n = read(fd, state->raw_ntag215, NTAG215_AMIIBO_SIZE);

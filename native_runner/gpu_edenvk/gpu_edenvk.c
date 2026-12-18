@@ -91,8 +91,12 @@ int edenvk_guard_unmapped_guest_range(void *addr, size_t length) {
 }
 
 bool edenvk_trigger_renderdoc_capture(void) {
-    /* Non-intrusive probe: only triggers if librenderdoc.so was attached in Developer Mode 3 */
+    /* Non-intrusive probe: only triggers if RenderDoc was attached in Developer Mode 3 */
+#ifdef _WIN32
+    void *rdoc = dlopen("renderdoc.dll", RTLD_NOW | RTLD_NOLOAD);
+#else
     void *rdoc = dlopen("librenderdoc.so", RTLD_NOW | RTLD_NOLOAD);
+#endif
     if (!rdoc) return false;
     dlclose(rdoc);
     return true;
@@ -175,6 +179,7 @@ typedef void *(*pfn_SDL_OpenGamepad)(uint32_t instance_id);
 typedef void (*pfn_SDL_CloseGamepad)(void *gamepad);
 typedef bool (*pfn_SDL_GetGamepadButton)(void *gamepad, int button);
 typedef int16_t (*pfn_SDL_GetGamepadAxis)(void *gamepad, int axis);
+typedef const bool *(*pfn_SDL_GetKeyboardState)(int *numkeys);
 typedef void (*pfn_SDL_free)(void *mem);
 
 typedef struct EdenVkSdlSyms {
@@ -191,8 +196,27 @@ typedef struct EdenVkSdlSyms {
     pfn_SDL_CloseGamepad close_gamepad;
     pfn_SDL_GetGamepadButton get_gamepad_button;
     pfn_SDL_GetGamepadAxis get_gamepad_axis;
+    pfn_SDL_GetKeyboardState get_keyboard_state;
     pfn_SDL_free sdl_free;
 } EdenVkSdlSyms;
+
+static void *edenvk_open_sdl3(void) {
+#ifdef _WIN32
+    const char *env_path = getenv("RECOMPDECK_SDL3_PATH");
+    if (env_path && env_path[0] != '\0') {
+        void *lib = dlopen(env_path, RTLD_LAZY | RTLD_LOCAL);
+        if (lib) return lib;
+    }
+    return dlopen("SDL3.dll", RTLD_LAZY | RTLD_LOCAL);
+#else
+    const char *env_path = getenv("RECOMPDECK_SDL3_PATH");
+    if (env_path && env_path[0] != '\0') {
+        void *lib = dlopen(env_path, RTLD_LAZY | RTLD_LOCAL);
+        if (lib) return lib;
+    }
+    return dlopen("libSDL3.so.0", RTLD_LAZY | RTLD_LOCAL);
+#endif
+}
 
 static void edenvk_load_sym(void *lib, const char *name, void *out_fn, size_t fn_sz) {
     void *sym = lib ? dlsym(lib, name) : NULL;
@@ -224,6 +248,8 @@ static EdenVkSdlSyms *edenvk_ensure_sdl_syms(EdenVkContext *ctx) {
                     sizeof(s->get_gamepad_button));
     edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepadAxis", &s->get_gamepad_axis,
                     sizeof(s->get_gamepad_axis));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_GetKeyboardState", &s->get_keyboard_state,
+                    sizeof(s->get_keyboard_state));
     edenvk_load_sym(ctx->sdl_lib, "SDL_free", &s->sdl_free, sizeof(s->sdl_free));
 
     ctx->sdl_syms = s;
@@ -454,9 +480,45 @@ static int edenvk_create_swapchain_locked(EdenVkContext *ctx, int req_width, int
     return 0;
 }
 
+static VkPhysicalDevice edenvk_pick_physical_device(
+    const VkPhysicalDevice *devs,
+    uint32_t cap,
+    VkSurfaceKHR surf
+) {
+    VkPhysicalDevice first_ok = VK_NULL_HANDLE;
+    for (uint32_t di = 0; di < cap; di++) {
+        bool dev_ok = true;
+        if (surf != VK_NULL_HANDLE && vkGetPhysicalDeviceSurfaceSupportKHR) {
+            dev_ok = false;
+            uint32_t qf_cnt = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(devs[di], &qf_cnt, NULL);
+            if (qf_cnt > 32u) qf_cnt = 32u;
+            for (uint32_t qi = 0; qi < qf_cnt; qi++) {
+                VkBool32 sup = VK_FALSE;
+                if (vkGetPhysicalDeviceSurfaceSupportKHR(devs[di], qi, surf, &sup) == VK_SUCCESS &&
+                    sup == VK_TRUE) {
+                    dev_ok = true;
+                    break;
+                }
+            }
+        }
+        if (!dev_ok) continue;
+        if (first_ok == VK_NULL_HANDLE) {
+            first_ok = devs[di];
+        }
+        VkPhysicalDeviceProperties props;
+        memset(&props, 0, sizeof(props));
+        vkGetPhysicalDeviceProperties(devs[di], &props);
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+            return devs[di];
+        }
+    }
+    return (first_ok != VK_NULL_HANDLE) ? first_ok : devs[0];
+}
+
 bool edenvk_probe_sdl3(char *out_ver, size_t out_cap) {
     if (out_ver && out_cap > 0) out_ver[0] = '\0';
-    void *sdl = dlopen("libSDL3.so.0", RTLD_LAZY | RTLD_LOCAL);
+    void *sdl = edenvk_open_sdl3();
     if (!sdl) return false;
     pfn_SDL_GetVersion get_ver = NULL;
     void *s_ver = dlsym(sdl, "SDL_GetVersion");
@@ -507,7 +569,7 @@ int edenvk_init_device(EdenVkContext *ctx) {
         return -1;
     }
 
-    VkPhysicalDevice phys = devs[0];
+    VkPhysicalDevice phys = edenvk_pick_physical_device(devs, cap, VK_NULL_HANDLE);
     ctx->phys_dev = (void *)phys;
     VkPhysicalDeviceProperties props;
     memset(&props, 0, sizeof(props));
@@ -548,7 +610,7 @@ int edenvk_init_device(EdenVkContext *ctx) {
 
 int edenvk_create_window_surface(EdenVkContext *ctx, const char *title, int width, int height) {
     if (!ctx || !ctx->instance || width <= 0 || height <= 0) return -1;
-    void *sdl = dlopen("libSDL3.so.0", RTLD_LAZY | RTLD_LOCAL);
+    void *sdl = edenvk_open_sdl3();
     if (!sdl) return -1;
 
     ctx->sdl_lib = sdl;
@@ -592,7 +654,7 @@ int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int wi
     if (!ctx || width <= 0 || height <= 0) return -1;
     memset(ctx, 0, sizeof(*ctx));
 
-    void *sdl = dlopen("libSDL3.so.0", RTLD_LAZY | RTLD_LOCAL);
+    void *sdl = edenvk_open_sdl3();
     if (!sdl) return -1;
 
     ctx->sdl_lib = sdl;
@@ -665,27 +727,7 @@ int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int wi
         return -1;
     }
 
-    VkPhysicalDevice phys = devs[0];
-    if (vkGetPhysicalDeviceSurfaceSupportKHR) {
-        for (uint32_t di = 0; di < cap; di++) {
-            uint32_t qf_cnt = 0;
-            vkGetPhysicalDeviceQueueFamilyProperties(devs[di], &qf_cnt, NULL);
-            if (qf_cnt > 32u) qf_cnt = 32u;
-            bool dev_ok = false;
-            for (uint32_t qi = 0; qi < qf_cnt; qi++) {
-                VkBool32 sup = VK_FALSE;
-                if (vkGetPhysicalDeviceSurfaceSupportKHR(devs[di], qi, surf, &sup) == VK_SUCCESS &&
-                    sup == VK_TRUE) {
-                    dev_ok = true;
-                    break;
-                }
-            }
-            if (dev_ok) {
-                phys = devs[di];
-                break;
-            }
-        }
-    }
+    VkPhysicalDevice phys = edenvk_pick_physical_device(devs, cap, surf);
 
     ctx->phys_dev = (void *)phys;
     VkPhysicalDeviceProperties props;
@@ -961,6 +1003,44 @@ static int edenvk_poll_events_locked(EdenVkContext *ctx) {
             /* SDL_GAMEPAD_AXIS_LEFT_TRIGGER (4) -> ZL bit 8, RIGHT_TRIGGER (5) -> ZR bit 9 */
             if (syms->get_gamepad_axis(ctx->sdl_gamepad, 4) > 8192) mask |= (1ULL << 8);
             if (syms->get_gamepad_axis(ctx->sdl_gamepad, 5) > 8192) mask |= (1ULL << 9);
+        }
+    }
+    if (syms->get_keyboard_state) {
+        int numkeys = 0;
+        const bool *kb = syms->get_keyboard_state(&numkeys);
+        if (kb && numkeys > 0) {
+            int32_t kb_lx = 0;
+            int32_t kb_ly = 0;
+            if (82 < numkeys && kb[82]) mask |= (1ULL << 13); /* Up -> DPad Up */
+            if (81 < numkeys && kb[81]) mask |= (1ULL << 15); /* Down -> DPad Down */
+            if (80 < numkeys && kb[80]) mask |= (1ULL << 12); /* Left -> DPad Left */
+            if (79 < numkeys && kb[79]) mask |= (1ULL << 14); /* Right -> DPad Right */
+            if ((40 < numkeys && kb[40]) || (44 < numkeys && kb[44]) ||
+                (29 < numkeys && kb[29]) || (14 < numkeys && kb[14])) {
+                mask |= (1ULL << 0); /* Enter/Space/Z/K -> A */
+            }
+            if ((41 < numkeys && kb[41]) || (27 < numkeys && kb[27]) ||
+                (13 < numkeys && kb[13])) {
+                mask |= (1ULL << 1); /* Esc/X/J -> B */
+            }
+            if ((6 < numkeys && kb[6]) || (12 < numkeys && kb[12])) {
+                mask |= (1ULL << 2); /* C/I -> X */
+            }
+            if ((25 < numkeys && kb[25]) || (24 < numkeys && kb[24])) {
+                mask |= (1ULL << 3); /* V/U -> Y */
+            }
+            if (20 < numkeys && kb[20]) mask |= (1ULL << 6);  /* Q -> L */
+            if (8 < numkeys && kb[8])   mask |= (1ULL << 7);  /* E -> R */
+            if (30 < numkeys && kb[30]) mask |= (1ULL << 8);  /* 1 -> ZL */
+            if (32 < numkeys && kb[32]) mask |= (1ULL << 9);  /* 3 -> ZR */
+            if (43 < numkeys && kb[43]) mask |= (1ULL << 10); /* Tab -> Plus */
+            if (42 < numkeys && kb[42]) mask |= (1ULL << 11); /* Backspace -> Minus */
+            if (26 < numkeys && kb[26]) kb_ly += 32767; /* W */
+            if (22 < numkeys && kb[22]) kb_ly -= 32767; /* S */
+            if (4 < numkeys && kb[4])   kb_lx -= 32767; /* A */
+            if (7 < numkeys && kb[7])   kb_lx += 32767; /* D */
+            if (kb_lx != 0) lx = edenvk_clamp_stick_i32(lx + kb_lx);
+            if (kb_ly != 0) ly = edenvk_clamp_stick_i32(ly + kb_ly);
         }
     }
     ctx->last_buttons = mask;

@@ -29,14 +29,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/un.h>
+#endif
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
 
 #define DEFAULT_DATA_ROOT "/home/deck/homebrew/data/RecompDeck"
 #define DEFAULT_SOCK_PATH "/tmp/deck-recomp.sock"
@@ -72,6 +78,7 @@ static char g_save_dir[512] = {0};
 static uint8_t g_svc_spoof_active[256] = {0};
 static uint64_t g_svc_spoof_result[256] = {0};
 
+#ifndef _WIN32
 typedef struct RunnerIpcContext {
     int ep_fd;
     int ipc_fd;
@@ -86,6 +93,7 @@ typedef struct RunnerIpcContext {
     bool developer_mode;
     int telemetry_mode;
 } RunnerIpcContext;
+#endif
 
 static void handle_signal(int sig) {
     if (g_should_exit) {
@@ -101,11 +109,13 @@ static int host_flush_saves(void) {
     /* Commit every journaled staged save (including nested save subdirectories)
        via atomic rename+fsync, then fsync the save directory itself. */
     (void)atomic_save_commit_all(g_save_dir);
+#ifndef _WIN32
     int dir_fd = open(g_save_dir, O_RDONLY | O_DIRECTORY);
     if (dir_fd >= 0) {
         fsync(dir_fd);
         close(dir_fd);
     }
+#endif
     return 0;
 }
 
@@ -140,7 +150,9 @@ static bool g_guest_vk_ready = false;
 static EdenVkMaxwellGpu *g_guest_maxwell_gpu = NULL;
 static bool g_windowed_mode = false;
 static char g_window_title[128] = "RecompDeck";
+#ifndef _WIN32
 static volatile sig_atomic_t g_input_pump_stop = 0;
+#endif
 static bool g_input_pump_running = false;
 
 static bool host_guest_range_ok_cb(uint64_t addr, uint64_t len) {
@@ -228,6 +240,7 @@ static void host_shutdown_guest_maxwell_gpu(void) {
     pthread_mutex_unlock(&g_guest_gpu_mtx);
 }
 
+#ifndef _WIN32
 static void *input_pump_thread_main(void *arg) {
     (void)arg;
     struct timespec ts = { .tv_sec = 0, .tv_nsec = 16000000L }; /* 16 ms */
@@ -256,6 +269,7 @@ static void *input_pump_thread_main(void *arg) {
     }
     return NULL;
 }
+#endif
 
 static int host_nvn_submit_commands(const void *cmd_buf, size_t cmd_size) {
     if (!cmd_buf || cmd_size == 0) {
@@ -343,6 +357,9 @@ static int host_nvn_present_frame(uint32_t swapchain_idx) {
 }
 
 static void enforce_radv_and_steam_env(const char *title_id) {
+#ifdef _WIN32
+    (void)title_id;
+#else
     /* Force Native AMD RADV Vulkan when present, completely disable OpenGL */
     const char *radv_icd_path = "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json";
     setenv("AMD_VULKAN_ICD", "RADV", 1);
@@ -353,8 +370,10 @@ static void enforce_radv_and_steam_env(const char *title_id) {
     if (!getenv("STEAM_GAME") && title_id) {
         setenv("STEAM_GAME", title_id, 1);
     }
+#endif
 }
 
+#ifndef _WIN32
 static int setup_ipc_socket(const char *sock_path) {
     unlink(sock_path);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -504,8 +523,72 @@ static void *ipc_epoll_thread_main(void *arg) {
     }
     return NULL;
 }
+#endif
+
+static int run_guest_entry(const RecompHostAPI_v1 *api, void *handle, recomp_module_entry_fn entry) {
+    /* RECOMPDECK_ENTRY_OFF=<hex>: call the guest function at
+       GUEST_CODE_BASE+off directly instead of recomp_module_entry,
+       which only reaches the stub at base+0. */
+    const char *entry_off_env = getenv("RECOMPDECK_ENTRY_OFF");
+    if (entry_off_env && *entry_off_env) {
+        typedef uint64_t (*recomp_fn_ptr_t)(const RecompHostAPI_v1 *, uint64_t *, uint64_t);
+        typedef recomp_fn_ptr_t (*recomp_lookup_fn_t)(uint64_t);
+        recomp_lookup_fn_t lookup = (recomp_lookup_fn_t)dlsym(handle, "recomp_lookup_fn");
+        /* Comma-separated offset list runs each entry in-process in
+           order (rtld dependency order). A single offset keeps the old behavior. */
+        char *seq = strdup(entry_off_env);
+        char *saveptr = NULL;
+        char *tok = strtok_r(seq, ",", &saveptr);
+        int rc = 0;
+        while (tok) {
+            uint64_t off = strtoull(tok, NULL, 0);
+            recomp_fn_ptr_t fn = lookup ? lookup(GUEST_CODE_BASE + off) : NULL;
+            if (!fn) {
+                fprintf(stderr, "[deck-recomp-runner] entry override offset 0x%llX not found\n",
+                        (unsigned long long)off);
+                rc = 2;
+                break;
+            }
+            static uint64_t entry_regs[32];
+            memset(entry_regs, 0, sizeof(entry_regs));
+            entry_regs[0] = HLE_HANDLE_MAIN_THREAD;
+            uint64_t sp = GUEST_STACK_BASE + HLE_GUEST_MAIN_STACK_SIZE - 0x1000;
+            fprintf(stderr, "[deck-recomp-runner] entry override: calling guest fn at 0x%llX (off 0x%llX)\n",
+                    (unsigned long long)(GUEST_CODE_BASE + off), (unsigned long long)off);
+            rc = (int)fn(api, entry_regs, sp);
+            fprintf(stderr, "[deck-recomp-runner] entry override returned %d x0=0x%llX x1=0x%llX x2=0x%llX\n",
+                    rc, (unsigned long long)entry_regs[0], (unsigned long long)entry_regs[1],
+                    (unsigned long long)entry_regs[2]);
+            tok = strtok_r(NULL, ",", &saveptr);
+        }
+        free(seq);
+        return rc;
+    }
+    return entry(api);
+}
+
+#ifdef _WIN32
+typedef struct GuestMainArgs {
+    const RecompHostAPI_v1 *api;
+    void *handle;
+    recomp_module_entry_fn entry;
+    int rc;
+} GuestMainArgs;
+
+static volatile int g_guest_done = 0;
+
+static void *guest_main_thread_fn(void *arg) {
+    GuestMainArgs *ga = (GuestMainArgs *)arg;
+    ga->rc = run_guest_entry(ga->api, ga->handle, ga->entry);
+    __atomic_store_n(&g_guest_done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+#endif
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    _set_fmode(_O_BINARY);
+#endif
     const char *title_id = NULL;
     const char *explicit_lib = NULL;
     const char *patches_path = NULL;
@@ -615,12 +698,17 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+#ifdef _WIN32
+    signal(SIGTERM, handle_signal);
+    signal(SIGINT, handle_signal);
+#else
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handle_signal;
     sigfillset(&sa.sa_mask);
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
+#endif
 
     const char *data_root = getenv("RECOMPDECK_DATA_DIR");
     if (!data_root) data_root = DEFAULT_DATA_ROOT;
@@ -860,17 +948,69 @@ int main(int argc, char **argv) {
     edenvk_set_gmmu_resolver(NULL, host_gmmu_resolve_cb, NULL);
     hle_set_gpu_hooks(host_nvn_submit_commands, host_nvn_present_frame);
 
+    dual_unwinder_set_guest_arena(guest_base, GUEST_ARENA_SIZE);
     dual_unwinder_install_handlers();
     blackbox_shm_init(getenv("RECOMPDECK_BLACKBOX_PATH"));
 
     char pcs_path[1040];
     snprintf(pcs_path, sizeof(pcs_path), "%s", lib_path);
     char *dot_so = strrchr(pcs_path, '.');
-    if (dot_so && strcmp(dot_so, ".so") == 0) {
+    if (dot_so && (strcmp(dot_so, ".so") == 0 || strcmp(dot_so, ".dll") == 0)) {
         snprintf(dot_so, sizeof(pcs_path) - (size_t)(dot_so - pcs_path), ".recomp_pcs");
         dual_unwinder_load_pc_map(pcs_path, 0);
     }
 
+    deck_audio_out_set_latency_ms(15u);
+    (void)deck_audio_out_init(48000u, 2u);
+
+#ifdef _WIN32
+    int rc = 0;
+    if (g_windowed_mode) {
+        pthread_mutex_lock(&g_guest_gpu_mtx);
+        (void)host_ensure_guest_maxwell_gpu();
+        bool have_win = g_guest_vk_ready && g_guest_vk_ctx.sdl_window != NULL;
+        if (have_win) {
+            g_input_pump_running = true;
+        }
+        pthread_mutex_unlock(&g_guest_gpu_mtx);
+
+        if (have_win) {
+            __atomic_store_n(&g_guest_done, 0, __ATOMIC_RELEASE);
+            GuestMainArgs ga = { &api, handle, entry, 0 };
+            pthread_t guest_main_thread = 0;
+            if (pthread_create(&guest_main_thread, NULL, guest_main_thread_fn, &ga) == 0) {
+                struct timespec ts = { .tv_sec = 0, .tv_nsec = 8000000L }; /* 8 ms */
+                while (!__atomic_load_n(&g_guest_done, __ATOMIC_ACQUIRE) && !g_should_exit) {
+                    uint64_t btns = 0;
+                    int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+                    int poll_rc = edenvk_poll_events(&g_guest_vk_ctx);
+                    (void)edenvk_get_gamepad_state(&g_guest_vk_ctx, &btns, &lx, &ly, &rx, &ry);
+                    hle_hid_write_buttons(btns, lx, ly, rx, ry);
+                    if (poll_rc != 0) {
+                        g_should_exit = 1;
+                        break;
+                    }
+                    nanosleep(&ts, NULL);
+                }
+                if (g_should_exit) {
+                    hle_threads_shutdown();
+                }
+                pthread_join(guest_main_thread, NULL);
+                rc = ga.rc;
+            } else {
+                rc = run_guest_entry(&api, handle, entry);
+            }
+            pthread_mutex_lock(&g_guest_gpu_mtx);
+            g_input_pump_running = false;
+            pthread_mutex_unlock(&g_guest_gpu_mtx);
+        } else {
+            rc = run_guest_entry(&api, handle, entry);
+        }
+    } else {
+        rc = run_guest_entry(&api, handle, entry);
+    }
+    hle_threads_shutdown();
+#else
     RunnerIpcContext ipc_ctx;
     memset(&ipc_ctx, 0, sizeof(ipc_ctx));
     ipc_ctx.ep_fd = -1;
@@ -882,8 +1022,6 @@ int main(int argc, char **argv) {
     edenvk_config_init(&ipc_ctx.gpu_cfg, ZEN2_MAX_SHADER_THREADS);
     virtual_clock_init(&ipc_ctx.vclock);
     ipc_ctx.audio_latency_ms = 15;
-    deck_audio_out_set_latency_ms((uint32_t)ipc_ctx.audio_latency_ms);
-    (void)deck_audio_out_init(48000u, 2u);
 
     const char *sock_path = getenv("RECOMPDECK_SOCK_PATH");
     if (!sock_path) sock_path = DEFAULT_SOCK_PATH;
@@ -921,49 +1059,7 @@ int main(int argc, char **argv) {
         pthread_mutex_unlock(&g_guest_gpu_mtx);
     }
 
-    int rc;
-    {
-        /* RECOMPDECK_ENTRY_OFF=<hex>: call the guest function at
-           GUEST_CODE_BASE+off directly (e.g. a title's real _init) instead
-           of recomp_module_entry, which only reaches the stub at base+0. */
-        const char *entry_off_env = getenv("RECOMPDECK_ENTRY_OFF");
-        if (entry_off_env && *entry_off_env) {
-            typedef uint64_t (*recomp_fn_ptr_t)(const RecompHostAPI_v1 *, uint64_t *, uint64_t);
-            typedef recomp_fn_ptr_t (*recomp_lookup_fn_t)(uint64_t);
-            recomp_lookup_fn_t lookup = (recomp_lookup_fn_t)dlsym(handle, "recomp_lookup_fn");
-            /* Comma-separated offset list runs each entry in-process in
-               order (rtld dependency order: sdk _init, subsdk0 _init, then
-               main _init).  A single offset keeps the old behavior. */
-            char *seq = strdup(entry_off_env);
-            char *saveptr = NULL;
-            char *tok = strtok_r(seq, ",", &saveptr);
-            rc = 0;
-            while (tok) {
-                uint64_t off = strtoull(tok, NULL, 0);
-                recomp_fn_ptr_t fn = lookup ? lookup(GUEST_CODE_BASE + off) : NULL;
-                if (!fn) {
-                    fprintf(stderr, "[deck-recomp-runner] entry override offset 0x%llX not found\n",
-                            (unsigned long long)off);
-                    rc = 2;
-                    break;
-                }
-                static uint64_t entry_regs[32];
-                memset(entry_regs, 0, sizeof(entry_regs));
-                entry_regs[0] = HLE_HANDLE_MAIN_THREAD;
-                uint64_t sp = GUEST_STACK_BASE + HLE_GUEST_MAIN_STACK_SIZE - 0x1000;
-                fprintf(stderr, "[deck-recomp-runner] entry override: calling guest fn at 0x%llX (off 0x%llX)\n",
-                        (unsigned long long)(GUEST_CODE_BASE + off), (unsigned long long)off);
-                rc = (int)fn(&api, entry_regs, sp);
-                fprintf(stderr, "[deck-recomp-runner] entry override returned %d x0=0x%llX x1=0x%llX x2=0x%llX\n",
-                        rc, (unsigned long long)entry_regs[0], (unsigned long long)entry_regs[1],
-                        (unsigned long long)entry_regs[2]);
-                tok = strtok_r(NULL, ",", &saveptr);
-            }
-            free(seq);
-        } else {
-            rc = entry(&api);
-        }
-    }
+    int rc = run_guest_entry(&api, handle, entry);
     hle_threads_shutdown();
     if (input_pump_started) {
         g_input_pump_stop = 1;
@@ -972,23 +1068,27 @@ int main(int argc, char **argv) {
         g_input_pump_running = false;
         pthread_mutex_unlock(&g_guest_gpu_mtx);
     }
+#endif
     hle_set_thread_runtime(NULL, NULL);
     hle_set_gpu_hooks(NULL, NULL);
     edenvk_set_gmmu_resolver(NULL, NULL, NULL);
     host_shutdown_guest_maxwell_gpu();
     deck_audio_out_shutdown();
 
+#ifndef _WIN32
     if (ipc_thread_started) {
         uint64_t one = 1ULL;
         ssize_t w = write(ipc_ctx.stop_efd, &one, sizeof(one));
         (void)w;
         pthread_join(ipc_thread, NULL);
     }
+#endif
 
     host_flush_saves();
     uma_trim_host_heap();
     dual_unwinder_unload_pc_map();
     blackbox_shm_close();
+#ifndef _WIN32
     pthread_mutex_destroy(&ipc_ctx.lock);
     if (ipc_ctx.ep_fd >= 0) close(ipc_ctx.ep_fd);
     if (ipc_ctx.stop_efd >= 0) close(ipc_ctx.stop_efd);
@@ -996,6 +1096,7 @@ int main(int argc, char **argv) {
         close(ipc_ctx.ipc_fd);
         unlink(sock_path);
     }
+#endif
     dlclose(handle);
     munmap(guest_base, GUEST_ARENA_SIZE);
     return rc;

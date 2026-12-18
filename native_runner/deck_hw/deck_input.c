@@ -78,11 +78,15 @@ size_t deck_audio_in_push_pcm(PipewireAudioInState *audio_in, const int16_t *sam
 }
 
 bool deck_audio_out_probe(void) {
+#ifdef _WIN32
+    return false;
+#else
     void *pw = dlopen("libpipewire-0.3.so.0", RTLD_LAZY | RTLD_LOCAL);
     if (!pw) return false;
     void *sym = dlsym(pw, "pw_init");
     dlclose(pw);
     return sym != NULL;
+#endif
 }
 
 __attribute__((weak)) extern size_t deck_audio_backend_submit(const int16_t *pcm, size_t frames);
