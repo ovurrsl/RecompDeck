@@ -108,8 +108,11 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
             "f0 + 240ULL",
             "frame3d_perf#",
             "first_3d_present",
-            "ubo_prev_sz",
-            "ssbo_prev_sz",
+            "FlushPendingDraws",
+            "draw_cmd_buf",
+            "batch_desc_pool",
+            "batch_rp_open",
+            "VK_ERROR_OUT_OF_POOL_MEMORY",
             "frame_ns_pipe",
             "frame_ns_vb",
             "frame_ns_ubo",
@@ -123,14 +126,26 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
 
         self.assertNotIn("IgnoreAndFetch / store only", mgpu_cpp)
 
-        # Verify zero-WC-read IB scan, scoped flushes, incremental UBO/SSBO zeroing, and geometric growth
+        # Verify zero-WC-read IB scan, scoped flushes, batched staging rings, and geometric growth
         ensure_s = mgpu_cpp.index("bool EnsureHostVisibleBuffer(")
         ensure_e = mgpu_cpp.index("VkPrimitiveTopology MapMaxwellTopology(", ensure_s)
         ensure_fn = mgpu_cpp[ensure_s:ensure_e]
         self.assertIn("cap * 2ULL", ensure_fn)
         self.assertIn("65536ULL", ensure_fn)
         self.assertLess(ensure_fn.index("cap * 2ULL"), ensure_fn.index("cap = 0;"))
-        self.assertIn("ssbo_prev_sz.fill(0u)", ensure_fn)
+        self.assertIn("is_ubo_buf", ensure_fn)
+        self.assertIn("kUboSlotSize", ensure_fn)
+        self.assertIn("kSsboSlotSize", ensure_fn)
+
+        flush_s = mgpu_cpp.index("bool FlushPendingDraws(EdenVkMaxwellGpu *gpu) {")
+        flush_e = mgpu_cpp.index("int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {", flush_s)
+        flush_fn = mgpu_cpp[flush_s:flush_e]
+        self.assertNotIn("VK_WHOLE_SIZE", flush_fn)
+        self.assertIn("std::min<VkDeviceSize>(gpu->vb_cursor, gpu->vb_cap)", flush_fn)
+        self.assertIn("std::min<VkDeviceSize>(gpu->ib_cursor, gpu->ib_cap)", flush_fn)
+        self.assertIn("gpu->ubo_cursor - kUboSlotSize, gpu->ubo_cap - kUboSlotSize", flush_fn)
+        self.assertIn("gpu->ssbo_cursor - kSsboSlotSize, gpu->ssbo_cap - kSsboSlotSize", flush_fn)
+        self.assertIn("vkResetDescriptorPool(dev, gpu->batch_desc_pool, 0u)", flush_fn)
 
         rp_s = mgpu_cpp.index("int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {")
         rp_e = mgpu_cpp.index("int ReadbackRenderTargetToGuest(", rp_s)
@@ -140,15 +155,17 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
         self.assertIn("ResolveGpuVa(gpu, slice_src_va, slice_bytes, guest_va)", rp_fn)
         self.assertIn("gpu->guest_base + guest_va", rp_fn)
         self.assertNotIn("VK_WHOLE_SIZE", rp_fn)
-        self.assertIn("gpu->ubo_prev_sz[s]", rp_fn)
-        self.assertIn("gpu->ssbo_prev_sz[slice_idx]", rp_fn)
-        self.assertIn("std::min<VkDeviceSize>(written_bytes, gpu->ib_cap)", rp_fn)
-        self.assertIn("std::min<VkDeviceSize>(total_vb_bytes, gpu->vb_cap)", rp_fn)
+        self.assertIn("VK_ERROR_OUT_OF_POOL_MEMORY", rp_fn)
+        self.assertIn("gpu->batch_rp_open", rp_fn)
+        self.assertIn("gpu->draw_cmd_buf", rp_fn)
 
         create_s = mgpu_cpp.index('extern "C" EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(')
         create_e = mgpu_cpp.index('extern "C" void edenvk_maxwell_gpu_destroy(', create_s)
         create_fn = mgpu_cpp[create_s:create_e]
-        self.assertIn("gpu->ubo_prev_sz.fill(0u)", create_fn)
+        self.assertIn("gpu->batch_desc_pool", create_fn)
+        self.assertIn("gpu->draw_cmd_pool", create_fn)
+        self.assertIn("gpu->ubo_cursor = kUboSlotSize", create_fn)
+        self.assertIn("gpu->ssbo_cursor = kSsboSlotSize", create_fn)
 
         decode_cpp = (
             RUNNER_DIR / "third_party" / "shader_recompiler" / "frontend" / "maxwell" / "decode.cpp"
@@ -246,7 +263,7 @@ class TestEdenVkGpfifoAndMaxwellRegs(unittest.TestCase):
         )
         render_enable_helpers = slice_between(
             "bool EvaluateRenderEnable(const EdenVkMaxwellGpu *gpu) noexcept {",
-            "int ExecuteRenderPass(",
+            "bool FlushPendingDraws(",
         )
 
         # Python reference check for MME encodings: 0xC2014312, 0x06111B12, 0x84008212
@@ -335,6 +352,7 @@ struct EdenVkMaxwellGpu {
 };
 
 static inline bool GpuTraceEnabled() noexcept { return false; }
+static inline bool FlushPendingDraws(EdenVkMaxwellGpu *) noexcept { return true; }
 
 int ApplyMaxwellMethod(EdenVkMaxwellGpu *gpu, uint32_t method, uint32_t value);
 """
