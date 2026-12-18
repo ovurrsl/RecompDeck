@@ -132,7 +132,7 @@
       }, []);
       return (React.createElement("div", { style: { padding: "48px 32px", color: "#fff" } },
           React.createElement("h1", null, "RecompDeck Studio"),
-          React.createElement("p", { style: { opacity: 0.8 } }, "100% Native Linux ELF Static Recompilation (RADV Vulkan, -Wl,-Bsymbolic, Zero Proton, Firmware-Free Boot)."),
+          React.createElement("p", { style: { opacity: 0.8 } }, "100% Native Linux ELF Static Recompilation (RADV Vulkan, -Wl,-Bsymbolic, Direct SteamOS Execution, Firmware-Free Boot)."),
           !keysPresent && (React.createElement("div", { style: { padding: "12px", background: "#3a2518", borderRadius: "6px", marginBottom: "16px" } },
               React.createElement("strong", null, "First-Run Setup:"),
               " Place user-provided ",
@@ -140,7 +140,7 @@
               " in",
               " ",
               React.createElement("code", null, "/home/deck/homebrew/data/RecompDeck/keys/prod.keys"),
-              " or use 1-Click EmuDeck Import below.")),
+              " or use 1-Click Local Import below.")),
           buildTitle && (React.createElement(ui.PanelSection, { title: `Building ${buildTitle}` },
               React.createElement(ui.PanelSectionRow, null,
                   React.createElement("div", null,
@@ -157,7 +157,7 @@
                               setImportNote(`Import (${r.status}): keys=${r.keys_imported ? "yes" : "no"}, ROMs=${r.roms_found}, saves=${r.saves_copied}`);
                               refreshState();
                           });
-                      } }, "1-Click Import from EmuDeck / Yuzu / Ryujinx / Eden")),
+                      } }, "1-Click Import from Local Emulator Folders")),
               importNote && (React.createElement(ui.PanelSectionRow, null,
                   React.createElement("div", { style: { fontSize: "12px", opacity: 0.85 } }, importNote))),
               React.createElement(ui.PanelSectionRow, null,

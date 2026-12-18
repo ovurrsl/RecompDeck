@@ -49,7 +49,7 @@ class NsoHeaderInfo:
 def parse_prod_keys(keys_path: Path) -> Dict[str, bytes]:
     """
     Parse user-provided prod.keys ('key_name = hex_bytes') at runtime.
-    RecompDeck ships ZERO hardcoded Nintendo keys.
+    RecompDeck ships ZERO hardcoded proprietary keys.
     """
     if not keys_path.is_file():
         return {}
@@ -207,11 +207,11 @@ def parse_xci_or_nsp_index(container_path: Path) -> List[VfsFileSlice]:
                     nm = (str_tbl[s_off:nul] if nul != -1 else str_tbl[s_off:]).decode("utf-8", "replace")
                     out.append(VfsFileSlice(container_path, nm, data_base + d_off, d_sz))
                 return out
-    raise ValueError(f"Unsupported Switch container format: {container_path.name}")
+    raise ValueError(f"Unsupported ARM64 package container format: {container_path.name}")
 
 
 def parse_nso0_header(nso_bytes: bytes) -> NsoHeaderInfo:
-    """Parse Switch ExeFS NSO0 binary header including 32-byte BuildId and compressed text size."""
+    """Parse ExeFS NSO0 binary header including 32-byte BuildId and compressed text size."""
     if len(nso_bytes) < 0x64 or nso_bytes[:4] != NSO0_MAGIC:
         raise ValueError("Invalid NSO0 header magic")
     flags = struct.unpack_from("<I", nso_bytes, 0x0C)[0]

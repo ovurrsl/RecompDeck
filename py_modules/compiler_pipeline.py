@@ -16,7 +16,7 @@ log = logging.getLogger(__name__)
 CHUNK_FUNCTION_LIMIT = 2000
 MAX_COMPILE_WORKERS = 6  # Leave 2 threads on 8-thread Zen 2 for SteamOS UI responsiveness
 # Giant TUs (tens of MB of lifted C) can each take multiple GB of compiler
-# RAM; running several at once OOM-kills one of them (observed on BOTW
+# RAM; running several at once OOM-kills one of them (observed on a large
 # multi-module build: chunk_005 died under 6-way parallelism but compiles
 # fine alone).  Cap concurrent big-chunk compiles separately.
 BIG_CHUNK_BYTES = 28_000_000
@@ -484,7 +484,7 @@ async def compile_chunks_to_shared_lib(
         nonlocal completed
         digest = hash_chunk_source(chunk_c)
         # Oversized TUs (giant lifted functions) make -O3/-O1 superlinear in
-        # both time and RAM (BOTW chunk_006.c: 48 MB, >15 min unfinished at
+        # both time and RAM (large chunk_006.c: 48 MB, >15 min unfinished at
         # -O3, >5 min at -O1; -O0 finished in ~6 min). Drop those to -O0;
         # normal chunks keep full -O3.
         chunk_bytes = chunk_c.stat().st_size

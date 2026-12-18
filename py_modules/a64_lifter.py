@@ -4234,7 +4234,7 @@ def lift_arm64_text_to_c(
         ))
         lines.insert(0, "uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp);")
         # NOTE: sibling declarations are NOT emitted per function — that made
-        # output O(F^2) (~50k decls x 50k functions at BOTW scale) and OOMed
+        # output O(F^2) (~50k decls x 50k functions at large multi-module scale) and OOMed
         # the Deck. The first function carries the full decl block, and
         # partition_functions_to_chunks prepends it once per chunk file.
         lines.extend(body_lines)

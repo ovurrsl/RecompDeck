@@ -32,7 +32,7 @@ SKIP_AUDIT_DIRS = {"node_modules", ".git", "target", "__pycache__", "external_re
 
 
 def audit_tree_hygiene(repo_root: Path) -> List[Path]:
-    """Scan workspace for forbidden proprietary keys, Nintendo dumps, or Win32 PE files."""
+    """Scan workspace for forbidden proprietary keys, title dumps, or Win32 PE files."""
     violations: List[Path] = []
     for p in repo_root.rglob("*"):
         if any(part in SKIP_AUDIT_DIRS for part in p.relative_to(repo_root).parts):

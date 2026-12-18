@@ -396,7 +396,7 @@ def restore_save_archive(archive_path: Path, dest_root: Path) -> None:
 
 
 def import_external_save(source_dir: Path, target_save_dir: Path) -> int:
-    """1-click Save Importer from Eden/Ryujinx/Yuzu/Switch save directories."""
+    """1-click Save Importer from existing local emulator save directories."""
     if not source_dir.is_dir():
         return 0
     target_save_dir.mkdir(parents=True, exist_ok=True)
