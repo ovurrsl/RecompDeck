@@ -5997,6 +5997,8 @@ int main() {
         self.assertIn("MarkHostZcRange(gpu,", cpp_src)
         self.assertIn("MarkHostZcHotPages(gpu, start_va, len)", cpp_src)
         self.assertIn("zc_last_chunk_base", cpp_src)
+        self.assertIn("host_chunk_l1", cpp_src)
+        self.assertIn("zc_mark_l1", cpp_src)
         self.assertIn("host_mem_chunks", cpp_src)
         self.assertIn("zero_copy init en=%d fn=%d", cpp_src)
         self.assertIn("zero_copy stats#", cpp_src)

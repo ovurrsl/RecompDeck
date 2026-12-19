@@ -856,8 +856,19 @@ struct EdenVkMaxwellGpu {
     VkDeviceSize min_ubo_align = 256ULL;
     VkDeviceSize min_host_import_align = 4096ULL;
     std::unordered_map<uint64_t, HostMemChunk> host_mem_chunks;
+    struct HostChunkL1Entry {
+        uint64_t chunk_base = ~0ULL;
+        HostMemChunk *ptr = nullptr;
+    };
+    std::array<HostChunkL1Entry, 64> host_chunk_l1{};
     uint64_t zc_last_chunk_base = ~0ULL;
     VkBuffer zc_last_chunk_buf = VK_NULL_HANDLE;
+    struct ZcMarkL1Entry {
+        uint64_t page = ~0ULL;
+        uint64_t lo = 0ULL;
+        uint64_t hi = 0ULL;
+    };
+    std::array<ZcMarkL1Entry, 64> zc_mark_l1{};
     std::unordered_map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> host_zc_used_by_page;
     std::vector<std::pair<uint64_t, uint64_t>> host_zc_used_large;
     uint64_t zc_last_mark_va = 0ULL;
@@ -3830,6 +3841,7 @@ void InvalidateBatchRingCaches(EdenVkMaxwellGpu *gpu) noexcept {
     gpu->batch_ssbo_page_mask.Reset();
     gpu->host_zc_used_by_page.clear();
     gpu->host_zc_used_large.clear();
+    gpu->zc_mark_l1.fill({});
     gpu->zc_last_mark_va = 0ULL;
     gpu->zc_last_mark_len = 0ULL;
     gpu->zc_used_min_va = ~0ULL;
@@ -3938,9 +3950,28 @@ inline void MarkHostZcRange(EdenVkMaxwellGpu *gpu, uint64_t va, uint64_t len) {
         return;
     }
     for (uint64_t p = p0; p <= p1; ++p) {
+        const size_t l1_idx = static_cast<size_t>((p ^ (p >> 6)) & 63ULL);
+        auto &l1 = gpu->zc_mark_l1[l1_idx];
+        const uint64_t p_lo = (p == p0) ? va : (p << 16);
+        const uint64_t p_hi = (p == p1) ? end_va : ((p + 1ULL) << 16);
+        if (l1.page == p && p_lo >= l1.lo && p_hi <= l1.hi) continue;
         auto &vec = gpu->host_zc_used_by_page[p];
-        if (!vec.empty() && vec.back().first == va && vec.back().second == len) continue;
+        if (!vec.empty() && vec.back().first == va && vec.back().second == len) {
+            if (l1.page == p && p_lo <= l1.hi && p_hi >= l1.lo) {
+                if (p_lo < l1.lo) l1.lo = p_lo;
+                if (p_hi > l1.hi) l1.hi = p_hi;
+            } else {
+                l1 = {p, p_lo, p_hi};
+            }
+            continue;
+        }
         vec.emplace_back(va, len);
+        if (l1.page == p && p_lo <= l1.hi && p_hi >= l1.lo) {
+            if (p_lo < l1.lo) l1.lo = p_lo;
+            if (p_hi > l1.hi) l1.hi = p_hi;
+        } else {
+            l1 = {p, p_lo, p_hi};
+        }
     }
 }
 
@@ -5299,7 +5330,24 @@ bool TryBindHostZeroCopy(
         out_off = static_cast<VkDeviceSize>(chunk_off);
         return true;
     }
+    const size_t ch_l1_idx = static_cast<size_t>(((chunk_base >> 20) ^ (chunk_base >> 26)) & 63ULL);
+    auto &ch_l1 = gpu->host_chunk_l1[ch_l1_idx];
+    if (ch_l1.chunk_base == chunk_base && ch_l1.ptr != nullptr) {
+        if (ch_l1.ptr->failed) {
+            if (GpuTraceEnabled()) gpu->zc_miss_import++;
+            return false;
+        }
+        if (ch_l1.ptr->buf != VK_NULL_HANDLE) {
+            if (GpuTraceEnabled()) gpu->zc_hits++;
+            gpu->zc_last_chunk_base = chunk_base;
+            gpu->zc_last_chunk_buf = ch_l1.ptr->buf;
+            out_buf = ch_l1.ptr->buf;
+            out_off = static_cast<VkDeviceSize>(chunk_off);
+            return true;
+        }
+    }
     auto &chunk = gpu->host_mem_chunks[chunk_base];
+    ch_l1 = {chunk_base, &chunk};
     if (chunk.failed) {
         if (GpuTraceEnabled()) gpu->zc_miss_import++;
         return false;
@@ -15611,6 +15659,9 @@ extern "C" void edenvk_maxwell_gpu_destroy(EdenVkMaxwellGpu *gpu) {
             if (ch.mem) vkFreeMemory(dev, ch.mem, nullptr);
         }
         gpu->host_mem_chunks.clear();
+        gpu->host_chunk_l1.fill({});
+        gpu->zc_last_chunk_base = ~0ULL;
+        gpu->zc_last_chunk_buf = VK_NULL_HANDLE;
         for (auto &[_, tex] : gpu->texture_cache) {
             DestroyCachedTexture(dev, gpu->allocator, tex);
         }
