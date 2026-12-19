@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
 import shutil
 import socket
 import subprocess
@@ -24,7 +23,6 @@ from scripts.build_win_runner import discover_zig
 
 RUNNER_DIR = REPO_ROOT / "native_runner"
 DECK_HW_DIR = RUNNER_DIR / "deck_hw"
-GPU_DIR = RUNNER_DIR / "gpu_edenvk"
 SRC_DIR = RUNNER_DIR / "src"
 
 
@@ -38,44 +36,6 @@ def _find_host_c_compiler() -> list[str]:
         return [str(zig_bin), "cc"]
     except FileNotFoundError:
         return []
-
-
-def _lines_outside_win32_guard(src_text: str) -> list[tuple[int, str]]:
-    """Return (line_no, line) for lines active when _WIN32 is NOT defined."""
-    active: list[tuple[int, str]] = []
-    # Stack entries: (is_win32_block, in_else_branch)
-    stack: list[tuple[bool, bool]] = []
-    win32_depth = 0
-    for idx, line in enumerate(src_text.splitlines(), start=1):
-        stripped = line.strip()
-        if re.match(r"^#\s*ifdef\s+_WIN32\b", stripped) or re.match(
-            r"^#\s*if\s+defined\s*\(\s*_WIN32\s*\)", stripped
-        ):
-            stack.append((True, False))
-            win32_depth += 1
-            continue
-        if re.match(r"^#\s*ifndef\s+_WIN32\b", stripped) or re.match(
-            r"^#\s*if\s+!\s*defined\s*\(\s*_WIN32\s*\)", stripped
-        ):
-            stack.append((False, False))
-            continue
-        if re.match(r"^#\s*if\b", stripped):
-            stack.append((False, False))
-            continue
-        if re.match(r"^#\s*else\b", stripped) and stack:
-            is_win32, in_else = stack[-1]
-            if is_win32 and not in_else:
-                win32_depth -= 1
-                stack[-1] = (True, True)
-            continue
-        if re.match(r"^#\s*endif\b", stripped) and stack:
-            is_win32, in_else = stack.pop()
-            if is_win32 and not in_else:
-                win32_depth -= 1
-            continue
-        if win32_depth == 0:
-            active.append((idx, line))
-    return active
 
 
 class TestSteamOSPerfProfiles(unittest.TestCase):
@@ -448,12 +408,10 @@ int main(int argc, char **argv) {
         self.assertEqual(dev_host["vrr"], 0)
         self.assertEqual(dev_host["hdr"], 0)
 
-    def test_source_wiring_and_win32_only_keyboard_hid(self) -> None:
+    def test_source_wiring(self) -> None:
         dock_h = (DECK_HW_DIR / "dock_monitor.h").read_text(encoding="utf-8")
         dock_c = (DECK_HW_DIR / "dock_monitor.c").read_text(encoding="utf-8")
         main_c = (SRC_DIR / "main.c").read_text(encoding="utf-8")
-        deck_input_c = (DECK_HW_DIR / "deck_input.c").read_text(encoding="utf-8")
-        gpu_edenvk_c = (GPU_DIR / "gpu_edenvk.c").read_text(encoding="utf-8")
 
         for sym in (
             "DeckDeviceProfile",
@@ -496,25 +454,6 @@ int main(int argc, char **argv) {
         ):
             self.assertIn(json_key, main_c)
         self.assertIn("[deck-hw]", main_c)
-
-        # Verify keyboard -> HID translation is strictly guarded by #ifdef _WIN32
-        for path_label, text in (
-            ("gpu_edenvk.c", gpu_edenvk_c),
-            ("main.c", main_c),
-            ("deck_input.c", deck_input_c),
-        ):
-            non_win32 = "\n".join(line for _, line in _lines_outside_win32_guard(text))
-            self.assertNotIn(
-                "SDL_GetKeyboardState",
-                non_win32,
-                msg=f"{path_label} must guard SDL_GetKeyboardState with #ifdef _WIN32",
-            )
-            self.assertNotIn(
-                "get_keyboard_state",
-                non_win32,
-                msg=f"{path_label} must guard get_keyboard_state with #ifdef _WIN32",
-            )
-        self.assertIn("SDL_GetKeyboardState", gpu_edenvk_c)
 
     def test_decky_plugin_steamos_ipc_and_fallback(self) -> None:
         import main as main_module

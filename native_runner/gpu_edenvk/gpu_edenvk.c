@@ -5,6 +5,7 @@
 #endif
 #include "volk/volk.h"
 #include "gpu_edenvk.h"
+#include "../deck_hw/deck_kbm_map.h"
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -186,15 +187,16 @@ typedef bool (*pfn_SDL_PollEvent)(void *event);
 typedef uint32_t *(*pfn_SDL_GetGamepads)(int *count);
 typedef void *(*pfn_SDL_OpenGamepad)(uint32_t instance_id);
 typedef void (*pfn_SDL_CloseGamepad)(void *gamepad);
+typedef uint32_t (*pfn_SDL_GetGamepadID)(void *gamepad);
 typedef bool (*pfn_SDL_GetGamepadButton)(void *gamepad, int button);
 typedef int16_t (*pfn_SDL_GetGamepadAxis)(void *gamepad, int axis);
 typedef bool (*pfn_SDL_RumbleGamepad)(void *gamepad, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms);
 typedef bool (*pfn_SDL_GamepadHasSensor)(void *gamepad, int type);
 typedef bool (*pfn_SDL_SetGamepadSensorEnabled)(void *gamepad, int type, bool enabled);
 typedef bool (*pfn_SDL_GetGamepadSensorData)(void *gamepad, int type, float *data, int num_values);
-#ifdef _WIN32
 typedef const bool *(*pfn_SDL_GetKeyboardState)(int *numkeys);
-#endif
+typedef uint32_t (*pfn_SDL_GetMouseState)(float *x, float *y);
+typedef bool (*pfn_SDL_SetWindowRelativeMouseMode)(void *window, bool enabled);
 typedef void (*pfn_SDL_free)(void *mem);
 
 typedef struct EdenVkSdlSyms {
@@ -209,15 +211,16 @@ typedef struct EdenVkSdlSyms {
     pfn_SDL_GetGamepads get_gamepads;
     pfn_SDL_OpenGamepad open_gamepad;
     pfn_SDL_CloseGamepad close_gamepad;
+    pfn_SDL_GetGamepadID get_gamepad_id;
     pfn_SDL_GetGamepadButton get_gamepad_button;
     pfn_SDL_GetGamepadAxis get_gamepad_axis;
     pfn_SDL_RumbleGamepad rumble_gamepad;
     pfn_SDL_GamepadHasSensor gamepad_has_sensor;
     pfn_SDL_SetGamepadSensorEnabled set_gamepad_sensor_enabled;
     pfn_SDL_GetGamepadSensorData get_gamepad_sensor_data;
-#ifdef _WIN32
     pfn_SDL_GetKeyboardState get_keyboard_state;
-#endif
+    pfn_SDL_GetMouseState get_mouse_state;
+    pfn_SDL_SetWindowRelativeMouseMode set_window_relative_mouse_mode;
     pfn_SDL_free sdl_free;
 } EdenVkSdlSyms;
 
@@ -265,6 +268,7 @@ static EdenVkSdlSyms *edenvk_ensure_sdl_syms(EdenVkContext *ctx) {
     edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepads", &s->get_gamepads, sizeof(s->get_gamepads));
     edenvk_load_sym(ctx->sdl_lib, "SDL_OpenGamepad", &s->open_gamepad, sizeof(s->open_gamepad));
     edenvk_load_sym(ctx->sdl_lib, "SDL_CloseGamepad", &s->close_gamepad, sizeof(s->close_gamepad));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepadID", &s->get_gamepad_id, sizeof(s->get_gamepad_id));
     edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepadButton", &s->get_gamepad_button,
                     sizeof(s->get_gamepad_button));
     edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepadAxis", &s->get_gamepad_axis,
@@ -277,10 +281,11 @@ static EdenVkSdlSyms *edenvk_ensure_sdl_syms(EdenVkContext *ctx) {
                     sizeof(s->set_gamepad_sensor_enabled));
     edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepadSensorData", &s->get_gamepad_sensor_data,
                     sizeof(s->get_gamepad_sensor_data));
-#ifdef _WIN32
     edenvk_load_sym(ctx->sdl_lib, "SDL_GetKeyboardState", &s->get_keyboard_state,
                     sizeof(s->get_keyboard_state));
-#endif
+    edenvk_load_sym(ctx->sdl_lib, "SDL_GetMouseState", &s->get_mouse_state, sizeof(s->get_mouse_state));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_SetWindowRelativeMouseMode", &s->set_window_relative_mouse_mode,
+                    sizeof(s->set_window_relative_mouse_mode));
     edenvk_load_sym(ctx->sdl_lib, "SDL_free", &s->sdl_free, sizeof(s->sdl_free));
 
     ctx->sdl_syms = s;
@@ -1100,6 +1105,19 @@ static int32_t edenvk_clamp_stick_i32(int32_t v) {
     return v;
 }
 
+/* Mouse-as-right-stick is opt-in: it captures the pointer (relative mode). */
+static bool edenvk_mouse_stick_enabled(void) {
+    const char *v = getenv("RECOMPDECK_MOUSE_STICK");
+    return v != NULL && v[0] == '1';
+}
+
+static float edenvk_mouse_scale(void) {
+    const char *v = getenv("RECOMPDECK_MOUSE_SCALE");
+    if (v == NULL || v[0] == '\0') return DECK_KBM_DEFAULT_MOUSE_SCALE;
+    float f = strtof(v, NULL);
+    return (f > 0.0f && f < 100000.0f) ? f : DECK_KBM_DEFAULT_MOUSE_SCALE;
+}
+
 static int edenvk_poll_events_unlocked(
     EdenVkContext *ctx,
     uint64_t *out_buttons,
@@ -1117,6 +1135,9 @@ static int edenvk_poll_events_unlocked(
     int has_win_size = 0;
     uint32_t win_w = 0u;
     uint32_t win_h = 0u;
+    float mouse_dx = 0.0f;
+    float mouse_dy = 0.0f;
+    const bool mouse_stick = edenvk_mouse_stick_enabled();
     if (syms->poll_event) {
         union { uint64_t align[16]; uint8_t bytes[128]; } ev;
         memset(&ev, 0, sizeof(ev));
@@ -1138,10 +1159,18 @@ static int edenvk_poll_events_unlocked(
                 win_h = (ph > 0) ? (uint32_t)ph : 0u;
                 has_win_size = 1;
                 resize_needed = 1u;
-            } else if (ev_type == 0x650u && syms->open_gamepad) {
-                /* SDL_EVENT_GAMEPAD_ADDED */
+            } else if (ev_type == 0x400u) {
+                /* SDL_EVENT_MOUSE_MOTION: xrel/yrel floats at offsets 36/40 */
+                float xrel = 0.0f;
+                float yrel = 0.0f;
+                memcpy(&xrel, ev.bytes + 36, 4);
+                memcpy(&yrel, ev.bytes + 40, 4);
+                mouse_dx += xrel;
+                mouse_dy += yrel;
+            } else if (ev_type == 0x653u && syms->open_gamepad) {
+                /* SDL_EVENT_GAMEPAD_ADDED: SDL_JoystickID `which` follows the u64 timestamp */
                 uint32_t which = 0;
-                memcpy(&which, ev.bytes + 8, 4);
+                memcpy(&which, ev.bytes + 16, 4);
                 if (which != 0u) {
                     pthread_mutex_lock(&g_edenvk_gamepad_mtx);
                     if (!ctx->sdl_gamepad) {
@@ -1152,15 +1181,19 @@ static int edenvk_poll_events_unlocked(
                     }
                     pthread_mutex_unlock(&g_edenvk_gamepad_mtx);
                 }
-            } else if (ev_type == 0x651u) {
-                /* SDL_EVENT_GAMEPAD_REMOVED */
+            } else if (ev_type == 0x654u) {
+                /* SDL_EVENT_GAMEPAD_REMOVED: only drop the pad we are using */
+                uint32_t which = 0;
+                memcpy(&which, ev.bytes + 16, 4);
                 pthread_mutex_lock(&g_edenvk_gamepad_mtx);
-                if (ctx->sdl_gamepad && syms->close_gamepad) {
-                    syms->close_gamepad(ctx->sdl_gamepad);
+                bool is_active = ctx->sdl_gamepad != NULL &&
+                                 (!syms->get_gamepad_id || syms->get_gamepad_id(ctx->sdl_gamepad) == which);
+                if (is_active) {
+                    if (syms->close_gamepad) syms->close_gamepad(ctx->sdl_gamepad);
+                    ctx->sdl_gamepad = NULL;
+                    ctx->has_accel_sensor = false;
+                    ctx->has_gyro_sensor = false;
                 }
-                ctx->sdl_gamepad = NULL;
-                ctx->has_accel_sensor = false;
-                ctx->has_gyro_sensor = false;
                 pthread_mutex_unlock(&g_edenvk_gamepad_mtx);
             }
         }
@@ -1233,46 +1266,26 @@ static int edenvk_poll_events_unlocked(
         }
     }
     pthread_mutex_unlock(&g_edenvk_gamepad_mtx);
-#ifdef _WIN32
-    if (syms->get_keyboard_state) {
-        int numkeys = 0;
-        const bool *kb = syms->get_keyboard_state(&numkeys);
-        if (kb && numkeys > 0) {
-            int32_t kb_lx = 0;
-            int32_t kb_ly = 0;
-            if (82 < numkeys && kb[82]) mask |= (1ULL << 13); /* Up -> DPad Up */
-            if (81 < numkeys && kb[81]) mask |= (1ULL << 15); /* Down -> DPad Down */
-            if (80 < numkeys && kb[80]) mask |= (1ULL << 12); /* Left -> DPad Left */
-            if (79 < numkeys && kb[79]) mask |= (1ULL << 14); /* Right -> DPad Right */
-            if ((40 < numkeys && kb[40]) || (44 < numkeys && kb[44]) ||
-                (29 < numkeys && kb[29]) || (14 < numkeys && kb[14])) {
-                mask |= (1ULL << 0); /* Enter/Space/Z/K -> A */
-            }
-            if ((41 < numkeys && kb[41]) || (27 < numkeys && kb[27]) ||
-                (13 < numkeys && kb[13])) {
-                mask |= (1ULL << 1); /* Esc/X/J -> B */
-            }
-            if ((6 < numkeys && kb[6]) || (12 < numkeys && kb[12])) {
-                mask |= (1ULL << 2); /* C/I -> X */
-            }
-            if ((25 < numkeys && kb[25]) || (24 < numkeys && kb[24])) {
-                mask |= (1ULL << 3); /* V/U -> Y */
-            }
-            if (20 < numkeys && kb[20]) mask |= (1ULL << 6);  /* Q -> L */
-            if (8 < numkeys && kb[8])   mask |= (1ULL << 7);  /* E -> R */
-            if (30 < numkeys && kb[30]) mask |= (1ULL << 8);  /* 1 -> ZL */
-            if (32 < numkeys && kb[32]) mask |= (1ULL << 9);  /* 3 -> ZR */
-            if (43 < numkeys && kb[43]) mask |= (1ULL << 10); /* Tab -> Plus */
-            if (42 < numkeys && kb[42]) mask |= (1ULL << 11); /* Backspace -> Minus */
-            if (26 < numkeys && kb[26]) kb_ly += 32767; /* W */
-            if (22 < numkeys && kb[22]) kb_ly -= 32767; /* S */
-            if (4 < numkeys && kb[4])   kb_lx -= 32767; /* A */
-            if (7 < numkeys && kb[7])   kb_lx += 32767; /* D */
-            if (kb_lx != 0) lx = edenvk_clamp_stick_i32(lx + kb_lx);
-            if (kb_ly != 0) ly = edenvk_clamp_stick_i32(ly + kb_ly);
+    {
+        DeckKbmPad kbm = { mask, lx, ly, rx, ry };
+        if (syms->get_keyboard_state) {
+            int numkeys = 0;
+            const bool *kb = syms->get_keyboard_state(&numkeys);
+            deck_kbm_apply_keyboard(kb, numkeys, &kbm);
         }
+        if (mouse_stick) {
+            if (ctx->sdl_window && syms->set_window_relative_mouse_mode && !ctx->mouse_relative_mode) {
+                ctx->mouse_relative_mode = syms->set_window_relative_mouse_mode(ctx->sdl_window, true);
+            }
+            uint32_t mouse_buttons = syms->get_mouse_state ? syms->get_mouse_state(NULL, NULL) : 0u;
+            deck_kbm_apply_mouse(mouse_dx, mouse_dy, mouse_buttons, edenvk_mouse_scale(), &kbm);
+        }
+        mask = kbm.buttons;
+        lx = kbm.lx;
+        ly = kbm.ly;
+        rx = kbm.rx;
+        ry = kbm.ry;
     }
-#endif
     int changed = 0;
     pthread_mutex_lock(&g_edenvk_input_mtx);
     if (resize_needed) {
