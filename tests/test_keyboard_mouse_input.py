@@ -10,6 +10,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DECK_HW_DIR = REPO_ROOT / "native_runner" / "deck_hw"
 
 HARNESS = r"""
+#include <math.h>
 #include <stdio.h>
 #include "deck_kbm_map.h"
 
@@ -62,7 +63,7 @@ int main(void) {
     deck_kbm_apply_mouse(1.0e9f, 1.0e9f, 0u, 1000.0f, &big);
     CHECK(big.rx == 32767 && big.ry == -32767);
     DeckKbmPad nan_pad = {0, 0, 0, 0, 0};
-    float nan_v = 0.0f / 0.0f;
+    float nan_v = NAN;
     deck_kbm_apply_mouse(nan_v, nan_v, 0u, 1000.0f, &nan_pad);
     CHECK(nan_pad.rx == 0 && nan_pad.ry == 0);
     DeckKbmPad def = {0, 0, 0, 0, 0};
@@ -90,7 +91,7 @@ class KeyboardMouseMappingTests(unittest.TestCase):
             exe = Path(td) / "kbm_test"
             src.write_text(HARNESS, encoding="utf-8")
             subprocess.run(
-                [cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-div-by-zero",
+                [cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
                  f"-I{DECK_HW_DIR}", str(src), "-o", str(exe)],
                 check=True, timeout=120,
             )

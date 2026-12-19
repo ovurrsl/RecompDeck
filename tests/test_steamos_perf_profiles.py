@@ -23,7 +23,6 @@ from scripts.build_win_runner import discover_zig
 
 RUNNER_DIR = REPO_ROOT / "native_runner"
 DECK_HW_DIR = RUNNER_DIR / "deck_hw"
-GPU_DIR = RUNNER_DIR / "gpu_edenvk"
 SRC_DIR = RUNNER_DIR / "src"
 
 
@@ -455,7 +454,6 @@ int main(int argc, char **argv) {
         ):
             self.assertIn(json_key, main_c)
         self.assertIn("[deck-hw]", main_c)
-
 
     def test_decky_plugin_steamos_ipc_and_fallback(self) -> None:
         import main as main_module

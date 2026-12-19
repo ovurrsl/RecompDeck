@@ -187,6 +187,7 @@ typedef bool (*pfn_SDL_PollEvent)(void *event);
 typedef uint32_t *(*pfn_SDL_GetGamepads)(int *count);
 typedef void *(*pfn_SDL_OpenGamepad)(uint32_t instance_id);
 typedef void (*pfn_SDL_CloseGamepad)(void *gamepad);
+typedef uint32_t (*pfn_SDL_GetGamepadID)(void *gamepad);
 typedef bool (*pfn_SDL_GetGamepadButton)(void *gamepad, int button);
 typedef int16_t (*pfn_SDL_GetGamepadAxis)(void *gamepad, int axis);
 typedef bool (*pfn_SDL_RumbleGamepad)(void *gamepad, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms);
@@ -210,6 +211,7 @@ typedef struct EdenVkSdlSyms {
     pfn_SDL_GetGamepads get_gamepads;
     pfn_SDL_OpenGamepad open_gamepad;
     pfn_SDL_CloseGamepad close_gamepad;
+    pfn_SDL_GetGamepadID get_gamepad_id;
     pfn_SDL_GetGamepadButton get_gamepad_button;
     pfn_SDL_GetGamepadAxis get_gamepad_axis;
     pfn_SDL_RumbleGamepad rumble_gamepad;
@@ -266,6 +268,7 @@ static EdenVkSdlSyms *edenvk_ensure_sdl_syms(EdenVkContext *ctx) {
     edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepads", &s->get_gamepads, sizeof(s->get_gamepads));
     edenvk_load_sym(ctx->sdl_lib, "SDL_OpenGamepad", &s->open_gamepad, sizeof(s->open_gamepad));
     edenvk_load_sym(ctx->sdl_lib, "SDL_CloseGamepad", &s->close_gamepad, sizeof(s->close_gamepad));
+    edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepadID", &s->get_gamepad_id, sizeof(s->get_gamepad_id));
     edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepadButton", &s->get_gamepad_button,
                     sizeof(s->get_gamepad_button));
     edenvk_load_sym(ctx->sdl_lib, "SDL_GetGamepadAxis", &s->get_gamepad_axis,
@@ -1179,14 +1182,18 @@ static int edenvk_poll_events_unlocked(
                     pthread_mutex_unlock(&g_edenvk_gamepad_mtx);
                 }
             } else if (ev_type == 0x654u) {
-                /* SDL_EVENT_GAMEPAD_REMOVED */
+                /* SDL_EVENT_GAMEPAD_REMOVED: only drop the pad we are using */
+                uint32_t which = 0;
+                memcpy(&which, ev.bytes + 16, 4);
                 pthread_mutex_lock(&g_edenvk_gamepad_mtx);
-                if (ctx->sdl_gamepad && syms->close_gamepad) {
-                    syms->close_gamepad(ctx->sdl_gamepad);
+                bool is_active = ctx->sdl_gamepad != NULL &&
+                                 (!syms->get_gamepad_id || syms->get_gamepad_id(ctx->sdl_gamepad) == which);
+                if (is_active) {
+                    if (syms->close_gamepad) syms->close_gamepad(ctx->sdl_gamepad);
+                    ctx->sdl_gamepad = NULL;
+                    ctx->has_accel_sensor = false;
+                    ctx->has_gyro_sensor = false;
                 }
-                ctx->sdl_gamepad = NULL;
-                ctx->has_accel_sensor = false;
-                ctx->has_gyro_sensor = false;
                 pthread_mutex_unlock(&g_edenvk_gamepad_mtx);
             }
         }
