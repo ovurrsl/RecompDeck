@@ -46,29 +46,6 @@ class NsoHeaderInfo:
     is_data_compressed: bool = False
 
 
-def parse_prod_keys(keys_path: Path) -> Dict[str, bytes]:
-    """
-    Parse user-provided prod.keys ('key_name = hex_bytes') at runtime.
-    RecompDeck ships ZERO hardcoded proprietary keys.
-    """
-    if not keys_path.is_file():
-        return {}
-    keys: Dict[str, bytes] = {}
-    for raw_line in keys_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.split("#", 1)[0].split(";", 1)[0].strip()
-        if "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        key_name = k.strip().lower()
-        hex_str = v.strip()
-        if key_name and len(hex_str) % 2 == 0:
-            try:
-                keys[key_name] = bytes.fromhex(hex_str)
-            except ValueError:
-                continue
-    return keys
-
-
 _NATIVE_LZ4 = False
 
 

@@ -21,7 +21,6 @@ from py_modules.compiler_pipeline import (
     partition_functions_to_chunks,
 )
 from py_modules.diagnostics import harvest_blackbox_shm
-from py_modules.lan_archive import start_web_dropzone_server
 from py_modules.ldn_discovery import (
     LdnRoomBeacon,
     broadcast_ldn_beacon,
@@ -389,7 +388,7 @@ class TestMasterEndToEnd(unittest.TestCase):
 
             asyncio.run(_test_ldn_udp())
 
-    def test_recompforge_rust_cli_refuses_pc_exec_and_streams_over_lan(self) -> None:
+    def test_recompforge_rust_cli_refuses_pc_exec(self) -> None:
         if shutil.which("cargo") is None:
             self.skipTest("cargo is not installed on this host")
         subprocess.run(["cargo", "build"], cwd=str(RECOMPFORGE_DIR), check=True)
@@ -400,45 +399,15 @@ class TestMasterEndToEnd(unittest.TestCase):
         refused = subprocess.run([str(forge_bin), "--run", "0100000000010000"], capture_output=True, text=True)
         self.assertEqual(refused.returncode, 2)
 
-        async def _stream_push() -> None:
-            with tempfile.TemporaryDirectory() as tmp:
-                tmp_path = Path(tmp)
-                pkg = tmp_path / "0100000000010000.tar.zst"
-                pkg.write_bytes(b"FORGE_BUILT_PACKAGE_ZST")
-                uploads = tmp_path / "deck_uploads"
-
-                srv = await start_web_dropzone_server(uploads, host="127.0.0.1", port=0)
-                port = srv.sockets[0].getsockname()[1]
-                try:
-                    push_res = await asyncio.to_thread(
-                        subprocess.run,
-                        [str(forge_bin), "--push", f"127.0.0.1:{port}", str(pkg)],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    self.assertEqual(push_res.returncode, 0, msg=push_res.stderr)
-                    self.assertEqual((uploads / pkg.name).read_bytes(), b"FORGE_BUILT_PACKAGE_ZST")
-                finally:
-                    srv.close()
-                    await srv.wait_closed()
-
-        asyncio.run(_stream_push())
-
     def test_lz4_nso0_websocket_8485_plugin_park_and_decky_zip(self) -> None:
         from py_modules.diagnostics import HleSpoofRegistry, start_live_console_server
-        from py_modules.nsp_vfs import VfsFileSlice, extract_nso_text, parse_prod_keys
+        from py_modules.nsp_vfs import VfsFileSlice, extract_nso_text
         from scripts.package_decky_plugin import MAX_PLUGIN_ZIP_BYTES, build_decky_plugin_zip
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
 
-            # 1. LZ4-compressed NSO0 extraction + user prod.keys parser
-            keys_file = tmp_path / "user_keys.txt"
-            keys_file.write_text("# user dump\nheader_key = 00112233445566778899aabbccddeeff\n", encoding="utf-8")
-            parsed_keys = parse_prod_keys(keys_file)
-            self.assertEqual(parsed_keys["header_key"], bytes.fromhex("00112233445566778899aabbccddeeff"))
-
+            # 1. LZ4-compressed NSO0 extraction
             lz4_stream = bytes([0x40, 0x1F, 0x20, 0x03, 0xD5, 0x04, 0x00])  # 2x ARM64 NOP (8 bytes)
             nso_hdr = bytearray(0x100)
             nso_hdr[0:4] = b"NSO0"
@@ -454,12 +423,12 @@ class TestMasterEndToEnd(unittest.TestCase):
             async def _ws_check() -> None:
                 shm_file = tmp_path / "ws_bb.bin"
                 spoofs = HleSpoofRegistry()
-                srv = await start_live_console_server(shm_file, spoofs, host="127.0.0.1", port=0)
+                srv = await start_live_console_server(shm_file, spoofs, token="test-session-token", host="127.0.0.1", port=0)
                 port = srv.sockets[0].getsockname()[1]
                 try:
                     reader, writer = await asyncio.open_connection("127.0.0.1", port)
                     req = (
-                        "GET /ws HTTP/1.1\r\n"
+                        "GET /ws?token=test-session-token HTTP/1.1\r\n"
                         f"Host: 127.0.0.1:{port}\r\n"
                         "Upgrade: websocket\r\n"
                         "Connection: Upgrade\r\n"
