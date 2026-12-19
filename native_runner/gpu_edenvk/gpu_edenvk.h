@@ -92,6 +92,7 @@ typedef struct EdenVkContext {
     float last_accel_g[3];
     uint64_t last_sensor_ns;
     bool last_sensor_valid;
+    bool mouse_relative_mode;
 } EdenVkContext;
 
 typedef struct EdenVkSixAxisSample {

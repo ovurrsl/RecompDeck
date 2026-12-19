@@ -86,7 +86,8 @@ HDRS := \
 	deck_hw/deck_input.h \
 	deck_hw/deck_audio_out.h \
 	deck_hw/virtual_clock.h \
-	deck_hw/swkbd_osk.h
+	deck_hw/swkbd_osk.h \
+	deck_hw/deck_kbm_map.h
 
 C_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(SRCS))
 TP_C_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(THIRD_PARTY_CSRCS))
