@@ -5,6 +5,9 @@ Native `ARM64 -> x86_64` static recompilation engine and **Decky Loader** plugin
 > [!NOTE]
 > This project is in early development (`v0.0.1-dev`). End-user builds target only the three SteamOS devices listed above; recompilation runs locally on-device with full SteamOS / Gamescope performance control integration.
 
+## Input Policy
+RecompDeck does not handle keys, firmware, or decryption. It accepts only game folders that you have already extracted yourself; it does not accept container packages or network uploads.
+
 ## Target Devices
 - **Steam Deck LCD (800p / 60Hz):** Native Zen 2 compilation, RADV Vulkan, live Dock transitions, Dual-LRA haptics, and Gamescope TDP/FPS control.
 - **Steam Deck OLED (90Hz / HDR):** OLED panel timing, power profile tuning, and high-refresh-rate frame pacing.
