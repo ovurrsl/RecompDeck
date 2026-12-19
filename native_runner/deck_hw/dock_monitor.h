@@ -58,7 +58,14 @@ typedef struct DockState {
     SteamOSTelemetry telemetry;
     uint64_t telemetry_last_poll_ns;
     uint64_t dock_last_poll_ns;
+    /* Debounce: a detected change must stay stable for DOCK_DEBOUNCE_NS before it is applied. */
+    bool dock_pending_valid;
+    bool dock_pending_state;
+    uint64_t dock_pending_since_ns;
+    bool dock_state_applied_once;
 } DockState;
+
+#define DOCK_DEBOUNCE_NS 2000000000ULL
 
 typedef DockState DeckDisplayState;
 

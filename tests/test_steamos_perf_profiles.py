@@ -1131,9 +1131,17 @@ int main(int argc, char **argv) {
         &st, 1500000000ULL, drm_hdmi_connected, true, 0u, false, &changed), 16);
     CHECK(!changed, 17);
 
-    /* +1.0s with HDMI-A-1 connected switches to 1080p + FSR + P2 demotion */
+    /* HDMI-A-1 appears at 2.0s: the change is pending until it stays stable for 2s */
     CHECK(dock_poll_external_display_from_root(
-        &st, 2000000000ULL, drm_hdmi_connected, true, 0u, false, &changed), 18);
+        &st, 2000000000ULL, drm_hdmi_connected, true, 0u, false, &changed), 46);
+    CHECK(!changed && !st.external_display_connected, 47);
+    CHECK(dock_poll_external_display_from_root(
+        &st, 3000000000ULL, drm_hdmi_connected, true, 0u, false, &changed), 48);
+    CHECK(!changed && !st.external_display_connected, 49);
+
+    /* Stable for 2.0s: switches to 1080p + FSR + P2 demotion */
+    CHECK(dock_poll_external_display_from_root(
+        &st, 4000000000ULL, drm_hdmi_connected, true, 0u, false, &changed), 18);
     CHECK(changed && st.external_display_connected, 19);
     CHECK(st.render_width == 1920u && st.render_height == 1080u, 20);
     CHECK(st.fsr_enabled && st.builtin_demoted_to_p2, 21);
@@ -1153,9 +1161,20 @@ int main(int argc, char **argv) {
     hle_oe_set_docked_mode(true);
     CHECK(hle_internal_oe_pop_msg(&dummy) == 0, 29);
 
-    /* Undock transition 1 -> 0 */
+    /* A short unplug (cable wiggle) that comes back within 2s changes nothing */
     CHECK(dock_poll_external_display_from_root(
-        &st, 3000000000ULL, drm_disconnected, true, 0u, false, &changed), 30);
+        &st, 5000000000ULL, drm_disconnected, true, 0u, false, &changed), 50);
+    CHECK(!changed && st.external_display_connected, 51);
+    CHECK(dock_poll_external_display_from_root(
+        &st, 6000000000ULL, drm_hdmi_connected, true, 0u, false, &changed), 52);
+    CHECK(!changed && st.external_display_connected, 53);
+
+    /* Undock transition 1 -> 0 after 2s of stable disconnection */
+    CHECK(dock_poll_external_display_from_root(
+        &st, 7000000000ULL, drm_disconnected, true, 0u, false, &changed), 54);
+    CHECK(!changed && st.external_display_connected, 55);
+    CHECK(dock_poll_external_display_from_root(
+        &st, 9000000000ULL, drm_disconnected, true, 0u, false, &changed), 30);
     CHECK(changed && !st.external_display_connected, 31);
     CHECK(st.render_width == 1280u && st.render_height == 800u, 32);
     CHECK(!st.fsr_enabled && !st.builtin_demoted_to_p2, 33);
@@ -1179,6 +1198,15 @@ int main(int argc, char **argv) {
     CHECK(query_am_u32(5u) == 0u && query_am_u32(6u) == 0u, 44);
     CHECK(pop_oe_msg() == 30u && pop_oe_msg() == 31u, 45);
 #endif
+
+    /* A console profile without an internal panel always reports docked, without debounce */
+    DockState console;
+    dock_state_init(&console);
+    console.device_profile = DECK_PROFILE_STEAM_MACHINE_2026;
+    CHECK(dock_poll_external_display_from_root(
+        &console, 1000000000ULL, drm_disconnected, false, 0u, false, &changed), 56);
+    CHECK(changed && console.external_display_connected, 57);
+    CHECK(console.render_width == 1920u && console.render_height == 1080u, 58);
 
     munmap(arena, (size_t)arena_sz);
     printf("LIVE_DOCK_MODE_OK\n");
