@@ -964,12 +964,21 @@ class OverrideTrampolinePatchTests(unittest.TestCase):
                 self.assertIn("-ftls-model=initial-exec", cmd)
 
     def test_override_dispatch_uses_o1_cache_and_o3(self):
-        from patch_libgame_overrides import _compile_shard, build_override_dispatch_c
+        from patch_libgame_overrides import _compile_shard, build_override_dispatch_c, build_override_globals_c
 
         src = build_override_dispatch_c([0x7100000000, 0x7100000040])
+        self.assertIn("recomp_l1_cache[1024U]", src)
         self.assertIn("recomp_lookup_cache[32768U]", src)
+        self.assertIn("recomp_lookup_fn_fast(uint64_t pc)", src)
         self.assertIn("recomp_lookup_fn(uint64_t pc)", src)
+        self.assertIn("recomp_trap_unresolved(", src)
+        self.assertIn('tls_model("initial-exec")', src)
         self.assertIn("RECOMP_UNLIKELY(api->snapshot_regs)", src)
+        self.assertIn("RECOMP_UNLIKELY(!f)", src)
+
+        g_src = build_override_globals_c(False, True)
+        self.assertIn("RECOMP_UNLIKELY(api->snapshot_regs)", g_src)
+        self.assertIn("recomp_trap_unresolved(api, pc)", g_src)
 
         with tempfile.TemporaryDirectory() as td:
             d_c = Path(td) / "override_dispatch.c"

@@ -28,7 +28,7 @@ sys.path.insert(0, str(REPO_ROOT / "py_modules"))
 from a64_lifter import (  # noqa: E402
     GUEST_TLS_BASE,
     RECOMP_CRYPTO_HELPERS_C,
-    UNRESOLVED_PC_TRAP_C,
+    UNRESOLVED_PC_TRAP_FN_C,
     build_recomp_dispatch_c,
     find_bitops_functions,
     find_crypto_dsp_functions,
@@ -217,12 +217,22 @@ def build_override_globals_c(emit_tpidr_el0: bool, emit_call_pc: bool) -> str:
         lines.append("")
     if emit_call_pc:
         lines.extend([
+            "#ifdef _MSC_VER",
+            "#define RECOMP_UNLIKELY(x) (x)",
+            "#define RECOMP_NOINLINE_COLD __declspec(noinline)",
+            "#define RECOMP_NORETURN __declspec(noreturn)",
+            "#else",
+            "#define RECOMP_UNLIKELY(x) __builtin_expect(!!(x), 0)",
+            "#define RECOMP_NOINLINE_COLD __attribute__((noinline, cold))",
+            "#define RECOMP_NORETURN __attribute__((noreturn))",
+            "#endif",
             "typedef uint64_t (*recomp_fn_t)(const RecompHostAPI_v1 *, uint64_t *, uint64_t);",
             "recomp_fn_t recomp_lookup_fn(uint64_t pc);",
+            UNRESOLVED_PC_TRAP_FN_C.rstrip("\n"),
             "uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp) {",
-            "  if (api->snapshot_regs) api->snapshot_regs(x, sp, pc);",
+            "  if (RECOMP_UNLIKELY(api->snapshot_regs)) api->snapshot_regs(x, sp, pc);",
             "  recomp_fn_t f = recomp_lookup_fn(pc);",
-            UNRESOLVED_PC_TRAP_C.rstrip("\n"),
+            "  if (RECOMP_UNLIKELY(!f)) recomp_trap_unresolved(api, pc);",
             "  return f(api, x, sp);",
             "}",
         ])
