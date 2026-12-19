@@ -123,6 +123,10 @@ static bool dock_parse_limiter_file_text(const char *text, uint32_t *out_hz) {
 void dock_state_init(DockState *state) {
     if (!state) return;
     state->external_display_connected = false;
+    state->dock_pending_valid = false;
+    state->dock_pending_state = false;
+    state->dock_pending_since_ns = 0ULL;
+    state->dock_state_applied_once = false;
     state->external_controller_present = false;
     state->builtin_demoted_to_p2 = false;
     state->render_width = 1280;
@@ -717,13 +721,20 @@ bool dock_poll_external_display_from_root(
 
     bool prev_docked = state->external_display_connected;
     bool hdmi_connected = false;
+    bool immediate = false;
     const char *force_env = getenv("RECOMPDECK_FORCE_DOCKED");
     if (force_env && force_env[0] != '\0') {
+        immediate = true;
         if (strcmp(force_env, "1") == 0) {
             hdmi_connected = true;
         } else if (strcmp(force_env, "0") == 0) {
             hdmi_connected = false;
         }
+    } else if (state->device_profile == DECK_PROFILE_STEAM_MACHINE_2026) {
+        /* No internal panel: the console always runs in docked mode. */
+        (void)drm_root;
+        hdmi_connected = true;
+        immediate = true;
     } else {
 #ifdef __linux__
         hdmi_connected = dock_detect_drm_external_display(drm_root);
@@ -732,6 +743,31 @@ bool dock_poll_external_display_from_root(
         hdmi_connected = false;
 #endif
     }
+
+    /* The first poll applies the detected state directly. Later changes must stay
+     * stable for DOCK_DEBOUNCE_NS, so a loose cable or a slow display handshake does
+     * not flip the guest between handheld and docked mode. */
+    if (!immediate && state->dock_state_applied_once) {
+        if (hdmi_connected == prev_docked) {
+            state->dock_pending_valid = false;
+        } else if (!state->dock_pending_valid || state->dock_pending_state != hdmi_connected) {
+            state->dock_pending_valid = true;
+            state->dock_pending_state = hdmi_connected;
+            state->dock_pending_since_ns = now_ns;
+            hdmi_connected = prev_docked;
+        } else if (now_ns < state->dock_pending_since_ns) {
+            /* Clock went backwards: restart the stability window from now. */
+            state->dock_pending_since_ns = now_ns;
+            hdmi_connected = prev_docked;
+        } else if ((now_ns - state->dock_pending_since_ns) < DOCK_DEBOUNCE_NS) {
+            hdmi_connected = prev_docked;
+        } else {
+            state->dock_pending_valid = false;
+        }
+    } else {
+        state->dock_pending_valid = false;
+    }
+    state->dock_state_applied_once = true;
 
     uint32_t saved_cap = state->target_fps_cap;
     uint32_t eff_refresh = (refresh_hz > 0u) ? refresh_hz : state->gamescope_refresh_hz;
