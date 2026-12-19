@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: MIT
 import { ButtonItem, DropdownItem, Navigation, PanelSection, PanelSectionRow, ToggleField } from "@decky/ui";
 import { call } from "@decky/api";
-import React, { useEffect, useState } from "react";
-import { DevTelemetryDrawer } from "./DevTelemetryDrawer";
+import React, { useCallback, useEffect, useState } from "react";
+import { DevTelemetryDrawer, isFlagEnabled, PluginSettings } from "./DevTelemetryDrawer";
 import { STUDIO_ROUTE } from "./StudioPage";
 
-const FPS_CAP_OPTIONS = [0, 30, 40, 60, 90, 120].map((cap) => ({
+const FPS_CAP_OPTIONS = [0, 30, 40, 45, 60, 90, 120].map((cap) => ({
   data: cap,
   label: cap === 0 ? "Uncapped (0)" : `${cap} FPS`,
 }));
+
+const DISPLAY_MODE_OPTIONS = [
+  { data: "auto", label: "Auto" },
+  { data: "handheld", label: "Handheld (800p)" },
+  { data: "docked", label: "Docked (1080p)" },
+];
 
 export interface RunnerStatus {
   running: boolean;
@@ -36,6 +42,7 @@ export interface RunnerStatus {
   battery_charging?: boolean;
   gpu_mhz?: number;
   cpu_mhz?: number;
+  haptics_enabled?: boolean;
 }
 
 export const SimpleGameDrawer: React.FC = () => {
@@ -65,32 +72,71 @@ export const SimpleGameDrawer: React.FC = () => {
     battery_charging: false,
     gpu_mhz: 0,
     cpu_mhz: 0,
+    haptics_enabled: true,
   });
 
-  const refreshStatus = () => {
+  const [settings, setSettings] = useState<PluginSettings>({
+    enable_compute: false,
+    zero_copy: false,
+    crash_trace: false,
+    force_docked: "auto",
+  });
+
+  const refreshStatus = useCallback(() => {
     call<[], RunnerStatus>("get_runner_status")
-      .then(setStatus)
+      .then((res) => {
+        if (res) setStatus(res);
+      })
       .catch(() => {});
-  };
+  }, []);
+
+  const refreshSettings = useCallback(() => {
+    call<[], PluginSettings>("get_plugin_settings")
+      .then((res) => {
+        if (res) setSettings((prev) => ({ ...prev, ...res }));
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     refreshStatus();
-  }, []);
+    refreshSettings();
+  }, [refreshStatus, refreshSettings]);
+
+  // Poll live telemetry at 1 Hz only while mounted and Developer Mode is enabled.
+  useEffect(() => {
+    if (!status.developer_mode) return;
+    const id = window.setInterval(() => {
+      refreshStatus();
+    }, 1000);
+    return () => {
+      window.clearInterval(id);
+    };
+  }, [status.developer_mode, refreshStatus]);
+
+  const setRuntimeFlag = (key: "enable_compute" | "zero_copy" | "crash_trace" | "force_docked", value: boolean | string) => {
+    setSettings((prev) => ({ ...prev, [key]: value }));
+    call<[string, boolean | string], boolean>("set_runtime_flag", key, value)
+      .then(refreshStatus)
+      .catch(() => {});
+  };
 
   const profileLabel = status.device_profile ?? "SteamOS / Linux";
   const maxRefreshHz = status.max_refresh_hz ?? 60;
   const targetFpsCap = status.target_fps_cap ?? 60;
   const fpsCapLabel = targetFpsCap === 0 ? "Uncapped" : `${targetFpsCap} FPS`;
+  const forceDocked =
+    settings.force_docked === "1"
+      ? "docked"
+      : settings.force_docked === "0"
+        ? "handheld"
+        : settings.force_docked ?? "auto";
+  const displayModeLabel =
+    DISPLAY_MODE_OPTIONS.find((opt) => opt.data === forceDocked)?.label ?? "Auto";
 
   return (
     <>
       <PanelSection title="RecompDeck">
-        <PanelSectionRow>
-          <ButtonItem layout="below" onClick={() => Navigation.Navigate(STUDIO_ROUTE)}>
-            Open RecompDeck Studio
-          </ButtonItem>
-        </PanelSectionRow>
-
         {status.running ? (
           <>
             <PanelSectionRow>
@@ -98,6 +144,18 @@ export const SimpleGameDrawer: React.FC = () => {
                 Active: <strong>{status.title_id}</strong> ({status.fps.toFixed(1)} FPS @ {status.refresh_hz}Hz
                 {status.docked ? ", 1080p Docked" : ", 800p Handheld"})
               </div>
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                onClick={() => {
+                  call<[], boolean>("stop_game")
+                    .then(refreshStatus)
+                    .catch(() => {});
+                }}
+              >
+                Stop Game
+              </ButtonItem>
             </PanelSectionRow>
             {status.refresh_hz < 60 && (
               <PanelSectionRow>
@@ -108,10 +166,16 @@ export const SimpleGameDrawer: React.FC = () => {
             )}
             <PanelSectionRow>
               <div style={{ fontSize: "12px", opacity: 0.9 }}>
-                <strong>{profileLabel}</strong> · {status.refresh_hz}Hz / {maxRefreshHz}Hz · FPS Cap:{" "}
-                {fpsCapLabel} · VRR: {status.vrr_supported ? "On" : "Off"} · HDR:{" "}
+                <strong>{profileLabel}</strong> - {status.refresh_hz}Hz / {maxRefreshHz}Hz - FPS Cap:{" "}
+                {fpsCapLabel} - VRR: {status.vrr_supported ? "On" : "Off"} - HDR:{" "}
                 {status.hdr_supported ? "On" : "Off"}
-                {status.dynamic_fps_limiter ? " · Dyn" : ""}
+                {status.dynamic_fps_limiter ? " - Dyn" : ""}
+              </div>
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <div style={{ fontSize: "12px", opacity: 0.85 }}>
+                Haptics: {status.haptics_enabled === false ? "Off" : "Dual-LRA Ready"} - Audio:{" "}
+                {status.audio_latency_ms}ms
               </div>
             </PanelSectionRow>
             <PanelSectionRow>
@@ -130,6 +194,17 @@ export const SimpleGameDrawer: React.FC = () => {
               />
             </PanelSectionRow>
             <PanelSectionRow>
+              <DropdownItem
+                label="Display Mode"
+                rgOptions={DISPLAY_MODE_OPTIONS}
+                selectedOption={forceDocked}
+                strDefaultLabel={displayModeLabel}
+                onChange={(opt) => {
+                  setRuntimeFlag("force_docked", String(opt.data));
+                }}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
               <ButtonItem
                 layout="below"
                 onClick={() => {
@@ -141,14 +216,13 @@ export const SimpleGameDrawer: React.FC = () => {
                 Sync Gamescope
               </ButtonItem>
             </PanelSectionRow>
-            {/* Clean 5-item default console menu */}
             <PanelSectionRow>
               <ToggleField
                 label="Split Joy-Con Mode"
                 checked={status.split_joycon}
                 onChange={(val) => {
                   setStatus((s) => ({ ...s, split_joycon: val }));
-                  call<[boolean], boolean>("set_split_joycon", val);
+                  call<[boolean], boolean>("set_split_joycon", val).catch(() => {});
                 }}
               />
             </PanelSectionRow>
@@ -158,7 +232,7 @@ export const SimpleGameDrawer: React.FC = () => {
                 checked={Boolean(status.swap_ab_glyphs)}
                 onChange={(val) => {
                   setStatus((s) => ({ ...s, swap_ab_glyphs: val }));
-                  call<[boolean], boolean>("set_swap_ab_glyphs", val);
+                  call<[boolean], boolean>("set_swap_ab_glyphs", val).catch(() => {});
                 }}
               />
             </PanelSectionRow>
@@ -169,7 +243,7 @@ export const SimpleGameDrawer: React.FC = () => {
                 onChange={(val) => {
                   const ms = val ? 15 : 40;
                   setStatus((s) => ({ ...s, audio_latency_ms: ms }));
-                  call<[number], boolean>("set_audio_latency", ms);
+                  call<[number], boolean>("set_audio_latency", ms).catch(() => {});
                 }}
               />
             </PanelSectionRow>
@@ -179,7 +253,7 @@ export const SimpleGameDrawer: React.FC = () => {
                 checked={status.drs_locked !== false}
                 onChange={(val) => {
                   setStatus((s) => ({ ...s, drs_locked: val }));
-                  call<[boolean], boolean>("set_drs_lock", val);
+                  call<[boolean], boolean>("set_drs_lock", val).catch(() => {});
                 }}
               />
             </PanelSectionRow>
@@ -189,7 +263,7 @@ export const SimpleGameDrawer: React.FC = () => {
                 checked={Boolean(status.fsr31_fg)}
                 onChange={(val) => {
                   setStatus((s) => ({ ...s, fsr31_fg: val }));
-                  call<[boolean], boolean>("set_fsr31_fg", val);
+                  call<[boolean], boolean>("set_fsr31_fg", val).catch(() => {});
                 }}
               />
             </PanelSectionRow>
@@ -206,7 +280,7 @@ export const SimpleGameDrawer: React.FC = () => {
             checked={Boolean(status.developer_mode)}
             onChange={(val) => {
               setStatus((s) => ({ ...s, developer_mode: val, telemetry_mode: val ? s.telemetry_mode : 0 }));
-              call<[boolean], boolean>("set_developer_mode", val);
+              call<[boolean], boolean>("set_developer_mode", val).catch(() => {});
             }}
           />
         </PanelSectionRow>
@@ -214,6 +288,14 @@ export const SimpleGameDrawer: React.FC = () => {
 
       {status.developer_mode && (
         <>
+          <PanelSection title="Developer Tools">
+            <PanelSectionRow>
+              <ButtonItem layout="below" onClick={() => Navigation.Navigate(STUDIO_ROUTE)}>
+                Open RecompDeck Studio
+              </ButtonItem>
+            </PanelSectionRow>
+          </PanelSection>
+
           {status.running && (
             <PanelSection title="Performance Telemetry">
               <PanelSectionRow>
@@ -228,7 +310,7 @@ export const SimpleGameDrawer: React.FC = () => {
               {((status.gpu_mhz ?? 0) > 0 || (status.cpu_mhz ?? 0) > 0) && (
                 <PanelSectionRow>
                   <div style={{ fontSize: "11px", opacity: 0.75 }}>
-                    {`GPU ${status.gpu_mhz ?? 0} MHz · CPU ${status.cpu_mhz ?? 0} MHz`}
+                    {`GPU ${status.gpu_mhz ?? 0} MHz - CPU ${status.cpu_mhz ?? 0} MHz`}
                   </div>
                 </PanelSectionRow>
               )}
@@ -237,6 +319,10 @@ export const SimpleGameDrawer: React.FC = () => {
           <DevTelemetryDrawer
             telemetryMode={status.telemetry_mode ?? 0}
             onChangeMode={(nextMode) => setStatus((s) => ({ ...s, telemetry_mode: nextMode }))}
+            enableCompute={isFlagEnabled(settings.enable_compute)}
+            zeroCopy={isFlagEnabled(settings.zero_copy)}
+            crashTrace={isFlagEnabled(settings.crash_trace)}
+            onToggleFlag={(key, val) => setRuntimeFlag(key, val)}
           />
         </>
       )}
