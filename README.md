@@ -35,5 +35,6 @@ RecompDeck does not handle keys, firmware, or decryption. It accepts only game f
 ## Verification Tests
 ```bash
 python3 -m unittest discover -s tests -v
+npm test  # UI behaviour tests (vitest + jsdom) in tests/ui/
 cd recompforge && cargo test
 ```
