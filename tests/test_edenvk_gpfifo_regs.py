@@ -5985,6 +5985,16 @@ int main() {
         ):
             self.assertIn(name, src)
 
+    def test_host_zero_copy_source_invariants(self):
+        c_src = (GPU_DIR / "gpu_edenvk.c").read_text(encoding="utf-8")
+        cpp_src = (GPU_DIR / "edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        self.assertIn("VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME", c_src)
+        self.assertIn("TryBindHostZeroCopy(", cpp_src)
+        self.assertIn("VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT", cpp_src)
+        self.assertIn("RECOMPDECK_ZERO_COPY", cpp_src)
+        self.assertIn("host_zc_used_mask.Overlaps(start_va, len)", cpp_src)
+        self.assertIn("host_mem_chunks", cpp_src)
+
 
 if __name__ == "__main__":
     unittest.main()
