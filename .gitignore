@@ -35,5 +35,6 @@ external_refs/
 Thumbs.db
 
 # Local agent and editor state
-.claude/
+.claude/worktrees/
+.claude/settings.local.json
 .agent/handoff.json
