@@ -14717,7 +14717,7 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
             }
             {
                 const char *comp_env = std::getenv("RECOMPDECK_ENABLE_COMPUTE");
-                if (comp_env && std::strcmp(comp_env, "1") == 0) {
+                if (!comp_env || std::strcmp(comp_env, "0") != 0) {
                     ExecuteComputeDispatch(gpu);
                 }
             }
