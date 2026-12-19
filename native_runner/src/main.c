@@ -1032,6 +1032,8 @@ static void *guest_main_thread_fn(void *arg) {
 #endif
 
 int main(int argc, char **argv) {
+    /* stdout may be a log file: flush per line so a crash does not lose the last lines. */
+    setvbuf(stdout, NULL, _IOLBF, 0);
 #ifdef _WIN32
     _set_fmode(_O_BINARY);
 #endif
