@@ -1,11 +1,64 @@
-RecompDeck Upstream Reference & License Attribution
+RecompDeck third-party notices
 
-This project references architectural patterns and interfaces from the following upstream projects:
-- ChrisColeTech/Switch2RECOMP-turbo (AGPLv3)
-- eden-emulator / edenvk (GPLv3)
-- Vnnc1/MK8-online
-- kuraeow/ultratears & didslima/PokeV-Recomp
-- elripalda/RecompLauncher-SDK (MIT)
-- SteamDeckHomebrew/decky-plugin-template
+First-party license
+-------------------
+The project owner has not yet decided the license of RecompDeck's own
+(first-party) code. Nothing in this file grants or describes a license for
+first-party code. Some first-party source files already carry differing
+SPDX-License-Identifier lines; reconciling them is part of that pending
+decision.
 
-RecompDeck ships ZERO Nintendo keys (prod.keys), firmware binaries, Mii dumps, or proprietary game assets.
+Vendored native code
+--------------------
+The native runner (native_runner/) contains copies of the third-party
+components listed below. They are compiled or included into the native runner
+binary. Each component keeps its own license; the full license texts are stored
+next to the component. native_runner/third_party/VENDORED.md records, for each
+component, the upstream source, the revision, the imported subset, the source
+URL of each license text, and all local modifications made after import.
+
+Component (path under native_runner/third_party/)     License (SPDX)
+- Shader recompiler (shader_recompiler/); upstream     GPL-2.0-or-later,
+  projects are listed in VENDORED.md                   GPL-3.0-or-later,
+                                                       WTFPL (one script)
+- Common support headers (eden_common/); upstream      GPL-2.0-or-later,
+  projects are listed in VENDORED.md                    GPL-3.0-or-later,
+                                                        BSD-3-Clause, CC0-1.0
+- Boost 1.86.0, 232-header subset (boost/)              BSL-1.0
+- {fmt} 11.1.4 (fmt/)                                   MIT
+- sirit (sirit/)                                        BSD-3-Clause
+- SPIRV-Headers (sirit/externals/SPIRV-Headers/)        MIT
+- Vulkan-Headers v1.4.371 (vulkan/, vk_video/)          Apache-2.0 OR MIT
+- volk (volk/)                                          MIT
+- Vulkan Memory Allocator 3.5.0 (vma/)                  MIT
+- Xbyak 7.40.1 (xbyak/)                                 BSD-3-Clause
+- miniaudio 0.11.26 (miniaudio/miniaudio.h)             Unlicense OR MIT-0
+
+The shader recompiler sources are copied code, not only a reference: 140
+GPL-licensed C++ source files under native_runner/third_party/shader_recompiler/
+are compiled into the native runner. Local modifications to vendored files
+(for example shader_recompiler/frontend/maxwell/decode.cpp, three sirit files
+and one Xbyak header) are listed in native_runner/third_party/VENDORED.md.
+
+A few files inside native_runner/third_party/ are first-party compatibility
+code rather than upstream code (five headers in eden_common/common/ and the two
+miniaudio configuration files). VENDORED.md lists them. They follow the
+first-party license decision described above.
+
+Bundled JavaScript
+------------------
+dist/index.js is the rollup bundle of the plugin user interface. It includes
+the npm package @decky/api 1.2.0
+(https://github.com/SteamDeckHomebrew/loader-api), licensed under
+LGPL-2.1. The complete license text is in dist/LICENSE-decky-api.txt, copied
+unmodified from the LICENSE file of the published package
+(https://registry.npmjs.org/@decky/api/-/api-1.2.0.tgz, file package/LICENSE).
+The unmodified source of that package version is available from the npm
+registry and from the upstream repository at tag v1.2.0.
+
+React, react-dom and @decky/ui are not bundled; the host client provides them
+at runtime.
+
+Content
+-------
+RecompDeck does not include cryptographic keys, firmware, or game data.
