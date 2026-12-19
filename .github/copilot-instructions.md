@@ -6,7 +6,7 @@ RecompDeck (`0.0.1`) is a native ARM64-to-x86_64 static recompilation engine, ho
 - **SteamOS / Linux only:** RecompDeck targets **Steam Deck LCD**, **Steam Deck OLED**, and **Steam Machine (2026)** on SteamOS / Linux.
 - **Windows is dev-only:** Local Windows builds/tests exist solely for developer convenience. Never expose Windows as a user-facing platform option, runtime target, or support target in UI, documentation, or issue/discussion templates.
 - **English-only repository:** All source code, comments, documentation, templates, commit messages, and PR titles/descriptions must be in English.
-- **Clean naming & zero assets:** Never mention third-party game titles, third-party console/brand names, or legacy emulator/tool names. Never commit, embed, or reference decryption keys, firmware, or game dumps; these are only provided by the user at runtime.
+- **Clean naming & zero assets:** Never mention third-party game titles, third-party console/brand names, or emulator names in any new repository text: code, identifiers, comments, docs, tests, commits, PRs, and metadata. The only exceptions are vendored code under `native_runner/third_party/` and the license attribution its licenses require. Do not reuse legacy identifiers that embed such names in new files or symbols. Never commit, embed, or reference decryption keys, firmware, or game dumps; the product does not request or handle keys and accepts only game folders the user has already extracted.
 
 ## Native Runner & ABI Invariants (`native_runner/`)
 - **Strict C99 & C++20 builds:** C files in `native_runner/` must compile without warnings under `-std=c99 -Wall -Wextra -Werror` (and C++ files under `-std=c++20 -Wall -Wextra -Werror`).
