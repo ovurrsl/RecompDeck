@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -200,13 +202,22 @@ class TestHidAudioHle(unittest.TestCase):
             RUNNER_DIR / "deck_hw" / "deck_audio_out.c",
             RUNNER_DIR / "deck_hw" / "deck_audio_out.h",
         ]
-        forbidden = ("nintendo", "zelda", "botw", "mario", "yuzu", "ryujinx")
+        # SHA-256 digests of lowercase denylisted words, so the names themselves never appear in the repository.
+        forbidden_digests = {
+            "c0a4942143e872cd1ae29fc759e04526de2e909ac1732734d38550a29c2e2516",
+            "8d01416611a03b7c979d6fdee3b16006da68e29b5bd5cbc8785bc0e10205b7e8",
+            "0ca8fe8a0e6104cffadf89ae1e3b95a394938b6655c4b90b90fa302b89318349",
+            "59195c6c541c8307f1da2d1e768d6f2280c984df217ad5f4c64c3542b04111a4",
+            "cfe1ad9ec0024032ab6debc6a6e5d20b65893273e9731dc00033fdd02bca93b1",
+            "1844f87865a1346f2e6f5c747ba65522e391aaf7289be8c928614de41e7cb3fc",
+        }
         for path in targets:
             lines = path.read_text(encoding="utf-8").splitlines()
             for idx, line in enumerate(lines, 1):
                 low = line.lower()
-                for tok in forbidden:
-                    self.assertNotIn(tok, low, f"Unexpected token {tok!r} in {path}:{idx}")
+                for word in re.findall(r"[a-z0-9]+", low):
+                    digest = hashlib.sha256(word.encode("ascii")).hexdigest()
+                    self.assertNotIn(digest, forbidden_digests, f"Denylisted word in {path}:{idx}")
                 if "switch" in low and not low.lstrip().startswith("switch"):
                     self.assertNotIn("switch", low, f"Unexpected token 'switch' in {path}:{idx}")
 

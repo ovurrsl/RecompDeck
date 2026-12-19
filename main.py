@@ -17,30 +17,25 @@ from typing import Any, Dict, List, Optional
 # plugin root explicitly — harmless when the loader already does it.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from py_modules.auto_discovery import scan_emulator_locations
-from py_modules.cloud_drive import import_external_save, render_device_auth_qr_svg
-from py_modules.compiler_pipeline import TitlePackage, build_title_package_to_libgame
+from py_modules.cloud_drive import render_device_auth_qr_svg
 from py_modules.diagnostics import (
+    LIVE_CONSOLE_HOST,
+    LIVE_CONSOLE_PORT,
     HleSpoofRegistry,
+    generate_console_token,
     harvest_blackbox_shm,
     start_live_console_server,
 )
-from py_modules.lan_archive import (
-    park_game_to_lan,
-    restore_game_from_lan,
-    start_web_dropzone_server,
-)
+from py_modules.lan_archive import park_game_to_lan, restore_game_into_place
 
 # Persistent data root outside immutable SteamOS /usr partition
 DATA_ROOT = Path(os.environ.get("RECOMPDECK_DATA_DIR", "/home/deck/homebrew/data/RecompDeck"))
 BIN_DIR = DATA_ROOT / "bin"
-KEYS_DIR = DATA_ROOT / "keys"
 GAMES_DIR = DATA_ROOT / "games"
 SAVES_DIR = DATA_ROOT / "saves"
 LOGS_DIR = DATA_ROOT / "logs"
 CACHE_DIR = DATA_ROOT / "cache" / "build_chunks"
 LAN_COLD_DIR = DATA_ROOT / "lan_archive"
-UPLOADS_DIR = DATA_ROOT / "uploads"
 SETTINGS_PATH = DATA_ROOT / "settings.json"
 PIPELINE_CACHE_PATH = DATA_ROOT / "vk_pipeline_cache.bin"
 RUNTIME_FLAG_ENV_MAP = {
@@ -55,6 +50,13 @@ RUNNER_PREV_BIN = BIN_DIR / "deck-recomp-runner.prev"
 IPC_SOCK_PATH = os.environ.get("RECOMPDECK_SOCK_PATH", "/tmp/deck-recomp.sock")
 BLACKBOX_SHM_PATH = Path(os.environ.get("RECOMPDECK_BLACKBOX_PATH", "/dev/shm/recomp_blackbox.bin"))
 PLUGIN_ROOT = Path(__file__).resolve().parent
+# Container package formats RecompDeck refuses: v0.1.0 accepts only a game
+# folder the user has already extracted, and never handles keys or decryption.
+UNSUPPORTED_CONTAINER_SUFFIXES = frozenset({".nsp", ".xci", ".nsz", ".xcz"})
+EXTRACT_FIRST_MESSAGE = (
+    "RecompDeck only accepts a game folder you have already extracted. "
+    "Extract the game first, then select the extracted folder."
+)
 
 
 DECK_UID = int(os.environ.get("RECOMPDECK_UID", "1000"))
@@ -108,8 +110,7 @@ class Plugin:
         self._runtime_flags: Dict[str, str] = {k: "auto" for k in RUNTIME_FLAG_ENV_MAP}
         self._spoof_registry: HleSpoofRegistry = HleSpoofRegistry()
         self._live_console_server: Optional[asyncio.AbstractServer] = None
-        self._dropzone_server: Optional[asyncio.AbstractServer] = None
-        self._dropzone_enabled: bool = False
+        self._live_console_token: Optional[str] = None
         self._build_progress_pct: int = 0
         self._build_active_title: Optional[str] = None
         self._build_chunk_detail: str = ""
@@ -117,7 +118,7 @@ class Plugin:
         self._pending_sync: set = set()
 
     def _load_settings(self) -> None:
-        """Restore persisted developer/dropzone toggles (survive plugin restarts)."""
+        """Restore persisted developer toggles and runtime flags (survive plugin restarts)."""
         try:
             data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
         except Exception:
@@ -129,7 +130,6 @@ class Plugin:
         self._telemetry_mode = max(0, min(3, int(mode))) if isinstance(mode, int) else 0
         if not self._developer_mode:
             self._telemetry_mode = 0
-        self._dropzone_enabled = bool(data.get("dropzone_enabled", False))
         raw_cap = data.get("fps_cap", 60)
         if isinstance(raw_cap, int) and not isinstance(raw_cap, bool):
             self._fps_cap = 0 if raw_cap <= 0 else max(30, min(120, raw_cap))
@@ -159,7 +159,6 @@ class Plugin:
             payload: Dict[str, Any] = {
                 "developer_mode": self._developer_mode,
                 "telemetry_mode": self._telemetry_mode,
-                "dropzone_enabled": self._dropzone_enabled,
                 "fps_cap": self._fps_cap,
                 **self._runtime_flags,
             }
@@ -170,16 +169,15 @@ class Plugin:
             pass  # persistence must never crash a toggle at runtime
 
     async def _main(self) -> None:
-        for d in (DATA_ROOT, BIN_DIR, KEYS_DIR, GAMES_DIR, SAVES_DIR, LOGS_DIR, CACHE_DIR, LAN_COLD_DIR, UPLOADS_DIR):
+        for d in (DATA_ROOT, BIN_DIR, GAMES_DIR, SAVES_DIR, LOGS_DIR, CACHE_DIR, LAN_COLD_DIR):
             d.mkdir(parents=True, exist_ok=True)
         chown_deck(DATA_ROOT, recursive=False)
-        for d in (DATA_ROOT, BIN_DIR, KEYS_DIR, GAMES_DIR, SAVES_DIR, LOGS_DIR, CACHE_DIR, LAN_COLD_DIR, UPLOADS_DIR):
+        for d in (DATA_ROOT, BIN_DIR, GAMES_DIR, SAVES_DIR, LOGS_DIR, CACHE_DIR, LAN_COLD_DIR):
             chown_deck(d)
         install_hid_udev_rule()
         self._load_settings()
-        await self._sync_live_console_lifecycle()
-        if self._dropzone_enabled:
-            await self.toggle_web_dropzone(True)
+        # The live console is never started from saved settings: it only starts
+        # when the user selects a console telemetry mode in this session.
         asyncio.create_task(self._watch_prepare_for_sleep())
 
     async def _watch_prepare_for_sleep(self) -> None:
@@ -222,34 +220,8 @@ class Plugin:
             pass
 
     async def _unload(self) -> None:
-        await self._stop_dropzone()
         await self._stop_live_console()
         self._resume_builds()
-
-    async def toggle_web_dropzone(self, enabled: bool) -> bool:
-        """Enable/disable http://steamdeck.local:8484 NSP/XCI Web Dropzone (strictly blocked during gameplay)."""
-        if self._game_running or not enabled:
-            await self._stop_dropzone()
-            self._dropzone_enabled = False
-            self._save_settings()
-            return False
-        if self._dropzone_server is None:
-            try:
-                self._dropzone_server = await start_web_dropzone_server(UPLOADS_DIR)
-            except OSError:
-                self._dropzone_server = None
-                self._dropzone_enabled = False
-                self._save_settings()
-                return False
-        self._dropzone_enabled = True
-        self._save_settings()
-        return True
-
-    async def _stop_dropzone(self) -> None:
-        if self._dropzone_server is not None:
-            self._dropzone_server.close()
-            await self._dropzone_server.wait_closed()
-            self._dropzone_server = None
 
     async def _forward_spoof_to_runner(self, svc_id: int, result_code: Optional[int]) -> None:
         if not self._developer_mode:
@@ -283,18 +255,26 @@ class Plugin:
             await self._forward_spoof_to_runner(resolved, None)
         return {"status": "ok", "spoofs": self._spoof_registry.snapshot()}
 
-    async def _sync_live_console_lifecycle(self) -> None:
-        """Allocate :8485 Live Console ONLY when Developer Mode is ON and Telemetry Mode >= 2."""
+    async def _sync_live_console_lifecycle(self, allow_start: bool = False) -> None:
+        """
+        Allocate the loopback-only live console ONLY when Developer Mode is ON and
+        Telemetry Mode >= 2. It starts only on an explicit telemetry mode choice
+        (allow_start=True); other callers can only stop it.
+        """
         should_run = self._developer_mode and self._telemetry_mode >= 2
-        if should_run and self._live_console_server is None:
+        if should_run and allow_start and self._live_console_server is None:
+            token = generate_console_token()
             try:
                 self._live_console_server = await start_live_console_server(
                     BLACKBOX_SHM_PATH,
                     self._spoof_registry,
+                    token=token,
                     on_spoof_ipc=self._forward_spoof_to_runner,
                 )
+                self._live_console_token = token
             except OSError:
                 self._live_console_server = None
+                self._live_console_token = None
         elif not should_run and self._live_console_server is not None:
             await self._stop_live_console()
 
@@ -303,6 +283,16 @@ class Plugin:
             self._live_console_server.close()
             await self._live_console_server.wait_closed()
             self._live_console_server = None
+        self._live_console_token = None
+
+    async def get_live_console_info(self) -> Dict[str, Any]:
+        """Developer Mode only: whether the live console runs and its tokenized loopback URL."""
+        if not self._developer_mode or self._live_console_server is None or not self._live_console_token:
+            return {"active": False, "url": ""}
+        return {
+            "active": True,
+            "url": f"http://{LIVE_CONSOLE_HOST}:{LIVE_CONSOLE_PORT}/?token={self._live_console_token}",
+        }
 
     def _register_build_pid(self, pid: int) -> None:
         if pid not in self._active_build_pids:
@@ -338,7 +328,6 @@ class Plugin:
                 pass
 
     async def get_studio_state(self) -> Dict[str, Any]:
-        keys_present = (KEYS_DIR / "prod.keys").is_file()
         games: List[Dict[str, Any]] = []
         if GAMES_DIR.is_dir():
             for entry in sorted(GAMES_DIR.iterdir()):
@@ -374,74 +363,44 @@ class Plugin:
                             "has_patch_romfs": (entry / "patch_romfs").is_dir(),
                         }
                     )
-        uploads: List[Dict[str, str]] = []
-        if UPLOADS_DIR.is_dir():
-            for up in sorted(UPLOADS_DIR.iterdir()):
-                if up.is_file() and up.suffix.lower() in {".nsp", ".xci"}:
-                    uploads.append({"name": up.name, "path": str(up)})
         return {
-            "keys_present": keys_present,
             "developer_mode": self._developer_mode,
-            "dropzone_active": self._dropzone_server is not None,
             "runner_has_rollback": RUNNER_PREV_BIN.is_file(),
             "build_active_title": self._build_active_title,
             "build_progress_pct": self._build_progress_pct,
             "build_chunk_detail": self._build_chunk_detail if self._developer_mode else "",
             "games": games,
-            "uploads": uploads,
         }
 
-    async def start_title_build(
-        self,
-        title_id: str,
-        base_nsp: str,
-        update_nsp: Optional[str] = None,
-        update_version: int = 65536,
-    ) -> Dict[str, Any]:
-        """Compile .nsp/.xci -> single libgame.so with 0-100% progress (and Developer Mode chunk details)."""
+    async def start_title_build(self, title_id: str, source_path: str) -> Dict[str, Any]:
+        """
+        Validate a build request. v0.1.0 accepts only a game folder the user has
+        already extracted; container packages and any other non-directory input
+        are refused with a structured error. Building from a folder is not wired
+        up yet, so a valid folder gets a structured "not available" result.
+        """
         if self._game_running:
             return {"status": "blocked_during_gameplay"}
-
-        self._build_active_title = title_id
-        self._build_progress_pct = 0
-        self._build_chunk_detail = "Initializing zero-unpacking NSP/NSO0 lifter..."
-
-        def _on_chunk_progress(done: int, total: int) -> None:
-            self._build_progress_pct = int((done * 100) / max(1, total))
-            self._build_chunk_detail = f"Compiled chunk {done}/{total} (-mcpu=znver2 -fno-plt -Wl,-Bsymbolic)"
-
-        pkg = TitlePackage(
-            title_id=title_id,
-            base_path=Path(base_nsp),
-            update_path=Path(update_nsp) if update_nsp else None,
-            base_version=0,
-            update_version=update_version if update_nsp else 0,
-        )
-        out_so = GAMES_DIR / title_id / "libgame.so"
-        include_dir = PLUGIN_ROOT / "native_runner" / "include"
-        zig_candidate = BIN_DIR / "zig"
-        for d in (DATA_ROOT / "work" / title_id, CACHE_DIR / title_id, out_so.parent):
-            d.mkdir(parents=True, exist_ok=True)
-            chown_deck(d)
-        try:
-            await build_title_package_to_libgame(
-                pkg=pkg,
-                work_dir=DATA_ROOT / "work" / title_id,
-                cache_dir=CACHE_DIR,
-                output_so=out_so,
-                include_dir=include_dir,
-                zig_bin=zig_candidate if zig_candidate.is_file() else None,
-                on_progress=_on_chunk_progress,
-                on_process_start=self._register_build_pid,
-                on_process_end=self._unregister_build_pid,
-                proc_kwargs=deck_proc_kwargs(),
-            )
-            chown_deck(GAMES_DIR / title_id, recursive=True)
-            self._build_progress_pct = 100
-            self._build_chunk_detail = "Linked single libgame.so + .recomp_pcs"
-            return {"status": "ok", "libgame_so": str(out_so)}
-        finally:
-            self._build_active_title = None
+        src: Optional[Path] = None
+        is_dir = False
+        if isinstance(source_path, str) and source_path.strip():
+            try:
+                src = Path(source_path)
+                # Relative paths would resolve against the plugin's working directory.
+                is_dir = src.is_absolute() and src.is_dir()
+            except (ValueError, OSError):
+                is_dir = False
+        if not is_dir:
+            if src is not None and src.suffix.lower() in UNSUPPORTED_CONTAINER_SUFFIXES:
+                message = "Container packages are not supported. " + EXTRACT_FIRST_MESSAGE
+            else:
+                message = "The selected path is not a folder. " + EXTRACT_FIRST_MESSAGE
+            return {"status": "error", "error_code": "unsupported_input", "message": message}
+        return {
+            "status": "error",
+            "error_code": "folder_build_unavailable",
+            "message": "Building from an extracted game folder is not available yet.",
+        }
 
     async def park_game_on_lan(self, title_id: str, lan_dir: Optional[str] = None) -> bool:
         """Archive game to .tar.zst + .sha256 on LAN share, free SSD space, and retain Parked marker."""
@@ -465,39 +424,31 @@ class Plugin:
         return True
 
     async def restore_parked_game(self, title_id: str) -> bool:
-        """Verify SHA-256 and restore a Parked on LAN game back to active SSD library."""
+        """
+        Verify SHA-256 and restore a Parked on LAN game back to the active SSD library.
+        The checksum is verified first and the archive is extracted into a staging
+        directory next to the title before it is swapped in, so a corrupt or
+        incomplete archive leaves the parked marker in place.
+        """
         if self._game_running:
             return False
-        marker = GAMES_DIR / title_id / "PARKED_ON_LAN"
+        game_dir = GAMES_DIR / title_id
+        marker = game_dir / "PARKED_ON_LAN"
         if not marker.is_file():
             return False
-        info = json.loads(marker.read_text(encoding="utf-8"))
-        shutil.rmtree(GAMES_DIR / title_id, ignore_errors=True)
-        restore_game_from_lan(Path(info["archive"]), Path(info["sha256_file"]), GAMES_DIR)
-        return (GAMES_DIR / title_id / "libgame.so").is_file()
-
-    async def run_auto_discovery_import(self, steam_id64: str = "default") -> Dict[str, Any]:
-        """1-click local emulator migration (blocked during gameplay)."""
-        if self._game_running:
-            return {"status": "blocked_during_gameplay", "keys_imported": False, "roms_found": 0, "saves_copied": 0}
-
-        found = scan_emulator_locations()
-        keys_imported = False
-        if found.prod_keys and not (KEYS_DIR / "prod.keys").is_file():
-            KEYS_DIR.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(found.prod_keys, KEYS_DIR / "prod.keys")
-            keys_imported = True
-
-        saves_copied = 0
-        for save_root in found.save_dirs:
-            saves_copied += import_external_save(save_root, SAVES_DIR / steam_id64 / "imported")
-
-        return {
-            "status": "ok",
-            "keys_imported": keys_imported,
-            "roms_found": len(found.rom_files),
-            "saves_copied": saves_copied,
-        }
+        try:
+            info = json.loads(marker.read_text(encoding="utf-8"))
+            archive_path = Path(info["archive"])
+            sha_path = Path(info["sha256_file"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        try:
+            await asyncio.to_thread(
+                restore_game_into_place, archive_path, sha_path, game_dir, "libgame.so"
+            )
+        except Exception:
+            return False
+        return (game_dir / "libgame.so").is_file()
 
     async def rollback_game_version(self, title_id: str) -> bool:
         """1-click rollback from libgame.prev.so -> libgame.so."""
@@ -695,7 +646,6 @@ class Plugin:
             "fps_cap": self._fps_cap,
             "developer_mode": self._developer_mode,
             "telemetry_mode": self._telemetry_mode,
-            "dropzone_enabled": self._dropzone_enabled,
         }
 
     async def set_runtime_flag(self, key: str, value: Any) -> bool:
@@ -800,7 +750,7 @@ class Plugin:
             return 0
         clamped = max(0, min(3, int(mode)))
         self._telemetry_mode = clamped
-        await self._sync_live_console_lifecycle()
+        await self._sync_live_console_lifecycle(allow_start=True)
         self._save_settings()
         try:
             await self._ipc_request({"cmd": "set_telemetry_mode", "mode": clamped})
@@ -909,7 +859,6 @@ class Plugin:
     async def launch_game(self, title_id: str) -> bool:
         if not RUNNER_BIN.is_file():
             return False
-        await self._stop_dropzone()
         self._pause_builds()
         args, env = self._build_launch_spec(title_id)
         DATA_ROOT.mkdir(parents=True, exist_ok=True)
