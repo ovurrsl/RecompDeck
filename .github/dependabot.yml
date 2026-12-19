@@ -20,12 +20,4 @@ updates:
       - dependency-name: "typescript"
         update-types: ["version-update:semver-major"]
 
-  - package-ecosystem: "cargo"
-    directory: "/recompforge"
-    schedule:
-      interval: "weekly"
-    groups:
-      cargo-dependencies:
-        patterns:
-          - "*"
   # Add github-actions (directory: "/") once workflow files land in .github/workflows/ on main.
