@@ -42,6 +42,14 @@ CACHE_DIR = DATA_ROOT / "cache" / "build_chunks"
 LAN_COLD_DIR = DATA_ROOT / "lan_archive"
 UPLOADS_DIR = DATA_ROOT / "uploads"
 SETTINGS_PATH = DATA_ROOT / "settings.json"
+PIPELINE_CACHE_PATH = DATA_ROOT / "vk_pipeline_cache.bin"
+RUNTIME_FLAG_ENV_MAP = {
+    "enable_compute": "RECOMPDECK_ENABLE_COMPUTE",
+    "zero_copy": "RECOMPDECK_ZERO_COPY",
+    "crash_trace": "RECOMPDECK_CRASH_TRACE",
+    "force_docked": "RECOMPDECK_FORCE_DOCKED",
+}
+VALID_RUNTIME_FLAG_VALUES = {"auto", "0", "1"}
 RUNNER_BIN = BIN_DIR / "deck-recomp-runner"
 RUNNER_PREV_BIN = BIN_DIR / "deck-recomp-runner.prev"
 IPC_SOCK_PATH = os.environ.get("RECOMPDECK_SOCK_PATH", "/tmp/deck-recomp.sock")
@@ -92,9 +100,12 @@ class Plugin:
     def __init__(self) -> None:
         self._active_build_pids: List[int] = []
         self._game_running: bool = False
+        self._game_proc: Optional[asyncio.subprocess.Process] = None
         self._current_title_id: Optional[str] = None
         self._developer_mode: bool = False
         self._telemetry_mode: int = 0
+        self._fps_cap: int = 60
+        self._runtime_flags: Dict[str, str] = {k: "auto" for k in RUNTIME_FLAG_ENV_MAP}
         self._spoof_registry: HleSpoofRegistry = HleSpoofRegistry()
         self._live_console_server: Optional[asyncio.AbstractServer] = None
         self._dropzone_server: Optional[asyncio.AbstractServer] = None
@@ -119,23 +130,42 @@ class Plugin:
         if not self._developer_mode:
             self._telemetry_mode = 0
         self._dropzone_enabled = bool(data.get("dropzone_enabled", False))
+        raw_cap = data.get("fps_cap", 60)
+        if isinstance(raw_cap, int) and not isinstance(raw_cap, bool):
+            self._fps_cap = 0 if raw_cap <= 0 else max(30, min(120, raw_cap))
+        for flag_key in RUNTIME_FLAG_ENV_MAP:
+            normalized = self._normalize_runtime_flag_value(data.get(flag_key, "auto"))
+            if normalized is not None:
+                self._runtime_flags[flag_key] = normalized
+
+    @staticmethod
+    def _normalize_runtime_flag_value(value: Any) -> Optional[str]:
+        if isinstance(value, bool):
+            return "1" if value else "0"
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in VALID_RUNTIME_FLAG_VALUES:
+                return low
+            if low == "docked":
+                return "1"
+            if low == "handheld":
+                return "0"
+        return None
 
     def _save_settings(self) -> None:
         try:
             SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
             tmp = SETTINGS_PATH.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps(
-                    {
-                        "developer_mode": self._developer_mode,
-                        "telemetry_mode": self._telemetry_mode,
-                        "dropzone_enabled": self._dropzone_enabled,
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
+            payload: Dict[str, Any] = {
+                "developer_mode": self._developer_mode,
+                "telemetry_mode": self._telemetry_mode,
+                "dropzone_enabled": self._dropzone_enabled,
+                "fps_cap": self._fps_cap,
+                **self._runtime_flags,
+            }
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             tmp.replace(SETTINGS_PATH)
+            chown_deck(SETTINGS_PATH)
         except OSError:
             pass  # persistence must never crash a toggle at runtime
 
@@ -340,6 +370,8 @@ class Plugin:
                             "status": "Parked on LAN" if (parked and not has_so) else "Ready",
                             "parked": bool(parked and not has_so),
                             "has_rollback": (entry / "libgame.prev.so").is_file(),
+                            "has_dlc": (entry / "dlc").is_dir(),
+                            "has_patch_romfs": (entry / "patch_romfs").is_dir(),
                         }
                     )
         uploads: List[Dict[str, str]] = []
@@ -652,7 +684,87 @@ class Plugin:
         """Set target FPS cap (0 = uncapped, otherwise clamped to 30..120)."""
         raw_cap = int(fps_cap)
         clamped = 0 if raw_cap <= 0 else max(30, min(120, raw_cap))
+        self._fps_cap = clamped
+        self._save_settings()
         return await self._simple_ipc({"cmd": "set_fps_cap", "fps_cap": clamped})
+
+    async def get_plugin_settings(self) -> Dict[str, Any]:
+        """Return persisted plugin settings and runtime flag overrides."""
+        return {
+            **self._runtime_flags,
+            "fps_cap": self._fps_cap,
+            "developer_mode": self._developer_mode,
+            "telemetry_mode": self._telemetry_mode,
+            "dropzone_enabled": self._dropzone_enabled,
+        }
+
+    async def set_runtime_flag(self, key: str, value: Any) -> bool:
+        """Persist a runtime flag override ('auto' | '0' | '1') for next game launch."""
+        if key not in RUNTIME_FLAG_ENV_MAP:
+            return False
+        normalized = self._normalize_runtime_flag_value(value)
+        if normalized is None:
+            return False
+        self._runtime_flags[key] = normalized
+        self._save_settings()
+        return True
+
+    async def get_pipeline_cache_info(self) -> Dict[str, Any]:
+        """Return existence and size of <DATA_ROOT>/vk_pipeline_cache.bin."""
+        cache_path = PIPELINE_CACHE_PATH
+        try:
+            if cache_path.is_file():
+                size_bytes = cache_path.stat().st_size
+                return {
+                    "exists": True,
+                    "size_bytes": size_bytes,
+                    "size_mb": round(size_bytes / (1024.0 * 1024.0), 2),
+                    "path": str(cache_path),
+                }
+        except OSError:
+            pass
+        return {
+            "exists": False,
+            "size_bytes": 0,
+            "size_mb": 0.0,
+            "path": str(cache_path),
+        }
+
+    async def clear_pipeline_cache(self) -> Dict[str, Any]:
+        """Remove <DATA_ROOT>/vk_pipeline_cache.bin if present."""
+        cache_path = PIPELINE_CACHE_PATH
+        cleared_bytes = 0
+        try:
+            if cache_path.is_file():
+                cleared_bytes = cache_path.stat().st_size
+                cache_path.unlink(missing_ok=True)
+            return {
+                "ok": True,
+                "cleared_bytes": cleared_bytes,
+                "cleared_mb": round(cleared_bytes / (1024.0 * 1024.0), 2),
+            }
+        except OSError:
+            return {
+                "ok": False,
+                "cleared_bytes": 0,
+                "cleared_mb": 0.0,
+            }
+
+    async def stop_game(self) -> bool:
+        """Stop the currently running game runner process if active."""
+        proc = self._game_proc
+        if proc is None:
+            return False
+        try:
+            proc.terminate()
+            return True
+        except ProcessLookupError:
+            self._game_proc = None
+            self._game_running = False
+            self._current_title_id = None
+            return False
+        except OSError:
+            return False
 
     async def sync_gamescope_perf(self) -> bool:
         """Trigger immediate Gamescope / SteamOS profile synchronization in runner."""
@@ -783,6 +895,10 @@ class Plugin:
         entry_offs = manifest.get("entry_offs")
         if isinstance(entry_offs, str) and entry_offs.strip() and not env.get("RECOMPDECK_ENTRY_OFF"):
             env["RECOMPDECK_ENTRY_OFF"] = entry_offs.strip()
+        for flag_key, env_var in RUNTIME_FLAG_ENV_MAP.items():
+            flag_val = self._runtime_flags.get(flag_key, "auto")
+            if flag_val in ("0", "1"):
+                env[env_var] = flag_val
         runtime_dir = f"/run/user/{DECK_UID}"
         if not env.get("XDG_RUNTIME_DIR") and Path(runtime_dir).is_dir():
             env["XDG_RUNTIME_DIR"] = runtime_dir
@@ -814,6 +930,7 @@ class Plugin:
             self._current_title_id = None
             self._resume_builds()
             return False
+        self._game_proc = proc
         asyncio.create_task(self._watch_game_exit(proc))
         return True
 
@@ -833,6 +950,7 @@ class Plugin:
     async def _watch_game_exit(self, proc: asyncio.subprocess.Process) -> None:
         rc = await proc.wait()
         exited_title = self._current_title_id
+        self._game_proc = None
         self._game_running = False
         self._current_title_id = None
         if rc != 0:
