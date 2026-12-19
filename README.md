@@ -32,5 +32,6 @@ Native `ARM64 -> x86_64` static recompilation engine and **Decky Loader** plugin
 ## Verification Tests
 ```bash
 python3 -m unittest discover -s tests -v
+npm test  # UI behaviour tests (vitest + jsdom) in tests/ui/
 cd recompforge && cargo test
 ```
