@@ -9,7 +9,7 @@
     "publish": {
       "tags": ["emulation", "recompilation", "arm64", "vulkan"],
       "description": "Native ARM64-to-x86_64 static recompilation engine and Decky Loader plugin for SteamOS (Steam Deck LCD, Steam Deck OLED, and Steam Machine 2026) - native Linux ELF with RADV Vulkan.",
-      "image": ""
+      "image": "assets/banner.svg"
     }
   }
   ;
@@ -55,7 +55,7 @@
   const MODE_LABELS = {
       0: "Mode 0: Console Silent (/dev/shm Blackbox)",
       1: "Mode 1: Frame-Budget HUD & nn::* Stub Ranking",
-      2: "Mode 2: Live LAN Console & HLE Spoofer (:8485)",
+      2: "Mode 2: Local Live Console & HLE Spoofer",
       3: "Mode 3: Full .jsonl.zst + RADV Fault + RenderDoc",
   };
   function isFlagEnabled(value) {
@@ -64,6 +64,7 @@
   const DevTelemetryDrawer = ({ telemetryMode, onChangeMode, enableCompute, zeroCopy, crashTrace, onToggleFlag, }) => {
       const [cacheMb, setCacheMb] = React.useState(0);
       const [clearing, setClearing] = React.useState(false);
+      const [consoleInfo, setConsoleInfo] = React.useState({ active: false, url: "" });
       const refreshCacheInfo = () => {
           call("get_pipeline_cache_info")
               .then((info) => {
@@ -76,6 +77,20 @@
       React.useEffect(() => {
           refreshCacheInfo();
       }, []);
+      // The console starts only after an explicit mode choice; fetch its tokenized
+      // loopback URL shortly after the mode changes so the backend has started it.
+      React.useEffect(() => {
+          if (telemetryMode < 2) {
+              setConsoleInfo({ active: false, url: "" });
+              return;
+          }
+          const id = window.setTimeout(() => {
+              call("get_live_console_info")
+                  .then((info) => setConsoleInfo(info ?? { active: false, url: "" }))
+                  .catch(() => { });
+          }, 500);
+          return () => window.clearTimeout(id);
+      }, [telemetryMode]);
       const handleClearCache = () => {
           setClearing(true);
           call("clear_pipeline_cache")
@@ -98,9 +113,9 @@
                       call("set_telemetry_mode", next).catch(() => { });
                   } }, MODE_LABELS[telemetryMode] || MODE_LABELS[0])),
           telemetryMode >= 2 && (React.createElement(ui.PanelSectionRow, null,
-              React.createElement("div", { style: { fontSize: "12px", opacity: 0.85 } },
-                  "Live Console active at ",
-                  React.createElement("code", null, "http://steamdeck.local:8485")))),
+              React.createElement("div", { style: { fontSize: "12px", opacity: 0.85 } }, consoleInfo.active ? (React.createElement(React.Fragment, null,
+                  "Live Console (this device only): ",
+                  React.createElement("code", null, consoleInfo.url))) : ("Live Console is off. Cycle the telemetry mode back to this mode to start it.")))),
           React.createElement(ui.PanelSectionRow, null,
               React.createElement(ui.ToggleField, { label: "Enable Compute Shaders", checked: enableCompute, onChange: (val) => onToggleFlag("enable_compute", val) })),
           React.createElement(ui.PanelSectionRow, null,
@@ -145,23 +160,16 @@
   }
   const StudioPage = () => {
       const [games, setGames] = React.useState([]);
-      const [uploads, setUploads] = React.useState([]);
-      const [keysPresent, setKeysPresent] = React.useState(false);
       const [devMode, setDevMode] = React.useState(false);
-      const [dropzoneActive, setDropzoneActive] = React.useState(false);
       const [buildTitle, setBuildTitle] = React.useState(null);
       const [buildPct, setBuildPct] = React.useState(0);
       const [buildDetail, setBuildDetail] = React.useState("");
-      const [importNote, setImportNote] = React.useState("");
       const [qrSvg, setQrSvg] = React.useState("");
       const refreshState = () => {
           call("get_studio_state")
               .then((res) => {
               setGames(res.games || []);
-              setUploads(res.uploads || []);
-              setKeysPresent(Boolean(res.keys_present));
               setDevMode(Boolean(res.developer_mode));
-              setDropzoneActive(Boolean(res.dropzone_active));
               setBuildTitle(res.build_active_title);
               setBuildPct(res.build_progress_pct || 0);
               setBuildDetail(res.build_chunk_detail || "");
@@ -174,14 +182,7 @@
       return (React.createElement("div", { style: { padding: "48px 32px", color: "#fff" } },
           React.createElement("h1", null, "RecompDeck Studio"),
           React.createElement("p", { style: { opacity: 0.8 } }, "100% Native Linux ELF Static Recompilation (RADV Vulkan, -Wl,-Bsymbolic, Direct SteamOS Execution, Firmware-Free Boot)."),
-          !keysPresent && (React.createElement("div", { style: { padding: "12px", background: "#3a2518", borderRadius: "6px", marginBottom: "16px" } },
-              React.createElement("strong", null, "First-Run Setup:"),
-              " Place user-provided ",
-              React.createElement("code", null, "prod.keys"),
-              " in",
-              " ",
-              React.createElement("code", null, "/home/deck/homebrew/data/RecompDeck/keys/prod.keys"),
-              " or use 1-Click Local Import below.")),
+          React.createElement("div", { style: { padding: "12px", background: "#1f2a38", borderRadius: "6px", marginBottom: "16px" } }, "RecompDeck builds only from a game folder you have already extracted. Building from an extracted folder arrives with the upcoming title-preparation work."),
           buildTitle && (React.createElement(ui.PanelSection, { title: `Building ${buildTitle}` },
               React.createElement(ui.PanelSectionRow, null,
                   React.createElement("div", null,
@@ -191,20 +192,7 @@
                           "%"))),
               devMode && buildDetail && (React.createElement(ui.PanelSectionRow, null,
                   React.createElement("div", { style: { fontSize: "12px", fontFamily: "monospace", opacity: 0.85 } }, buildDetail))))),
-          React.createElement(ui.PanelSection, { title: "Zero-Setup Migration, Cloud Sync & LAN Dropzone" },
-              React.createElement(ui.PanelSectionRow, null,
-                  React.createElement(ui.ButtonItem, { layout: "below", onClick: () => {
-                          call("run_auto_discovery_import").then((r) => {
-                              setImportNote(`Import (${r.status}): keys=${r.keys_imported ? "yes" : "no"}, ROMs=${r.roms_found}, saves=${r.saves_copied}`);
-                              refreshState();
-                          });
-                      } }, "1-Click Import from Local Emulator Folders")),
-              importNote && (React.createElement(ui.PanelSectionRow, null,
-                  React.createElement("div", { style: { fontSize: "12px", opacity: 0.85 } }, importNote))),
-              React.createElement(ui.PanelSectionRow, null,
-                  React.createElement(ui.ToggleField, { label: "LAN Web Dropzone (http://steamdeck.local:8484)", checked: dropzoneActive, onChange: (val) => {
-                          call("toggle_web_dropzone", val).then((active) => setDropzoneActive(active));
-                      } })),
+          React.createElement(ui.PanelSection, { title: "Cloud Sync" },
               React.createElement(ui.PanelSectionRow, null,
                   React.createElement(ui.ButtonItem, { layout: "below", onClick: () => {
                           call("get_gdrive_qr_prompt").then((res) => {
@@ -214,40 +202,16 @@
                       } }, "Link Google Drive Cloud Sync (QR Code)")),
               qrSvg && (React.createElement(ui.PanelSectionRow, null,
                   React.createElement("div", { style: { marginTop: "8px" }, dangerouslySetInnerHTML: { __html: qrSvg } })))),
-          uploads.length > 0 && (React.createElement(ui.PanelSection, { title: "Uploaded NSP / XCI Ready to Build" }, uploads.map((u) => {
-              const stem = u.name.replace(/\.(nsp|xci)$/i, "");
-              return (React.createElement(ui.PanelSectionRow, { key: u.path },
-                  React.createElement(ui.ButtonItem, { layout: "below", onClick: () => {
-                          call("start_title_build", stem, u.path).then(refreshState);
-                      } },
-                      "Build ",
-                      u.name,
-                      " \u2192 libgame.so")));
-          }))),
           React.createElement(ui.PanelSection, { title: "Compiled Library" }, games.length === 0 ? (React.createElement(ui.PanelSectionRow, null,
-              React.createElement("div", null, "No compiled games yet. Enable LAN Web Drop (:8484) or import local NSP/XCI to build."))) : (games.map((g) => (React.createElement(React.Fragment, { key: g.title_id },
-              React.createElement(ui.PanelSectionRow, null,
-                  React.createElement(ui.ButtonItem, { layout: "below", onClick: () => {
-                          if (g.parked) {
-                              call("restore_parked_game", g.title_id).then(refreshState);
-                          }
-                          else {
-                              call("launch_game", g.title_id);
-                          }
-                      } }, g.parked
-                      ? `Restore ${g.name} (${g.title_id}) from LAN`
-                      : `Launch ${g.name} (${g.title_id}) — ${g.status}`)),
-              !g.parked && (React.createElement(React.Fragment, null,
-                  React.createElement(ui.PanelSectionRow, null,
-                      React.createElement(ui.ButtonItem, { layout: "below", onClick: () => registerSteamShortcut(g.title_id, g.name) },
-                          "Add ",
-                          g.name,
-                          " to Steam Library")),
-                  React.createElement(ui.PanelSectionRow, null,
-                      React.createElement(ui.ButtonItem, { layout: "below", onClick: () => call("park_game_on_lan", g.title_id).then(refreshState) },
-                          "Park ",
-                          g.name,
-                          " to LAN Cold Storage (.tar.zst)")))),
+              React.createElement("div", null, "No compiled games yet."))) : (games.map((g) => (React.createElement(React.Fragment, { key: g.title_id },
+              React.createElement(ui.PanelSectionRow, null, g.parked ? (
+              // LAN park/restore is parked as a feature: no Park or Restore controls are shown.
+              React.createElement("div", null, `${g.name} (${g.title_id}) — ${g.status}`)) : (React.createElement(ui.ButtonItem, { layout: "below", onClick: () => call("launch_game", g.title_id) }, `Launch ${g.name} (${g.title_id}) — ${g.status}`))),
+              !g.parked && (React.createElement(ui.PanelSectionRow, null,
+                  React.createElement(ui.ButtonItem, { layout: "below", onClick: () => registerSteamShortcut(g.title_id, g.name) },
+                      "Add ",
+                      g.name,
+                      " to Steam Library"))),
               g.has_rollback && (React.createElement(ui.PanelSectionRow, null,
                   React.createElement(ui.ButtonItem, { layout: "below", onClick: () => call("rollback_game_version", g.title_id).then(refreshState) },
                       "Rollback ",

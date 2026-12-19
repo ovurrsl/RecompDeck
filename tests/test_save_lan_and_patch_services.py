@@ -11,7 +11,7 @@ from py_modules.lan_archive import park_game_to_lan, restore_game_from_lan
 from py_modules.ldn_discovery import LdnRoomBeacon
 
 
-class TestPhase3CloudAndLAN(unittest.TestCase):
+class TestSaveLanAndPatchServices(unittest.TestCase):
     def test_rolling_5_slot_save_sync_and_importer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -79,36 +79,6 @@ class TestPhase3CloudAndLAN(unittest.TestCase):
         )
         parsed = LdnRoomBeacon.from_bytes(beacon.to_bytes())
         self.assertEqual(parsed, beacon)
-
-    def test_web_dropzone_upload_roundtrip(self) -> None:
-        import asyncio
-        import urllib.request
-        from py_modules.lan_archive import start_web_dropzone_server
-
-        async def _run() -> None:
-            with tempfile.TemporaryDirectory() as tmp:
-                upload_dir = Path(tmp) / "uploads"
-                server = await start_web_dropzone_server(upload_dir, host="127.0.0.1", port=0)
-                port = server.sockets[0].getsockname()[1]
-                try:
-                    req = urllib.request.Request(
-                        f"http://127.0.0.1:{port}/upload",
-                        data=b"NSP_PAYLOAD",
-                        headers={"X-Filename": "game.nsp"},
-                        method="POST",
-                    )
-                    def _post() -> int:
-                        with urllib.request.urlopen(req, timeout=2) as resp:
-                            return resp.status
-
-                    status = await asyncio.to_thread(_post)
-                    self.assertEqual(status, 200)
-                    self.assertEqual((upload_dir / "game.nsp").read_bytes(), b"NSP_PAYLOAD")
-                finally:
-                    server.close()
-                    await server.wait_closed()
-
-        asyncio.run(_run())
 
     def test_pchtxt_runtime_patch_loader(self) -> None:
         from py_modules.patch_loader import apply_patches_to_buffer, parse_pchtxt

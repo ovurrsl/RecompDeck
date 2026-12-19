@@ -11,7 +11,7 @@ def state(pid):
         return None
 
 
-class PhaseA(unittest.TestCase):
+class TestCompileProcessAndLinkGates(unittest.TestCase):
     def test_killpg_freezes_tree(self):
         p = subprocess.Popen(["sh", "-c", "sleep 30 & sleep 30 & wait"], start_new_session=True)
         time.sleep(0.4)
