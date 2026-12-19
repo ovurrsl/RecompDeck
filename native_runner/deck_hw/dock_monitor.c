@@ -755,8 +755,11 @@ bool dock_poll_external_display_from_root(
             state->dock_pending_state = hdmi_connected;
             state->dock_pending_since_ns = now_ns;
             hdmi_connected = prev_docked;
-        } else if (now_ns < state->dock_pending_since_ns ||
-                   (now_ns - state->dock_pending_since_ns) < DOCK_DEBOUNCE_NS) {
+        } else if (now_ns < state->dock_pending_since_ns) {
+            /* Clock went backwards: restart the stability window from now. */
+            state->dock_pending_since_ns = now_ns;
+            hdmi_connected = prev_docked;
+        } else if ((now_ns - state->dock_pending_since_ns) < DOCK_DEBOUNCE_NS) {
             hdmi_connected = prev_docked;
         } else {
             state->dock_pending_valid = false;
