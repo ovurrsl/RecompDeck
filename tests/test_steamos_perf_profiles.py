@@ -699,7 +699,7 @@ int main(int argc, char **argv) {
             self.assertIn(field, drawer_tsx)
 
         for ui_tok in (
-            "[0, 30, 40, 60, 90, 120]",
+            "[0, 30, 40, 45, 60, 90, 120]",
             '"set_fps_cap"',
             '"sync_gamescope_perf"',
             "Sync Gamescope",
