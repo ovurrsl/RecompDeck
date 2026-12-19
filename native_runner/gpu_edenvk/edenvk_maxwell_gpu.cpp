@@ -856,7 +856,25 @@ struct EdenVkMaxwellGpu {
     VkDeviceSize min_ubo_align = 256ULL;
     VkDeviceSize min_host_import_align = 4096ULL;
     std::unordered_map<uint64_t, HostMemChunk> host_mem_chunks;
-    BatchPageMask host_zc_used_mask{};
+    uint64_t zc_last_chunk_base = ~0ULL;
+    VkBuffer zc_last_chunk_buf = VK_NULL_HANDLE;
+    std::unordered_map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> host_zc_used_by_page;
+    std::vector<std::pair<uint64_t, uint64_t>> host_zc_used_large;
+    uint64_t zc_last_mark_va = 0ULL;
+    uint64_t zc_last_mark_len = 0ULL;
+    uint64_t zc_used_min_va = ~0ULL;
+    uint64_t zc_used_max_end = 0ULL;
+    uint64_t zc_hot_pages[64]{};
+    uint32_t zc_hot_page_count = 0u;
+    uint64_t zc_flushes = 0ULL;
+    uint64_t zc_hits = 0ULL;
+    uint64_t zc_miss_align = 0ULL;
+    uint64_t zc_miss_cross = 0ULL;
+    uint64_t zc_miss_resolve = 0ULL;
+    uint64_t zc_miss_import = 0ULL;
+    uint32_t zc_chunks_ok = 0u;
+    uint32_t zc_chunks_fail = 0u;
+    int32_t zc_last_err = 0;
     uint64_t rt_use_seq = 0;
     CachedTexture fallback_white_tex{};
     std::vector<uint8_t> last_frame_rgba;
@@ -3810,7 +3828,12 @@ void InvalidateBatchRingCaches(EdenVkMaxwellGpu *gpu) noexcept {
     gpu->batch_ssbo_by_page.clear();
     gpu->batch_ssbo_large.clear();
     gpu->batch_ssbo_page_mask.Reset();
-    gpu->host_zc_used_mask.Reset();
+    gpu->host_zc_used_by_page.clear();
+    gpu->host_zc_used_large.clear();
+    gpu->zc_last_mark_va = 0ULL;
+    gpu->zc_last_mark_len = 0ULL;
+    gpu->zc_used_min_va = ~0ULL;
+    gpu->zc_used_max_end = 0ULL;
     gpu->batch_ring_gen++;
     gpu->cb_inline_dirty = true;
     gpu->cb_inline_dirty_end = 0ULL;
@@ -3900,12 +3923,78 @@ void InvalidateCacheByPage(
     }
 }
 
+inline void MarkHostZcRange(EdenVkMaxwellGpu *gpu, uint64_t va, uint64_t len) {
+    if (!gpu || va == 0ULL || len == 0ULL) return;
+    if (gpu->zc_last_mark_va == va && gpu->zc_last_mark_len == len) return;
+    const uint64_t end_va = (UINT64_MAX - va >= len) ? (va + len) : UINT64_MAX;
+    gpu->zc_last_mark_va = va;
+    gpu->zc_last_mark_len = len;
+    if (va < gpu->zc_used_min_va) gpu->zc_used_min_va = va;
+    if (end_va > gpu->zc_used_max_end) gpu->zc_used_max_end = end_va;
+    const uint64_t p0 = va >> 16;
+    const uint64_t p1 = (end_va - 1ULL) >> 16;
+    if (p1 - p0 >= 64ULL) {
+        gpu->host_zc_used_large.emplace_back(va, len);
+        return;
+    }
+    for (uint64_t p = p0; p <= p1; ++p) {
+        auto &vec = gpu->host_zc_used_by_page[p];
+        if (!vec.empty() && vec.back().first == va && vec.back().second == len) continue;
+        vec.emplace_back(va, len);
+    }
+}
+
+inline bool HostZcOverlapsRange(const EdenVkMaxwellGpu *gpu, uint64_t start_va, uint64_t len) {
+    if (!gpu || start_va == 0ULL || len == 0ULL) return false;
+    if (gpu->zc_used_min_va == ~0ULL) return false;
+    const uint64_t end_va = (UINT64_MAX - start_va >= len) ? (start_va + len) : UINT64_MAX;
+    if (end_va <= gpu->zc_used_min_va || start_va >= gpu->zc_used_max_end) return false;
+    for (const auto &r : gpu->host_zc_used_large) {
+        if (RangesOverlap(r.first, r.second, start_va, len)) return true;
+    }
+    const uint64_t p0 = start_va >> 16;
+    const uint64_t p1 = (end_va - 1ULL) >> 16;
+    if (p1 - p0 >= 64ULL) {
+        for (const auto &[_, vec] : gpu->host_zc_used_by_page) {
+            for (const auto &r : vec) {
+                if (RangesOverlap(r.first, r.second, start_va, len)) return true;
+            }
+        }
+        return false;
+    }
+    for (uint64_t p = p0; p <= p1; ++p) {
+        auto it = gpu->host_zc_used_by_page.find(p);
+        if (it == gpu->host_zc_used_by_page.end()) continue;
+        for (const auto &r : it->second) {
+            if (RangesOverlap(r.first, r.second, start_va, len)) return true;
+        }
+    }
+    return false;
+}
+
+inline void MarkHostZcHotPages(EdenVkMaxwellGpu *gpu, uint64_t start_va, uint64_t len) {
+    if (!gpu || start_va == 0ULL || len == 0ULL || gpu->zc_hot_page_count >= 64u) return;
+    const uint64_t end_va = (UINT64_MAX - start_va >= len) ? (start_va + len) : UINT64_MAX;
+    const uint64_t p0 = start_va >> 16;
+    const uint64_t p1 = (end_va - 1ULL) >> 16;
+    if (p1 - p0 >= 16ULL) return;
+    for (uint64_t p = p0; p <= p1 && gpu->zc_hot_page_count < 64u; ++p) {
+        bool exists = false;
+        for (uint32_t i = 0; i < gpu->zc_hot_page_count; ++i) {
+            if (gpu->zc_hot_pages[i] == p) { exists = true; break; }
+        }
+        if (!exists) gpu->zc_hot_pages[gpu->zc_hot_page_count++] = p;
+    }
+}
+
 void InvalidateBatchCachesForRange(EdenVkMaxwellGpu *gpu, uint64_t start_va, uint64_t len) {
     if (!gpu || start_va == 0ULL || len == 0ULL) {
         return;
     }
     if (gpu->zero_copy_enabled && gpu->batch_open && !gpu->in_invalidate_flush &&
-        gpu->host_zc_used_mask.Overlaps(start_va, len)) {
+        HostZcOverlapsRange(gpu, start_va, len)) {
+        if (GpuTraceEnabled()) gpu->zc_flushes++;
+        MarkHostZcHotPages(gpu, start_va, len);
         gpu->in_invalidate_flush = true;
         (void)FlushPendingDraws(gpu);
         gpu->in_invalidate_flush = false;
@@ -5166,29 +5255,53 @@ bool TryBindHostZeroCopy(
         !gpu->vk_ctx->phys_dev || gpu_va == 0ULL || byte_len == 0ULL) {
         return false;
     }
-    constexpr uint64_t kChunkSize = 4ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kChunkSize = 1ULL * 1024ULL * 1024ULL;
     if (byte_len > kChunkSize) {
+        if (GpuTraceEnabled()) gpu->zc_miss_cross++;
         return false;
+    }
+    if (gpu->zc_hot_page_count > 0u) {
+        const uint64_t end_va = (UINT64_MAX - gpu_va >= byte_len) ? (gpu_va + byte_len) : UINT64_MAX;
+        const uint64_t p0 = gpu_va >> 16;
+        const uint64_t p1 = (end_va - 1ULL) >> 16;
+        for (uint32_t i = 0; i < gpu->zc_hot_page_count; ++i) {
+            const uint64_t hp = gpu->zc_hot_pages[i];
+            if (hp >= p0 && hp <= p1) {
+                if (GpuTraceEnabled()) gpu->zc_miss_import++;
+                return false;
+            }
+        }
     }
     uint64_t guest_va = 0ULL;
     if (!ResolveGpuVa(gpu, gpu_va, byte_len, guest_va)) {
+        if (GpuTraceEnabled()) gpu->zc_miss_resolve++;
         return false;
     }
     const uintptr_t host_addr = reinterpret_cast<uintptr_t>(gpu->guest_base + guest_va);
     if (align_req > 1ULL && (host_addr & (static_cast<uintptr_t>(align_req) - 1u)) != 0u) {
+        if (GpuTraceEnabled()) gpu->zc_miss_align++;
         return false;
     }
     const uint64_t chunk_base = guest_va & ~(kChunkSize - 1ULL);
     const uint64_t chunk_off = guest_va - chunk_base;
     if (chunk_off + byte_len > kChunkSize) {
+        if (GpuTraceEnabled()) gpu->zc_miss_cross++;
         return false;
     }
     if (chunk_base + kChunkSize > gpu->guest_arena_size) {
+        if (GpuTraceEnabled()) gpu->zc_miss_import++;
         return false;
     }
 
+    if (gpu->zc_last_chunk_base == chunk_base && gpu->zc_last_chunk_buf != VK_NULL_HANDLE) {
+        if (GpuTraceEnabled()) gpu->zc_hits++;
+        out_buf = gpu->zc_last_chunk_buf;
+        out_off = static_cast<VkDeviceSize>(chunk_off);
+        return true;
+    }
     auto &chunk = gpu->host_mem_chunks[chunk_base];
     if (chunk.failed) {
+        if (GpuTraceEnabled()) gpu->zc_miss_import++;
         return false;
     }
     if (chunk.buf == VK_NULL_HANDLE) {
@@ -5198,14 +5311,20 @@ bool TryBindHostZeroCopy(
         const VkDeviceSize import_align = std::max<VkDeviceSize>(4096ULL, gpu->min_host_import_align);
         if ((reinterpret_cast<uintptr_t>(import_ptr) & (static_cast<uintptr_t>(import_align) - 1u)) != 0u) {
             chunk.failed = true;
+            gpu->zc_chunks_fail++;
+            gpu->zc_last_err = -1;
+            if (GpuTraceEnabled()) gpu->zc_miss_import++;
             return false;
         }
         VkMemoryHostPointerPropertiesEXT hp_props{};
         hp_props.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
-        if (gpu->fn_get_host_mem_props(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-                                       import_ptr, &hp_props) != VK_SUCCESS ||
-            hp_props.memoryTypeBits == 0u) {
+        VkResult hpr = gpu->fn_get_host_mem_props(
+            dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, import_ptr, &hp_props);
+        if (hpr != VK_SUCCESS || hp_props.memoryTypeBits == 0u) {
             chunk.failed = true;
+            gpu->zc_chunks_fail++;
+            gpu->zc_last_err = static_cast<int32_t>(hpr);
+            if (GpuTraceEnabled()) gpu->zc_miss_import++;
             return false;
         }
         VkPhysicalDeviceMemoryProperties mem_props{};
@@ -5261,17 +5380,25 @@ bool TryBindHostZeroCopy(
         mai.pNext = &imp_info;
         mai.allocationSize = kChunkSize;
         mai.memoryTypeIndex = chosen_type;
-        if (vkAllocateMemory(dev, &mai, nullptr, &chunk.mem) != VK_SUCCESS ||
-            vkBindBufferMemory(dev, chunk.buf, chunk.mem, 0u) != VK_SUCCESS) {
+        VkResult mar = vkAllocateMemory(dev, &mai, nullptr, &chunk.mem);
+        VkResult bbr = (mar == VK_SUCCESS) ? vkBindBufferMemory(dev, chunk.buf, chunk.mem, 0u) : mar;
+        if (mar != VK_SUCCESS || bbr != VK_SUCCESS) {
             if (chunk.mem) vkFreeMemory(dev, chunk.mem, nullptr);
             vkDestroyBuffer(dev, chunk.buf, nullptr);
             chunk = {};
             chunk.failed = true;
+            gpu->zc_chunks_fail++;
+            gpu->zc_last_err = static_cast<int32_t>(mar != VK_SUCCESS ? mar : bbr);
+            if (GpuTraceEnabled()) gpu->zc_miss_import++;
             return false;
         }
         chunk.size = kChunkSize;
+        gpu->zc_chunks_ok++;
     }
 
+    if (GpuTraceEnabled()) gpu->zc_hits++;
+    gpu->zc_last_chunk_base = chunk_base;
+    gpu->zc_last_chunk_buf = chunk.buf;
     out_buf = chunk.buf;
     out_off = static_cast<VkDeviceSize>(chunk_off);
     return true;
@@ -8655,7 +8782,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 uint64_t copy_sbytes = raw_sbytes;
                 VkBuffer zc_vb = VK_NULL_HANDLE;
                 VkDeviceSize zc_vb_off = 0u;
-                if (TryBindHostZeroCopy(gpu, vs.addr, raw_sbytes, 16ULL, zc_vb, zc_vb_off)) {
+                if (TryBindHostZeroCopy(gpu, vs.addr, raw_sbytes, 4ULL, zc_vb, zc_vb_off)) {
                     copy_sbytes = 0ULL;
                     vb_zc_bufs[s] = zc_vb;
                     vb_zc_offs[s] = zc_vb_off;
@@ -9215,7 +9342,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                 if ((vb_zc_mask & (1u << s)) != 0u) {
                     bound_vbs[s] = vb_zc_bufs[s];
                     bound_vb_offsets[s] = vb_zc_offs[s];
-                    gpu->host_zc_used_mask.MarkRange(vs.addr, stream_raw_sizes[s]);
+                    MarkHostZcRange(gpu, vs.addr, stream_raw_sizes[s]);
                     continue;
                 }
                 if (ring_valid && (vb_hit_mask & (1u << s)) != 0u) {
@@ -9277,7 +9404,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
             if (ib_zc_hit) {
                 bound_ib_buf = ib_zc_buf;
                 ib_base = ib_zc_off;
-                gpu->host_zc_used_mask.MarkRange(slice_src_va, ib_write_bytes);
+                MarkHostZcRange(gpu, slice_src_va, ib_write_bytes);
             } else if (gpu->batch_ring_gen == start_ring_gen && ib_cached_hit) {
                 ib_base = ib_cached_off;
             } else {
@@ -9374,7 +9501,7 @@ int ExecuteRenderPass(EdenVkMaxwellGpu *gpu, bool with_draw, bool indexed) {
                     bind_buf = ubo_cached_buf[s];
                     bind_off = ubo_cached_off[s];
                     bind_range = ubo_cached_range[s];
-                    gpu->host_zc_used_mask.MarkRange(plan.src_va, plan.slice_len);
+                    MarkHostZcRange(gpu, plan.src_va, plan.slice_len);
                 } else if (gpu->batch_ring_gen == start_ring_gen && s < 32u && (ubo_hit_mask & (1u << s)) != 0u) {
                     bind_buf = gpu->ubo_buf;
                     bind_off = ubo_cached_off[s];
@@ -15144,6 +15271,17 @@ extern "C" EdenVkMaxwellGpu *edenvk_maxwell_gpu_create(
                 (gpu->fn_get_host_mem_props != nullptr) &&
                 (gpu->min_host_import_align <= 4096ULL) &&
                 !(zc_env && zc_env[0] == '0' && zc_env[1] == '\0');
+            if (GpuTraceEnabled()) {
+                std::fprintf(
+                    stderr,
+                    "[GPU_TRACE] zero_copy init en=%d fn=%d imp_align=%llu ubo_align=%llu\n",
+                    gpu->zero_copy_enabled ? 1 : 0,
+                    gpu->fn_get_host_mem_props != nullptr ? 1 : 0,
+                    static_cast<unsigned long long>(gpu->min_host_import_align),
+                    static_cast<unsigned long long>(gpu->min_ubo_align)
+                );
+                std::fflush(stderr);
+            }
         }
 #endif
     }
@@ -15451,6 +15589,23 @@ extern "C" void edenvk_maxwell_gpu_destroy(EdenVkMaxwellGpu *gpu) {
             if (b.buf && gpu->allocator) vmaDestroyBuffer(gpu->allocator, b.buf, b.alloc);
         }
         gpu->comp_ubo_pool.clear();
+        if (GpuTraceEnabled() && gpu->zero_copy_enabled) {
+            std::fprintf(
+                stderr,
+                "[GPU_TRACE] zero_copy stats hit=%llu miss(align=%llu,cross=%llu,res=%llu,imp=%llu) fl=%llu hot=%u chunks(ok=%u,fail=%u,err=%d)\n",
+                static_cast<unsigned long long>(gpu->zc_hits),
+                static_cast<unsigned long long>(gpu->zc_miss_align),
+                static_cast<unsigned long long>(gpu->zc_miss_cross),
+                static_cast<unsigned long long>(gpu->zc_miss_resolve),
+                static_cast<unsigned long long>(gpu->zc_miss_import),
+                static_cast<unsigned long long>(gpu->zc_flushes),
+                gpu->zc_hot_page_count,
+                gpu->zc_chunks_ok,
+                gpu->zc_chunks_fail,
+                gpu->zc_last_err
+            );
+            std::fflush(stderr);
+        }
         for (auto &[_, ch] : gpu->host_mem_chunks) {
             if (ch.buf) vkDestroyBuffer(dev, ch.buf, nullptr);
             if (ch.mem) vkFreeMemory(dev, ch.mem, nullptr);
@@ -15737,6 +15892,24 @@ extern "C" int edenvk_maxwell_gpu_present_buffer(
                         gpu->trace.frame_tex_inval_rt
                     );
                     std::fflush(stderr);
+                    if (gpu->zero_copy_enabled && (f3d == 10u || (f3d % 300u) == 0u)) {
+                        std::fprintf(
+                            stderr,
+                            "[GPU_TRACE] zero_copy stats#%llu hit=%llu miss(align=%llu,cross=%llu,res=%llu,imp=%llu) fl=%llu hot=%u chunks(ok=%u,fail=%u,err=%d)\n",
+                            static_cast<unsigned long long>(f3d),
+                            static_cast<unsigned long long>(gpu->zc_hits),
+                            static_cast<unsigned long long>(gpu->zc_miss_align),
+                            static_cast<unsigned long long>(gpu->zc_miss_cross),
+                            static_cast<unsigned long long>(gpu->zc_miss_resolve),
+                            static_cast<unsigned long long>(gpu->zc_miss_import),
+                            static_cast<unsigned long long>(gpu->zc_flushes),
+                            gpu->zc_hot_page_count,
+                            gpu->zc_chunks_ok,
+                            gpu->zc_chunks_fail,
+                            gpu->zc_last_err
+                        );
+                        std::fflush(stderr);
+                    }
                 }
             }
             gpu->trace.frame_draws = 0u;
