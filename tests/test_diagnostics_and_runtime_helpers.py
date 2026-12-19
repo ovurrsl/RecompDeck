@@ -90,7 +90,7 @@ class HorizonAccountUid(ctypes.Structure):
     ]
 
 
-class TestV2Subsystems(unittest.TestCase):
+class TestDiagnosticsAndRuntimeHelpers(unittest.TestCase):
     def test_blackbox_harvester_live_console_and_recomp_pcs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
