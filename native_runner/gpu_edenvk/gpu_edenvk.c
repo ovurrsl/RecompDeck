@@ -587,6 +587,36 @@ bool edenvk_probe_sdl3(char *out_ver, size_t out_cap) {
     return ok;
 }
 
+static void edenvk_append_host_mem_ext(
+    VkPhysicalDevice phys,
+    const char **dev_exts,
+    uint32_t *dev_ext_count,
+    uint32_t max_exts
+) {
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+    if (!dev_exts || !dev_ext_count || *dev_ext_count >= max_exts) return;
+    uint32_t avail_ext_count = 0;
+    if (vkEnumerateDeviceExtensionProperties(phys, NULL, &avail_ext_count, NULL) == VK_SUCCESS &&
+        avail_ext_count > 0) {
+        if (avail_ext_count > 512) avail_ext_count = 512;
+        VkExtensionProperties avail_exts[512];
+        if (vkEnumerateDeviceExtensionProperties(phys, NULL, &avail_ext_count, avail_exts) == VK_SUCCESS) {
+            for (uint32_t i = 0; i < avail_ext_count; i++) {
+                if (strcmp(avail_exts[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) {
+                    dev_exts[(*dev_ext_count)++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+                    break;
+                }
+            }
+        }
+    }
+#else
+    (void)phys;
+    (void)dev_exts;
+    (void)dev_ext_count;
+    (void)max_exts;
+#endif
+}
+
 int edenvk_init_device(EdenVkContext *ctx) {
     if (!ctx) return -1;
     memset(ctx, 0, sizeof(*ctx));
@@ -638,10 +668,16 @@ int edenvk_init_device(EdenVkContext *ctx) {
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
 
+    const char *dev_exts[1] = {NULL};
+    uint32_t dev_ext_count = 0;
+    edenvk_append_host_mem_ext(phys, dev_exts, &dev_ext_count, 1);
+
     VkDeviceCreateInfo dci = {0};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = dev_ext_count;
+    dci.ppEnabledExtensionNames = dev_ext_count > 0 ? dev_exts : NULL;
 
     VkDevice dev = VK_NULL_HANDLE;
     if (vkCreateDevice(phys, &dci, NULL, &dev) != VK_SUCCESS || dev == VK_NULL_HANDLE) {
@@ -863,22 +899,8 @@ int edenvk_init_windowed_swapchain(EdenVkContext *ctx, const char *title, int wi
 
     const char *dev_exts[2] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, NULL};
     uint32_t dev_ext_count = 1;
-#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
-    uint32_t avail_ext_count = 0;
-    if (vkEnumerateDeviceExtensionProperties(phys, NULL, &avail_ext_count, NULL) == VK_SUCCESS &&
-        avail_ext_count > 0) {
-        if (avail_ext_count > 512) avail_ext_count = 512;
-        VkExtensionProperties avail_exts[512];
-        if (vkEnumerateDeviceExtensionProperties(phys, NULL, &avail_ext_count, avail_exts) == VK_SUCCESS) {
-            for (uint32_t i = 0; i < avail_ext_count; i++) {
-                if (strcmp(avail_exts[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) {
-                    dev_exts[dev_ext_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
-                    break;
-                }
-            }
-        }
-    }
-#endif
+    edenvk_append_host_mem_ext(phys, dev_exts, &dev_ext_count, 2);
+
     VkDeviceCreateInfo dci = {0};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
