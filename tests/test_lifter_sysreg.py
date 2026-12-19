@@ -967,7 +967,8 @@ class OverrideTrampolinePatchTests(unittest.TestCase):
         from patch_libgame_overrides import _compile_shard, build_override_dispatch_c, build_override_globals_c
 
         src = build_override_dispatch_c([0x7100000000, 0x7100000040])
-        self.assertIn("recomp_l1_cache[1024U]", src)
+        self.assertIn("recomp_l1_ptr", src)
+        self.assertIn("calloc(1024U, sizeof(recomp_dispatch_ent))", src)
         self.assertIn("recomp_lookup_cache[32768U]", src)
         self.assertIn("recomp_lookup_fn_fast(uint64_t pc)", src)
         self.assertIn("recomp_lookup_fn(uint64_t pc)", src)
