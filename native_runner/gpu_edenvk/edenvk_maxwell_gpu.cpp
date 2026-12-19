@@ -14716,8 +14716,10 @@ int ApplyPullerOrSubchannelMethod(EdenVkMaxwellGpu *gpu, uint32_t subch, uint32_
                                  gpu->compute_qmd_addr, gpu->compute_code_addr);
             }
             {
+                /* Opt-in until compute dispatch stops draining the GPU on every call:
+                 * on device it took 3D frame times from about 30 ms to 340-415 ms (#181). */
                 const char *comp_env = std::getenv("RECOMPDECK_ENABLE_COMPUTE");
-                if (!comp_env || std::strcmp(comp_env, "0") != 0) {
+                if (comp_env && std::strcmp(comp_env, "1") == 0) {
                     ExecuteComputeDispatch(gpu);
                 }
             }
