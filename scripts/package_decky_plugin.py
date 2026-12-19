@@ -25,6 +25,7 @@ REQUIRED_RELATIVE_PATHS = (
     "native_runner/include/recomp_host_api.h",
     "assets/open_sysdata/pua_glyph_map.json",
     "assets/open_sysdata/open_mii_default.json",
+    "assets/banner.svg",
 )
 
 

@@ -1397,6 +1397,22 @@ int main(int argc, char **argv) {
                 self.assertEqual(cleared["cleared_bytes"], 2048)
                 self.assertFalse(cache_path.exists())
 
+    def test_plugin_banner_and_installer_script(self) -> None:
+        meta = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        image_rel = meta.get("publish", {}).get("image", "")
+        self.assertTrue(image_rel, "plugin.json publish.image must be set")
+        image_path = REPO_ROOT / image_rel
+        self.assertTrue(image_path.is_file(), f"Missing banner image: {image_rel}")
+        self.assertIn("<svg", image_path.read_text(encoding="utf-8"))
+
+        pkg_py = (REPO_ROOT / "scripts" / "package_decky_plugin.py").read_text(encoding="utf-8")
+        self.assertIn(image_rel, pkg_py)
+
+        installer = REPO_ROOT / "scripts" / "install_decky_plugin.sh"
+        raw = installer.read_bytes()
+        self.assertNotIn(b"\r", raw, "install_decky_plugin.sh must use LF endings")
+        self.assertIn(b"plugin_loader.service", raw)
+
 
 if __name__ == "__main__":
     unittest.main()

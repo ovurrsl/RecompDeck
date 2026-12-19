@@ -6,6 +6,6 @@
   "publish": {
     "tags": ["emulation", "recompilation", "arm64", "vulkan"],
     "description": "Native ARM64-to-x86_64 static recompilation engine and Decky Loader plugin for SteamOS (Steam Deck LCD, Steam Deck OLED, and Steam Machine 2026) - native Linux ELF with RADV Vulkan.",
-    "image": ""
+    "image": "assets/banner.svg"
   }
 }
