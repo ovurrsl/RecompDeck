@@ -2,18 +2,29 @@
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import re
+import secrets
 import struct
 from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 from py_modules.zst_archive import zstd_compress_bytes
 
 MAX_LOG_BYTES = 50 * 1024 * 1024  # 50 MB strict FIFO cap
 LIVE_CONSOLE_PORT = 8485
+LIVE_CONSOLE_HOST = "127.0.0.1"
+MAX_CONSOLE_LINE_BYTES = 8 * 1024  # request line / single header line
+MAX_CONSOLE_HEADERS = 64
+MAX_CONSOLE_BODY_BYTES = 16 * 1024
+MAX_CONSOLE_FRAME_BYTES = 64 * 1024
+CONSOLE_READ_TIMEOUT_SEC = 10.0
+_LOOPBACK_BIND_HOSTS = frozenset({"127.0.0.1", "::1"})
+_LOCAL_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
 BLACKBOX_MAGIC = 0x52424258  # 'RBBX'
 BLACKBOX_HEADER_SIZE = 64
 BLACKBOX_PACKET_SIZE = 64
@@ -159,8 +170,20 @@ def _encode_ws_text_frame(text: str) -> bytes:
     return _encode_ws_frame(0x1, text.encode("utf-8"))
 
 
-async def _read_ws_client_frame(reader: asyncio.StreamReader) -> Optional[Tuple[int, bytes]]:
-    """Decode a single RFC 6455 client-to-server WebSocket frame. Returns (opcode, payload) or None on EOF."""
+class _WsFrameTooLarge(Exception):
+    """Client frame payload exceeds the console frame cap."""
+
+
+async def _read_ws_client_frame(
+    reader: asyncio.StreamReader,
+    max_payload: int = MAX_CONSOLE_FRAME_BYTES,
+    read_timeout: float = CONSOLE_READ_TIMEOUT_SEC,
+) -> Optional[Tuple[int, bytes]]:
+    """
+    Decode a single RFC 6455 client-to-server WebSocket frame.
+    Returns (opcode, payload), or None on EOF / timeout mid-frame.
+    Raises _WsFrameTooLarge when the declared payload exceeds max_payload.
+    """
     try:
         hdr = await reader.readexactly(2)
     except (asyncio.IncompleteReadError, ConnectionError):
@@ -168,17 +191,23 @@ async def _read_ws_client_frame(reader: asyncio.StreamReader) -> Optional[Tuple[
     opcode = hdr[0] & 0x0F
     masked = bool(hdr[1] & 0x80)
     length = hdr[1] & 0x7F
-    try:
-        if length == 126:
-            length = struct.unpack(">H", await reader.readexactly(2))[0]
-        elif length == 127:
-            length = struct.unpack(">Q", await reader.readexactly(8))[0]
+
+    async def _rest() -> bytes:
+        n = length
+        if n == 126:
+            n = struct.unpack(">H", await reader.readexactly(2))[0]
+        elif n == 127:
+            n = struct.unpack(">Q", await reader.readexactly(8))[0]
+        if n > max_payload:
+            raise _WsFrameTooLarge(n)
         mask_key = await reader.readexactly(4) if masked else b""
-        data = await reader.readexactly(length)
-    except (asyncio.IncompleteReadError, ConnectionError):
+        data = await reader.readexactly(n)
+        return bytes(b ^ mask_key[i & 3] for i, b in enumerate(data)) if masked else data
+
+    try:
+        data = await asyncio.wait_for(_rest(), timeout=read_timeout)
+    except (asyncio.IncompleteReadError, ConnectionError, asyncio.TimeoutError):
         return None
-    if masked:
-        data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
     return opcode, data
 
 
@@ -211,23 +240,87 @@ def _read_blackbox_write_idx(shm_path: Path) -> int:
         return 0
 
 
+def generate_console_token() -> str:
+    """Per-session random token required by every live console request."""
+    return secrets.token_urlsafe(32)
+
+
+def _is_loopback_bind_host(host: str) -> bool:
+    return host in _LOOPBACK_BIND_HOSTS
+
+
+def _hostname_of(authority: str) -> Optional[str]:
+    try:
+        return urlsplit("//" + authority).hostname
+    except ValueError:
+        return None
+
+
+def _is_local_host_header(value: str) -> bool:
+    return _hostname_of(value.strip()) in _LOCAL_HOSTNAMES
+
+
+def _is_local_origin(value: str) -> bool:
+    try:
+        parts = urlsplit(value.strip())
+        hostname = parts.hostname
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and hostname in _LOCAL_HOSTNAMES
+
+
+def _http_response(status: str, ctype: bytes, body: bytes) -> bytes:
+    return (
+        f"HTTP/1.1 {status}\r\nContent-Type: ".encode("ascii")
+        + ctype
+        + f"\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+        + body
+    )
+
+
+def _json_error(status: str, message: str) -> bytes:
+    return _http_response(status, b"application/json", json.dumps({"status": "error", "message": message}).encode("utf-8"))
+
+
 async def start_live_console_server(
     shm_path: Path,
     spoof_registry: HleSpoofRegistry,
-    host: str = "0.0.0.0",
+    *,
+    token: str,
+    host: str = LIVE_CONSOLE_HOST,
     port: int = LIVE_CONSOLE_PORT,
     on_spoof_ipc=None,
     stream_interval_sec: float = 0.25,
+    max_body_bytes: int = MAX_CONSOLE_BODY_BYTES,
+    max_frame_bytes: int = MAX_CONSOLE_FRAME_BYTES,
+    read_timeout_sec: float = CONSOLE_READ_TIMEOUT_SEC,
 ) -> asyncio.AbstractServer:
     """
-    Mode 2 Live LAN Interactive Console (http://steamdeck.local:8485).
-    Allocated ONLY when Developer Mode is toggled ON.
+    Mode 2 Live Interactive Console (http://127.0.0.1:8485/?token=...).
+    Allocated ONLY when Developer Mode is ON and the user selects a console telemetry mode.
+    Security model:
+      - binds loopback only (never the LAN);
+      - every request must carry the per-session token (``?token=`` query or
+        ``X-RecompDeck-Token`` header), including the WebSocket upgrade and POST;
+      - Host and (when present) Origin must name a loopback host, which blocks
+        cross-site and DNS-rebinding requests from browser pages;
+      - header lines, header count, POST bodies and WebSocket frames are capped,
+        and header/body/frame reads time out.
     Supports:
       - GET /ws       : RFC 6455 WebSocket continuously streaming /dev/shm trace events & handling client frames
       - GET /snapshot : [Snapshot Last 15s] JSON dump + stub rankings
       - POST /spoof   : Live HLE Service Spoofing ({"service": "nn::...", "svc_id": 33, "result": 0})
     """
+    if not token:
+        raise ValueError("live console requires a non-empty session token")
+    if not _is_loopback_bind_host(host):
+        raise ValueError(f"live console must bind a loopback address, not {host!r}")
     ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    expected_token = token.encode("utf-8")
+
+    def _token_ok(query_token: str, header_token: str) -> bool:
+        presented = (header_token or query_token).encode("utf-8")
+        return hmac.compare_digest(presented, expected_token)
 
     async def _apply_spoof(service: str, result_code: int, svc_id: Optional[int], clear: bool = False) -> None:
         if clear:
@@ -255,23 +348,59 @@ async def start_live_console_server(
             }
         )
 
+    async def _read_head(reader: asyncio.StreamReader) -> Optional[Tuple[str, str, Dict[str, str]]]:
+        req_line = await reader.readline()
+        if not req_line:
+            return None
+        parts = req_line.decode("utf-8", "replace").strip().split(" ")
+        method = parts[0] if parts else "GET"
+        target = parts[1] if len(parts) > 1 else "/"
+        headers: Dict[str, str] = {}
+        count = 0
+        while True:
+            line = await reader.readline()
+            if not line or line == b"\r\n":
+                break
+            count += 1
+            if count > MAX_CONSOLE_HEADERS:
+                raise ValueError("too many headers")
+            if b":" in line:
+                k, v = line.decode("utf-8", "replace").split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        return method, target, headers
+
     async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            req_line = await reader.readline()
-            if not req_line:
+            try:
+                head = await asyncio.wait_for(_read_head(reader), timeout=read_timeout_sec)
+            except asyncio.TimeoutError:
+                writer.write(_json_error("408 Request Timeout", "request header timeout"))
+                await writer.drain()
                 return
-            parts = req_line.decode("utf-8", "replace").strip().split(" ")
-            method = parts[0] if parts else "GET"
-            path = parts[1] if len(parts) > 1 else "/"
+            except ValueError:  # header line over the reader limit, or too many headers
+                writer.write(_json_error("431 Request Header Fields Too Large", "request headers too large"))
+                await writer.drain()
+                return
+            if head is None:
+                return
+            method, target, headers = head
+            url = urlsplit(target)
+            path = url.path or "/"
+            query_token = parse_qs(url.query).get("token", [""])[0]
 
-            headers: Dict[str, str] = {}
-            while True:
-                line = await reader.readline()
-                if not line or line == b"\r\n":
-                    break
-                if b":" in line:
-                    k, v = line.decode("utf-8", "replace").split(":", 1)
-                    headers[k.strip().lower()] = v.strip()
+            if not _is_local_host_header(headers.get("host", "")):
+                writer.write(_json_error("403 Forbidden", "host not allowed"))
+                await writer.drain()
+                return
+            origin = headers.get("origin")
+            if origin is not None and not _is_local_origin(origin):
+                writer.write(_json_error("403 Forbidden", "origin not allowed"))
+                await writer.drain()
+                return
+            if not _token_ok(query_token, headers.get("x-recompdeck-token", "")):
+                writer.write(_json_error("401 Unauthorized", "missing or invalid session token"))
+                await writer.drain()
+                return
 
             # RFC 6455 WebSocket upgrade on /ws
             if headers.get("upgrade", "").lower() == "websocket" and "sec-websocket-key" in headers:
@@ -292,13 +421,22 @@ async def start_live_console_server(
                 writer.write(_encode_ws_text_frame(_build_stream_payload(64)))
                 await writer.drain()
 
+                def _next_frame() -> "asyncio.Task[Optional[Tuple[int, bytes]]]":
+                    return asyncio.create_task(_read_ws_client_frame(reader, max_frame_bytes, read_timeout_sec))
+
                 # Continuous bidirectional loop: push updates when blackbox advances and handle client frames
-                read_task = asyncio.create_task(_read_ws_client_frame(reader))
+                read_task = _next_frame()
                 try:
                     while not writer.is_closing():
                         done, _ = await asyncio.wait({read_task}, timeout=stream_interval_sec)
                         if read_task in done:
-                            frame = read_task.result()
+                            try:
+                                frame = read_task.result()
+                            except _WsFrameTooLarge:
+                                # 1009 Message Too Big
+                                writer.write(_encode_ws_frame(0x8, struct.pack(">H", 1009)))
+                                await writer.drain()
+                                break
                             if frame is None:
                                 break
                             opcode, payload = frame
@@ -313,6 +451,8 @@ async def start_live_console_server(
                                 try:
                                     msg = json.loads(payload.decode("utf-8", "replace"))
                                 except Exception:
+                                    msg = {}
+                                if not isinstance(msg, dict):
                                     msg = {}
                                 cmd = msg.get("cmd")
                                 if cmd == "spoof":
@@ -336,7 +476,7 @@ async def start_live_console_server(
                                 elif cmd == "snapshot":
                                     writer.write(_encode_ws_text_frame(_build_stream_payload(256)))
                                     await writer.drain()
-                            read_task = asyncio.create_task(_read_ws_client_frame(reader))
+                            read_task = _next_frame()
                         else:
                             cur_idx = _read_blackbox_write_idx(shm_path)
                             if cur_idx != last_idx:
@@ -353,16 +493,47 @@ async def start_live_console_server(
                 return
 
             if method == "POST" and path == "/spoof":
-                length = int(headers.get("content-length", "0"))
-                body = await reader.readexactly(length) if length > 0 else b"{}"
-                data = json.loads(body.decode("utf-8"))
-                svc = str(data.get("service", ""))
-                res_code = int(data.get("result", 0))
+                try:
+                    length = int(headers.get("content-length", "0"))
+                except ValueError:
+                    length = -1
+                if length < 0:
+                    writer.write(_json_error("400 Bad Request", "invalid Content-Length"))
+                    await writer.drain()
+                    return
+                if length > max_body_bytes:
+                    writer.write(_json_error("413 Payload Too Large", "request body too large"))
+                    await writer.drain()
+                    return
+                try:
+                    body = (
+                        await asyncio.wait_for(reader.readexactly(length), timeout=read_timeout_sec)
+                        if length > 0
+                        else b"{}"
+                    )
+                except asyncio.TimeoutError:
+                    writer.write(_json_error("408 Request Timeout", "request body timeout"))
+                    await writer.drain()
+                    return
+                try:
+                    data = json.loads(body.decode("utf-8"))
+                    if not isinstance(data, dict):
+                        raise ValueError("body must be a JSON object")
+                    svc = str(data.get("service", ""))
+                    res_code = int(data.get("result", 0))
+                except (ValueError, TypeError):
+                    writer.write(_json_error("400 Bad Request", "invalid JSON body"))
+                    await writer.drain()
+                    return
                 svc_id = data.get("svc_id")
                 clear = bool(data.get("clear", False))
                 await _apply_spoof(svc, res_code, svc_id, clear=clear)
                 resp = json.dumps({"status": "ok", "spoofs": spoof_registry.snapshot()}).encode("utf-8")
                 ctype = b"application/json"
+            elif method != "GET":
+                writer.write(_json_error("405 Method Not Allowed", "method not allowed"))
+                await writer.drain()
+                return
             elif path == "/snapshot":
                 events = harvest_blackbox_shm(shm_path, max_events=256)
                 ranked = rank_unimplemented_stubs(events)
@@ -378,26 +549,22 @@ async def start_live_console_server(
             else:
                 resp = (
                     b"<!doctype html><html><body style='background:#12151c;color:#eee;font-family:monospace'>"
-                    b"<h1>RecompDeck Live Dev Console (:8485)</h1>"
-                    b"<button onclick=\"fetch('/snapshot').then(r=>r.json()).then(d=>out.textContent=JSON.stringify(d,null,2))\">"
+                    b"<h1>RecompDeck Live Dev Console</h1>"
+                    b"<script>const t=encodeURIComponent(new URLSearchParams(location.search).get('token')||'');</script>"
+                    b"<button onclick=\"fetch('/snapshot?token='+t).then(r=>r.json()).then(d=>out.textContent=JSON.stringify(d,null,2))\">"
                     b"[Snapshot Last 15s]</button>"
                     b"<pre id='out'>Connecting ws://.../ws ...</pre>"
-                    b"<script>const ws=new WebSocket('ws://'+location.host+'/ws');"
+                    b"<script>const ws=new WebSocket('ws://'+location.host+'/ws?token='+t);"
                     b"ws.onmessage=e=>{document.getElementById('out').textContent=e.data};</script>"
                     b"</body></html>"
                 )
                 ctype = b"text/html"
 
-            writer.write(
-                b"HTTP/1.1 200 OK\r\nContent-Type: "
-                + ctype
-                + f"\r\nContent-Length: {len(resp)}\r\n\r\n".encode("ascii")
-                + resp
-            )
+            writer.write(_http_response("200 OK", ctype, resp))
             await writer.drain()
         except Exception:
             pass
         finally:
             writer.close()
 
-    return await asyncio.start_server(_handle, host, port)
+    return await asyncio.start_server(_handle, host, port, limit=MAX_CONSOLE_LINE_BYTES)
