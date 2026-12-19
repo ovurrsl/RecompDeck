@@ -47,7 +47,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 RUNNER_DIR = REPO_ROOT / "native_runner"
 RUNNER_BIN = RUNNER_DIR / "deck-recomp-runner"
 INCLUDE_DIR = RUNNER_DIR / "include"
-RECOMPFORGE_DIR = REPO_ROOT / "recompforge"
 
 
 def _build_pfs0(files: dict[str, bytes]) -> bytes:
@@ -387,17 +386,6 @@ class TestMasterEndToEnd(unittest.TestCase):
                 self.assertEqual(rooms[0].room_code, code)
 
             asyncio.run(_test_ldn_udp())
-
-    def test_recompforge_rust_cli_refuses_pc_exec(self) -> None:
-        if shutil.which("cargo") is None:
-            self.skipTest("cargo is not installed on this host")
-        subprocess.run(["cargo", "build"], cwd=str(RECOMPFORGE_DIR), check=True)
-        forge_bin = RECOMPFORGE_DIR / "target" / "debug" / "recompforge"
-        self.assertTrue(forge_bin.is_file())
-
-        # Invariant: PC game execution must be strictly refused
-        refused = subprocess.run([str(forge_bin), "--run", "0100000000010000"], capture_output=True, text=True)
-        self.assertEqual(refused.returncode, 2)
 
     def test_lz4_nso0_websocket_8485_plugin_park_and_decky_zip(self) -> None:
         from py_modules.diagnostics import HleSpoofRegistry, start_live_console_server

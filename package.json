@@ -4,8 +4,8 @@
   "description": "RecompDeck - Native Static Recompilation Engine for Steam Deck",
   "main": "dist/index.js",
   "scripts": {
-    "build": "rollup -c",
-    "watch": "rollup -c -w",
+    "build": "rollup -c rollup.config.mjs",
+    "watch": "rollup -c rollup.config.mjs -w",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },

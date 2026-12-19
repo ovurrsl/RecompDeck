@@ -1,11 +1,22 @@
 # SPDX-License-Identifier: MIT
 """Compile freestanding aarch64 C with clang+lld and wrap into an NRO0 (no MOD0: static link at guest base)."""
-import struct, subprocess, sys, tempfile
+import shutil, struct, subprocess, sys, tempfile
 from pathlib import Path
 BASE = 0x7100000000
 HERE = Path(__file__).parent
 
+REQUIRED_TOOLS = ("clang", "ld.lld", "llvm-objcopy", "llvm-objdump")
+
+
+def missing_tools() -> list:
+    """Names of the LLVM tools this builder needs that are not on PATH."""
+    return [t for t in REQUIRED_TOOLS if shutil.which(t) is None]
+
+
 def build(c_src: str, opt: str = "-O1", extra_flags=(), general_regs_only=True) -> bytes:
+    missing = missing_tools()
+    if missing:
+        raise FileNotFoundError("aarch64 test builds need these LLVM tools on PATH: " + ", ".join(missing))
     with tempfile.TemporaryDirectory() as td:
         td = Path(td); (td / "t.c").write_text(c_src)
         cmd = ["clang", "--target=aarch64-none-elf", opt, *extra_flags, "-ffreestanding", "-fno-pic",

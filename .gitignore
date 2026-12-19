@@ -1,7 +1,6 @@
 node_modules/
 __pycache__/
 *.pyc
-recompforge/target/
 build/
 native_runner/deck-recomp-runner
 native_runner/deck-recomp-runner.exe
@@ -18,6 +17,15 @@ native_runner/build_obj_win/
 *.exe
 *.o
 *.zip
+*.nso
+*.nro
+*.nsz
+*.npdm
+*.recomp_pcs
+extracted/
+exefs/
+romfs/
+recomp_work/
 
 # Local open-source reference clones and temporary files
 external_refs/
@@ -25,3 +33,8 @@ external_refs/
 *.tmp
 .DS_Store
 Thumbs.db
+
+# Local agent and editor state
+.claude/worktrees/
+.claude/settings.local.json
+.agent/handoff.json

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Vitest configuration for the Decky UI behaviour tests in tests/ui/.
-// It is independent of rollup.config.js (the plugin bundle) and of tsconfig.json
+// It is independent of rollup.config.mjs (the plugin bundle) and of tsconfig.json
 // (npm run typecheck only covers src/).
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";

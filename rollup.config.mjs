@@ -20,6 +20,14 @@ const deckyManifest = {
 
 export default {
   input: "src/index.tsx",
+  // The loader evaluates the IIFE bundle and uses its completion value as the plugin
+  // definition. Naming the bundle (output.name) would turn it into a variable
+  // declaration whose completion value is undefined, so the warning about the
+  // missing name is expected and silenced here; every other warning still shows.
+  onwarn(warning, warn) {
+    if (warning.code === "MISSING_NAME_OPTION_FOR_IIFE_EXPORT") return;
+    warn(warning);
+  },
   output: {
     file: "dist/index.js",
     format: "iife",

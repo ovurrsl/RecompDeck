@@ -28,7 +28,6 @@ RecompDeck does not handle keys, firmware, or decryption. It accepts only game f
 - `native_runner/` — Native C/C++ runtime, Vulkan GPU executor (`gpu_edenvk/`), hardware layer (`deck_hw/`), and OS service bridges (`src/hle/`).
 - `py_modules/` — ARM64-to-C99 lifter, virtual filesystem (`PFS0`/`NSO0`), build pipeline, and Decky backend helpers.
 - `src/` & `main.py` — Decky Loader UI (Simple Console Menu / Developer Mode) and Python plugin bridge.
-- `recompforge/` — Rust helper tool for fast offline analysis and packaging.
 - `docs/` — Architecture, language, and technical decision documentation.
 - `tests/` — Unit and integration verification suite.
 
@@ -36,5 +35,4 @@ RecompDeck does not handle keys, firmware, or decryption. It accepts only game f
 ```bash
 python3 -m unittest discover -s tests -v
 npm test  # UI behaviour tests (vitest + jsdom) in tests/ui/
-cd recompforge && cargo test
 ```
