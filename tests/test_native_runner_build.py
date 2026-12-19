@@ -36,7 +36,7 @@ class TouchPoint16x10(ctypes.Structure):
     ]
 
 
-class TestPhase2DeckHW(unittest.TestCase):
+class TestNativeRunnerBuild(unittest.TestCase):
     def test_build_runner_and_deck_hw_shared_lib(self) -> None:
         subprocess.run(["make", "-C", str(RUNNER_DIR), "clean"], check=True)
         subprocess.run(["make", "-C", str(RUNNER_DIR)], check=True)

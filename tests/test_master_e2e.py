@@ -493,7 +493,7 @@ class TestMasterEndToEnd(unittest.TestCase):
             asyncio.run(_ws_check())
 
             # 3. < 10 MB Decky Plugin Zip Packager & Legal Hygiene Check
-            # Runner presence in the zip is asserted by test_audit_fixes.test_06;
+            # Runner presence in the zip is asserted by test_plugin_regressions.test_06;
             # this test covers hygiene/size/sha and must also run in checkouts
             # where the runner has not been built yet.
             out_zip = tmp_path / "RecompDeck-v0.0.1.zip"

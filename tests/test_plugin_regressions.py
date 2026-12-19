@@ -63,7 +63,7 @@ async def _read_ws_server_text(reader: asyncio.StreamReader) -> dict:
     return json.loads(data.decode("utf-8"))
 
 
-class AuditFixesTests(unittest.TestCase):
+class TestPluginRegressions(unittest.TestCase):
     def test_01_build_pid_registration_and_cleanup(self) -> None:
         started_pids = []
         ended_pids = []

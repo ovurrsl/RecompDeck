@@ -24,7 +24,7 @@ RUNNER_BIN = RUNNER_DIR / "deck-recomp-runner"
 INCLUDE_DIR = RUNNER_DIR / "include"
 
 
-class TestPhase1MVP(unittest.TestCase):
+class TestBuildPipeline(unittest.TestCase):
     def test_exefs_selection_prefers_highest_update(self) -> None:
         pkg = TitlePackage(
             title_id="0100000000010000",

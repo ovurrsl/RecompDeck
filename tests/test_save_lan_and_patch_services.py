@@ -11,7 +11,7 @@ from py_modules.lan_archive import park_game_to_lan, restore_game_from_lan
 from py_modules.ldn_discovery import LdnRoomBeacon
 
 
-class TestPhase3CloudAndLAN(unittest.TestCase):
+class TestSaveLanAndPatchServices(unittest.TestCase):
     def test_rolling_5_slot_save_sync_and_importer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
