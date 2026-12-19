@@ -1317,6 +1317,86 @@ int main(int argc, char **argv) {
         self.assertIn("errno = saved_errno;", main_c)
         self.assertIn("g_signal_stop_efd = ipc_ctx.stop_efd;", main_c)
 
+    def test_plugin_runtime_flags_and_pipeline_cache(self) -> None:
+        import main as main_module
+
+        plugin = main_module.Plugin()
+        with tempfile.TemporaryDirectory() as td:
+            data_root = Path(td) / "data"
+            games_dir = data_root / "games"
+            tid = "0100000000010000"
+            game_dir = games_dir / tid
+            game_dir.mkdir(parents=True)
+            (game_dir / "libgame.so").write_bytes(b"so")
+            (game_dir / "dlc").mkdir()
+            (game_dir / "patch_romfs").mkdir()
+            settings_path = data_root / "settings.json"
+            cache_path = data_root / "vk_pipeline_cache.bin"
+
+            with (
+                patch.object(main_module, "DATA_ROOT", data_root),
+                patch.object(main_module, "GAMES_DIR", games_dir),
+                patch.object(main_module, "SAVES_DIR", data_root / "saves"),
+                patch.object(main_module, "SETTINGS_PATH", settings_path),
+                patch.object(main_module, "PIPELINE_CACHE_PATH", cache_path),
+                patch.object(main_module, "UPLOADS_DIR", data_root / "uploads"),
+                patch.object(main_module, "KEYS_DIR", data_root / "keys"),
+                patch.object(main_module, "chown_deck", lambda *_a, **_kw: None),
+            ):
+                # Default settings
+                defaults = asyncio.run(plugin.get_plugin_settings())
+                self.assertEqual(defaults["enable_compute"], "auto")
+                self.assertEqual(defaults["zero_copy"], "auto")
+                self.assertEqual(defaults["crash_trace"], "auto")
+                self.assertEqual(defaults["force_docked"], "auto")
+
+                # Reject invalid keys / values
+                self.assertFalse(asyncio.run(plugin.set_runtime_flag("unknown_key", "1")))
+                self.assertFalse(asyncio.run(plugin.set_runtime_flag("enable_compute", "invalid")))
+
+                # Persist valid flags (string, bool, docked/handheld aliases)
+                self.assertTrue(asyncio.run(plugin.set_runtime_flag("enable_compute", "1")))
+                self.assertTrue(asyncio.run(plugin.set_runtime_flag("zero_copy", False)))
+                self.assertTrue(asyncio.run(plugin.set_runtime_flag("crash_trace", True)))
+                self.assertTrue(asyncio.run(plugin.set_runtime_flag("force_docked", "docked")))
+
+                # Verify reload from disk
+                reloaded = main_module.Plugin()
+                reloaded._load_settings()
+                loaded_settings = asyncio.run(reloaded.get_plugin_settings())
+                self.assertEqual(loaded_settings["enable_compute"], "1")
+                self.assertEqual(loaded_settings["zero_copy"], "0")
+                self.assertEqual(loaded_settings["crash_trace"], "1")
+                self.assertEqual(loaded_settings["force_docked"], "1")
+
+                # Verify _build_launch_spec wires env vars
+                _, env = reloaded._build_launch_spec(tid)
+                self.assertEqual(env["RECOMPDECK_ENABLE_COMPUTE"], "1")
+                self.assertEqual(env["RECOMPDECK_ZERO_COPY"], "0")
+                self.assertEqual(env["RECOMPDECK_CRASH_TRACE"], "1")
+                self.assertEqual(env["RECOMPDECK_FORCE_DOCKED"], "1")
+
+                # Verify studio state exposes has_dlc / has_patch_romfs
+                studio = asyncio.run(reloaded.get_studio_state())
+                self.assertEqual(len(studio["games"]), 1)
+                self.assertTrue(studio["games"][0]["has_dlc"])
+                self.assertTrue(studio["games"][0]["has_patch_romfs"])
+
+                # Pipeline cache info / clear
+                info_missing = asyncio.run(reloaded.get_pipeline_cache_info())
+                self.assertFalse(info_missing["exists"])
+                self.assertEqual(info_missing["size_bytes"], 0)
+
+                cache_path.write_bytes(b"x" * 2048)
+                info_present = asyncio.run(reloaded.get_pipeline_cache_info())
+                self.assertTrue(info_present["exists"])
+                self.assertEqual(info_present["size_bytes"], 2048)
+
+                cleared = asyncio.run(reloaded.clear_pipeline_cache())
+                self.assertTrue(cleared["ok"])
+                self.assertEqual(cleared["cleared_bytes"], 2048)
+                self.assertFalse(cache_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
