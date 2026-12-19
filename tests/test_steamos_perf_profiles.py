@@ -981,7 +981,6 @@ int main(int argc, char **argv) {
                 patch.object(main_module, "SAVES_DIR", saves_dir),
                 patch.object(main_module, "RUNNER_BIN", runner_bin),
                 patch.object(main_module, "RUNNER_PREV_BIN", bin_dir / "deck-recomp-runner.prev"),
-                patch.object(main_module, "UPLOADS_DIR", data_root / "uploads"),
                 patch.object(main_module, "IPC_SOCK_PATH", str(sock_path)),
                 patch.object(main_module, "BLACKBOX_SHM_PATH", bb_path),
                 patch.dict(os.environ, {"RECOMPDECK_HEADLESS": "1"}, clear=False),
@@ -1339,8 +1338,6 @@ int main(int argc, char **argv) {
                 patch.object(main_module, "SAVES_DIR", data_root / "saves"),
                 patch.object(main_module, "SETTINGS_PATH", settings_path),
                 patch.object(main_module, "PIPELINE_CACHE_PATH", cache_path),
-                patch.object(main_module, "UPLOADS_DIR", data_root / "uploads"),
-                patch.object(main_module, "KEYS_DIR", data_root / "keys"),
                 patch.object(main_module, "chown_deck", lambda *_a, **_kw: None),
             ):
                 # Default settings

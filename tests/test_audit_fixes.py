@@ -233,14 +233,20 @@ class AuditFixesTests(unittest.TestCase):
                 shm = Path(td) / "bb.bin"
                 reg = HleSpoofRegistry()
                 srv = await start_live_console_server(
-                    shm, reg, host="127.0.0.1", port=0, on_spoof_ipc=_on_spoof, stream_interval_sec=0.05
+                    shm,
+                    reg,
+                    token="test-session-token",
+                    host="127.0.0.1",
+                    port=0,
+                    on_spoof_ipc=_on_spoof,
+                    stream_interval_sec=0.05,
                 )
                 port = srv.sockets[0].getsockname()[1]
                 try:
                     reader, writer = await asyncio.open_connection("127.0.0.1", port)
                     ws_key = base64.b64encode(b"recompdeck-test!").decode("ascii")
                     req = (
-                        f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                        f"GET /ws?token=test-session-token HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                         f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
                         f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
                     )
@@ -427,17 +433,15 @@ class AuditFixesTests(unittest.TestCase):
                 first = Plugin()
                 first._developer_mode = True
                 first._telemetry_mode = 3
-                first._dropzone_enabled = True
                 first._save_settings()
 
                 second = Plugin()
                 second._load_settings()
                 self.assertTrue(second._developer_mode)
                 self.assertEqual(second._telemetry_mode, 3)
-                self.assertTrue(second._dropzone_enabled)
 
                 settings_path.write_text(
-                    json.dumps({"developer_mode": False, "telemetry_mode": 3, "dropzone_enabled": False}),
+                    json.dumps({"developer_mode": False, "telemetry_mode": 3}),
                     encoding="utf-8",
                 )
                 third = Plugin()

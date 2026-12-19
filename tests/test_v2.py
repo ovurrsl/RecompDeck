@@ -8,7 +8,6 @@ import unittest
 import urllib.request
 from pathlib import Path
 
-from py_modules.auto_discovery import scan_emulator_locations
 from py_modules.compiler_pipeline import emit_recomp_pcs_table
 from py_modules.diagnostics import (
     HleSpoofRegistry,
@@ -135,20 +134,21 @@ class TestV2Subsystems(unittest.TestCase):
             # Mode 2 Live LAN Console (:8485) HLE Service Spoofer & Snapshot test
             async def _test_console() -> None:
                 spoofs = HleSpoofRegistry()
-                srv = await start_live_console_server(shm_file, spoofs, host="127.0.0.1", port=0)
+                token = "test-session-token"
+                srv = await start_live_console_server(shm_file, spoofs, token=token, host="127.0.0.1", port=0)
                 port = srv.sockets[0].getsockname()[1]
                 try:
                     req = urllib.request.Request(
                         f"http://127.0.0.1:{port}/spoof",
                         data=b'{"service":"nn::account::IBaas","result":0}',
-                        headers={"Content-Type": "application/json"},
+                        headers={"Content-Type": "application/json", "X-RecompDeck-Token": token},
                         method="POST",
                     )
                     await asyncio.to_thread(lambda: urllib.request.urlopen(req, timeout=2).read())
                     self.assertEqual(spoofs.snapshot()["nn::account::IBaas"], 0)
 
                     snap_bytes = await asyncio.to_thread(
-                        lambda: urllib.request.urlopen(f"http://127.0.0.1:{port}/snapshot", timeout=2).read()
+                        lambda: urllib.request.urlopen(f"http://127.0.0.1:{port}/snapshot?token={token}", timeout=2).read()
                     )
                     snap = json.loads(snap_bytes.decode("utf-8"))
                     self.assertEqual(snap["event_count"], 3)
@@ -271,20 +271,9 @@ class TestV2Subsystems(unittest.TestCase):
             uid = lib.deck_account_uid_from_steamid64(76561198000000042)
             self.assertEqual(uid.lo, 76561198000000042)
 
-    def test_auto_discovery_and_diagnostics_sanitizer(self) -> None:
+    def test_diagnostics_sanitizer_and_log_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            emu_dir = tmp_path / "local_emulator"
-            (emu_dir / "keys").mkdir(parents=True)
-            (emu_dir / "keys" / "prod.keys").write_text("key=1", encoding="utf-8")
-            (emu_dir / "nand" / "user" / "save").mkdir(parents=True)
-            (tmp_path / "game.nsp").write_bytes(b"NSP")
-
-            res = scan_emulator_locations([emu_dir, tmp_path])
-            self.assertEqual(res.prod_keys, emu_dir / "keys" / "prod.keys")
-            self.assertEqual(len(res.rom_files), 1)
-            self.assertEqual(len(res.save_dirs), 1)
-
             sanitized = sanitize_diagnostic_text(
                 "User /home/deck/keys at 192.168.1.42 with ya29.secret_tok hash 0123456789abcdef0123456789abcdef"
             )
