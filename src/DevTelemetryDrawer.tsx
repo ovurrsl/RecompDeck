@@ -6,7 +6,7 @@ import React, { useEffect, useState } from "react";
 const MODE_LABELS: Record<number, string> = {
   0: "Mode 0: Console Silent (/dev/shm Blackbox)",
   1: "Mode 1: Frame-Budget HUD & nn::* Stub Ranking",
-  2: "Mode 2: Live LAN Console & HLE Spoofer (:8485)",
+  2: "Mode 2: Local Live Console & HLE Spoofer",
   3: "Mode 3: Full .jsonl.zst + RADV Fault + RenderDoc",
 };
 
@@ -18,7 +18,6 @@ export interface PluginSettings {
   fps_cap?: number;
   developer_mode?: boolean;
   telemetry_mode?: number;
-  dropzone_enabled?: boolean;
 }
 
 export function isFlagEnabled(value: string | boolean | undefined): boolean {
@@ -28,6 +27,11 @@ export function isFlagEnabled(value: string | boolean | undefined): boolean {
 interface PipelineCacheInfo {
   size_mb: number;
   file_count?: number;
+}
+
+interface LiveConsoleInfo {
+  active: boolean;
+  url: string;
 }
 
 interface ClearCacheResponse {
@@ -54,6 +58,7 @@ export const DevTelemetryDrawer: React.FC<DevTelemetryProps> = ({
 }) => {
   const [cacheMb, setCacheMb] = useState<number>(0);
   const [clearing, setClearing] = useState<boolean>(false);
+  const [consoleInfo, setConsoleInfo] = useState<LiveConsoleInfo>({ active: false, url: "" });
 
   const refreshCacheInfo = () => {
     call<[], PipelineCacheInfo>("get_pipeline_cache_info")
@@ -68,6 +73,21 @@ export const DevTelemetryDrawer: React.FC<DevTelemetryProps> = ({
   useEffect(() => {
     refreshCacheInfo();
   }, []);
+
+  // The console starts only after an explicit mode choice; fetch its tokenized
+  // loopback URL shortly after the mode changes so the backend has started it.
+  useEffect(() => {
+    if (telemetryMode < 2) {
+      setConsoleInfo({ active: false, url: "" });
+      return;
+    }
+    const id = window.setTimeout(() => {
+      call<[], LiveConsoleInfo>("get_live_console_info")
+        .then((info) => setConsoleInfo(info ?? { active: false, url: "" }))
+        .catch(() => {});
+    }, 500);
+    return () => window.clearTimeout(id);
+  }, [telemetryMode]);
 
   const handleClearCache = () => {
     setClearing(true);
@@ -100,7 +120,13 @@ export const DevTelemetryDrawer: React.FC<DevTelemetryProps> = ({
       {telemetryMode >= 2 && (
         <PanelSectionRow>
           <div style={{ fontSize: "12px", opacity: 0.85 }}>
-            Live Console active at <code>http://steamdeck.local:8485</code>
+            {consoleInfo.active ? (
+              <>
+                Live Console (this device only): <code>{consoleInfo.url}</code>
+              </>
+            ) : (
+              "Live Console is off. Cycle the telemetry mode back to this mode to start it."
+            )}
           </div>
         </PanelSectionRow>
       )}
