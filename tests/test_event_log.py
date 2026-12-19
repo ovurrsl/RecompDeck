@@ -87,6 +87,29 @@ class EventLogTests(unittest.TestCase):
         self.assertFalse((plugin_dir / "plugin.log.6").exists())
         self.assertIn("message 039", (plugin_dir / "plugin.log").read_text(encoding="utf-8"))
 
+    def test_live_log_is_trimmed_and_created_files_reach_the_hook(self) -> None:
+        created = []
+        log = EventLog(self.root / "hooked", on_create=created.append)
+        log.start()
+        path, f = log.open_run_log("sessions", "T", header=["h"])
+        f.write(b"y" * 5000)
+        f.flush()
+        self.assertTrue(log.trim_live_log(path, limit=1000))
+        f.write(b"after\n")
+        f.close()
+        text = path.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# truncated"))
+        self.assertTrue(text.endswith("after\n"))
+        self.assertFalse(log.trim_live_log(path, limit=10_000))
+        log.event("launch", title_id="T")
+        self.assertIn(path, created)
+        self.assertTrue(any(p.suffix == ".jsonl" for p in created))
+
+    def test_events_are_not_written_before_start(self) -> None:
+        log = EventLog(self.root / "idle")
+        log.event("launch", title_id="T")
+        self.assertFalse((self.root / "idle" / "events").exists())
+
     def test_describe_exit_and_tail(self) -> None:
         self.assertEqual(describe_exit(0), "exit 0")
         self.assertEqual(describe_exit(3), "exit 3")
@@ -145,6 +168,62 @@ class PluginSessionLogTests(unittest.TestCase):
             for f in (tdp / "logs" / "events").glob("*.jsonl"):
                 events += [json.loads(line)["event"] for line in f.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(events, ["launch", "session_end", "crash"])
+
+    def _plugin_env(self, tdp):
+        import main as main_module
+        plugin = main_module.Plugin()
+        plugin._event_log = EventLog(tdp / "logs")
+        plugin._event_log.start()
+        env = dict(os.environ, RECOMPDECK_SAVE_DIR=str(tdp / "saves"), RECOMPDECK_HEADLESS="1")
+        return main_module, plugin, env
+
+    def _events(self, tdp):
+        out = []
+        for f in (tdp / "logs" / "events").glob("*.jsonl"):
+            out += [json.loads(line) for line in f.read_text(encoding="utf-8").splitlines()]
+        return out
+
+    def test_user_stop_is_not_a_crash_and_second_launch_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            main_module, plugin, env = self._plugin_env(tdp)
+            fake_runner = tdp / "runner"
+            fake_runner.write_text("placeholder", encoding="utf-8")
+            # Exits non-zero on SIGTERM, like the runner's own handler.
+            script = ("import signal, sys, time\n"
+                      "signal.signal(signal.SIGTERM, lambda *a: sys.exit(143))\n"
+                      "print('ready', flush=True)\n"
+                      "time.sleep(30)\n")
+
+            async def no_sync(*_a, **_k):
+                return None
+
+            async def run() -> None:
+                with patch.object(main_module, "RUNNER_BIN", fake_runner), \
+                     patch.object(main_module, "DATA_ROOT", tdp / "data"), \
+                     patch.object(main_module, "BLACKBOX_SHM_PATH", tdp / "no_blackbox.bin"), \
+                     patch.object(plugin, "_build_launch_spec", return_value=([sys.executable, "-c", script], env)), \
+                     patch.object(plugin, "_flush_pending_sync", no_sync), \
+                     patch.object(main_module, "deck_proc_kwargs", lambda: {}):
+                    self.assertTrue(await plugin.launch_game("0123456789ABCDEF"))
+                    self.assertFalse(await plugin.launch_game("FEDCBA9876543210"))
+                    await asyncio.sleep(0.5)
+                    self.assertTrue(await plugin.stop_game())
+                    for _ in range(100):
+                        if not plugin._game_running:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertFalse(plugin._game_running)
+
+            asyncio.run(run())
+            plugin._event_log.stop()
+            events = self._events(tdp)
+            kinds = [e["event"] for e in events]
+            self.assertEqual(kinds, ["launch", "launch_failed", "stop_requested", "session_end"])
+            self.assertEqual(events[1]["reason"], "already_running")
+            self.assertTrue(events[3]["stopped_by_user"])
+            self.assertEqual(list((tdp / "logs" / "crashes").glob("*.json")), [])
+            self.assertIsNone(plugin._session_log_file)
 
     def test_missing_runner_is_logged(self) -> None:
         import main as main_module

@@ -16,7 +16,9 @@ Layout under the plugin's log directory (one place for everything):
                           summary written when a session ends abnormally
 
 Logs stay on the device. The whole tree is capped (oldest files are removed
-first); exporting goes through the diagnostics sanitizer.
+first), and a session log is truncated if it grows past its own limit while a
+game runs. Files are opened without following symlinks, because the backend
+may run as root inside a folder the deck user owns.
 """
 from __future__ import annotations
 
@@ -27,12 +29,14 @@ import signal
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, IO, Iterable, Optional, Tuple
+from typing import Any, Callable, Dict, IO, Iterable, Optional, Tuple
 
 DEFAULT_TREE_CAP_BYTES = 50 * 1024 * 1024
 PLUGIN_LOG_MAX_BYTES = 2 * 1024 * 1024
 PLUGIN_LOG_BACKUPS = 5
 CRASH_TAIL_LINES = 200
+SESSION_LOG_MAX_BYTES = 20 * 1024 * 1024
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
@@ -41,11 +45,11 @@ README_TEXT = """RecompDeck logs
 plugin/    backend log of the Decky plugin (rotated)
 events/    one JSON line per event (build requests, launches, exits, crashes), one file per day
 sessions/  everything the native runner printed during one play session
-builds/    output of one build job
+builds/    reserved for the output of build jobs
 crashes/   short summary of each session that ended abnormally
 
 Old files are deleted automatically when the folder grows past its size cap.
-These files stay on this device; use the plugin's bug-report export to share them.
+These files stay on this device; copy them from here to share them.
 """
 
 
@@ -75,10 +79,28 @@ class EventLog:
     """Owns the log tree. All methods are safe to call when the disk is not writable:
     logging must never break a build or a game launch."""
 
-    def __init__(self, root: Path, tree_cap_bytes: int = DEFAULT_TREE_CAP_BYTES) -> None:
+    def __init__(self, root: Path, tree_cap_bytes: int = DEFAULT_TREE_CAP_BYTES,
+                 on_create: Optional[Callable[[Path], None]] = None) -> None:
         self.root = Path(root)
         self.tree_cap_bytes = tree_cap_bytes
         self._started = False
+        # Called with every file this class creates (the plugin passes a chown helper).
+        self._on_create = on_create
+
+    def _created(self, path: Path) -> None:
+        if self._on_create is not None:
+            try:
+                self._on_create(path)
+            except OSError:
+                pass
+
+    def _append_text(self, path: Path, text: str) -> None:
+        existed = path.exists()
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(text)
+        if not existed:
+            self._created(path)
 
     # ----- setup -----------------------------------------------------------
     def start(self) -> None:
@@ -109,25 +131,26 @@ class EventLog:
                     if older.exists():
                         os.replace(older, path.with_name(f"plugin.log.{i + 1}"))
                 os.replace(path, path.with_name("plugin.log.1"))
-            with path.open("a", encoding="utf-8") as f:
-                f.write(f"{ts} {message}\n")
+            self._append_text(path, f"{ts} {message}\n")
         except OSError:
             pass
 
     # ----- events ----------------------------------------------------------
     def event(self, kind: str, now: Optional[float] = None, **fields: Any) -> Dict[str, Any]:
+        """Append one event; does nothing on disk before start() or after stop()."""
         ts = time.time() if now is None else now
         record: Dict[str, Any] = {
             "time": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts)),
             "event": kind,
         }
         record.update(fields)
+        if not self._started:
+            return record
         try:
             day = time.strftime("%Y-%m-%d", time.localtime(ts))
             path = self.root / "events" / f"{day}.jsonl"
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(record, sort_keys=True, default=str) + "\n")
+            self._append_text(path, json.dumps(record, sort_keys=True, default=str) + "\n")
         except OSError:
             pass
         self.info(f"{kind} {json.dumps(fields, sort_keys=True, default=str)}", now=ts)
@@ -140,15 +163,38 @@ class EventLog:
         if kind not in ("sessions", "builds"):
             raise ValueError(f"unknown run log kind: {kind}")
         path = self.root / kind / f"{_stamp(now)}_{_safe(title_id)}.log"
+        f: Optional[IO[bytes]] = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            f = path.open("ab")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | _O_NOFOLLOW, 0o644)
+            f = os.fdopen(fd, "ab")
+            self._created(path)
             for line in header:
                 f.write(("# " + line + "\n").encode("utf-8", "replace"))
             f.flush()
             return path, f
         except OSError:
+            if f is not None:
+                try:
+                    f.close()
+                except OSError:
+                    pass
             return None, None
+
+    def trim_live_log(self, path: Optional[Path], limit: int = SESSION_LOG_MAX_BYTES) -> bool:
+        """Truncate a log that is still being written once it passes limit; the writer opened
+        it in append mode, so it simply continues at the new end. Returns True if trimmed."""
+        if path is None:
+            return False
+        try:
+            if path.stat().st_size <= limit:
+                return False
+            os.truncate(path, 0)
+            self._append_text(path, f"# truncated at {time.strftime('%Y-%m-%dT%H:%M:%S')}: "
+                                    f"the session log passed {limit} bytes\n")
+            return True
+        except OSError:
+            return False
 
     def write_crash_summary(self, title_id: str, returncode: Optional[int], duration_s: float,
                             session_log: Optional[Path], extra: Optional[Dict[str, Any]] = None,
@@ -166,7 +212,10 @@ class EventLog:
         path = self.root / "crashes" / f"{_stamp(now)}_{_safe(title_id)}.json"
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(summary, indent=2, sort_keys=True, default=str), encoding="utf-8")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(summary, indent=2, sort_keys=True, default=str))
+            self._created(path)
             return path
         except OSError:
             return None
@@ -175,7 +224,7 @@ class EventLog:
     def enforce_cap(self, keep: Iterable[Path] = ()) -> int:
         """Delete the oldest files in the tree until it fits the cap; returns bytes removed.
         Files in keep (for example logs still being written) and README.txt are never removed."""
-        protected = {Path(p).resolve() for p in keep}
+        protected = {Path(p).resolve() for p in keep if p is not None}
         protected.add((self.root / "README.txt").resolve())
         files = []
         try:

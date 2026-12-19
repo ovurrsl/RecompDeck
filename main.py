@@ -117,10 +117,11 @@ class Plugin:
         self._build_chunk_detail: str = ""
         self._sleeping: bool = False
         self._pending_sync: set = set()
-        self._event_log: EventLog = EventLog(LOGS_DIR)
+        self._event_log: EventLog = EventLog(LOGS_DIR, on_create=chown_deck)
         self._session_log_path: Optional[Path] = None
         self._session_log_file: Optional[Any] = None
-        self._session_started_at: float = 0.0
+        self._session_guard: Optional[asyncio.Task] = None
+        self._stop_requested: bool = False
 
     def _load_settings(self) -> None:
         """Restore persisted developer toggles and runtime flags (survive plugin restarts)."""
@@ -231,6 +232,18 @@ class Plugin:
     async def _unload(self) -> None:
         await self._stop_live_console()
         self._resume_builds()
+        if self._session_log_file is not None:
+            # The runner keeps its own handle and output; only the plugin's copy is closed.
+            try:
+                self._session_log_file.close()
+            except OSError:
+                pass
+            self._event_log.event("session_orphaned", title_id=self._current_title_id,
+                                  session_log=str(self._session_log_path) if self._session_log_path else None)
+            self._session_log_file = None
+        if self._session_guard is not None:
+            self._session_guard.cancel()
+            self._session_guard = None
         self._event_log.event("plugin_stop", game_running=self._game_running)
         self._event_log.stop()
 
@@ -391,6 +404,7 @@ class Plugin:
         up yet, so a valid folder gets a structured "not available" result.
         """
         if self._game_running:
+            self._event_log.event("build_request", title_id=title_id, error_code="blocked_during_gameplay")
             return {"status": "blocked_during_gameplay"}
         src: Optional[Path] = None
         is_dir = False
@@ -406,9 +420,9 @@ class Plugin:
                 message = "Container packages are not supported. " + EXTRACT_FIRST_MESSAGE
             else:
                 message = "The selected path is not a folder. " + EXTRACT_FIRST_MESSAGE
-            self._event_log.event("build_request", title_id=title_id, result="unsupported_input")
+            self._event_log.event("build_request", title_id=title_id, error_code="unsupported_input")
             return {"status": "error", "error_code": "unsupported_input", "message": message}
-        self._event_log.event("build_request", title_id=title_id, result="folder_build_unavailable")
+        self._event_log.event("build_request", title_id=title_id, error_code="folder_build_unavailable")
         return {
             "status": "error",
             "error_code": "folder_build_unavailable",
@@ -719,6 +733,8 @@ class Plugin:
         if proc is None:
             return False
         try:
+            self._stop_requested = True
+            self._event_log.event("stop_requested", title_id=self._current_title_id, pid=proc.pid)
             proc.terminate()
             return True
         except ProcessLookupError:
@@ -870,22 +886,33 @@ class Plugin:
         return args, env
 
     async def launch_game(self, title_id: str) -> bool:
+        if self._game_running:
+            self._event_log.event("launch_failed", title_id=title_id, reason="already_running",
+                                  running_title=self._current_title_id)
+            return False
         if not RUNNER_BIN.is_file():
             self._event_log.event("launch_failed", title_id=title_id, reason="runner_missing", runner=str(RUNNER_BIN))
             return False
         self._pause_builds()
         args, env = self._build_launch_spec(title_id)
-        flags = {k: v for k, v in sorted(env.items()) if k.startswith("RECOMPDECK_") and not k.endswith(("_DIR", "_PATH"))}
+        try:
+            DATA_ROOT.mkdir(parents=True, exist_ok=True)
+            chown_deck(DATA_ROOT)
+            save_dir = Path(env["RECOMPDECK_SAVE_DIR"])
+            save_dir.mkdir(parents=True, exist_ok=True)
+            chown_deck(save_dir)
+        except OSError as exc:
+            self._resume_builds()
+            self._event_log.event("launch_failed", title_id=title_id, reason=type(exc).__name__, detail=str(exc))
+            return False
+        logged_flags = set(RUNTIME_FLAG_ENV_MAP.values()) | {"RECOMPDECK_HEADLESS", "RECOMPDECK_ENTRY_OFF"}
+        flags = {k: env[k] for k in sorted(logged_flags) if k in env}
         log_path, log_file = self._event_log.open_run_log(
             "sessions", title_id, header=[f"title {title_id}", "command " + " ".join(args), f"flags {flags}"]
         )
-        DATA_ROOT.mkdir(parents=True, exist_ok=True)
-        chown_deck(DATA_ROOT)
-        save_dir = Path(env["RECOMPDECK_SAVE_DIR"])
-        save_dir.mkdir(parents=True, exist_ok=True)
-        chown_deck(save_dir)
         self._game_running = True
         self._current_title_id = title_id
+        self._stop_requested = False
         output: Dict[str, Any] = {}
         if log_file is not None:
             output = {"stdout": log_file, "stderr": asyncio.subprocess.STDOUT}
@@ -907,12 +934,21 @@ class Plugin:
         self._game_proc = proc
         self._session_log_path = log_path
         self._session_log_file = log_file
-        self._session_started_at = time.monotonic()
-        if log_path is not None:
-            chown_deck(log_path)
         self._event_log.event("launch", title_id=title_id, pid=proc.pid, session_log=str(log_path) if log_path else None)
-        asyncio.create_task(self._watch_game_exit(proc))
+        if log_path is not None:
+            self._session_guard = asyncio.create_task(self._guard_session_log(log_path))
+        asyncio.create_task(self._watch_game_exit(proc, title_id, log_path, log_file, time.monotonic()))
         return True
+
+    async def _guard_session_log(self, log_path: Path, interval_s: float = 30.0) -> None:
+        """While a game runs, keep its log under its own limit and the log tree under its cap."""
+        try:
+            while True:
+                await asyncio.sleep(interval_s)
+                self._event_log.trim_live_log(log_path)
+                self._event_log.enforce_cap(keep=[log_path])
+        except asyncio.CancelledError:
+            pass
 
     async def _flush_pending_sync(self, delay: float = 0.0) -> None:
         """Upload queued saves only when idle, awake, and (after resume) 10 s after Wi-Fi had time to return."""
@@ -927,30 +963,40 @@ class Plugin:
             except Exception:
                 self._pending_sync.add(tid)
 
-    async def _watch_game_exit(self, proc: asyncio.subprocess.Process) -> None:
+    async def _watch_game_exit(self, proc: asyncio.subprocess.Process, title_id: Optional[str] = None,
+                               log_path: Optional[Path] = None, log_file: Optional[Any] = None,
+                               started_at: Optional[float] = None) -> None:
         rc = await proc.wait()
-        exited_title = self._current_title_id
-        self._game_proc = None
-        self._game_running = False
-        self._current_title_id = None
-        duration = time.monotonic() - self._session_started_at if self._session_started_at else 0.0
-        session_log = self._session_log_path
-        if self._session_log_file is not None:
+        exited_title = title_id if title_id is not None else self._current_title_id
+        duration = time.monotonic() - started_at if started_at is not None else 0.0
+        if log_file is not None:
             try:
-                self._session_log_file.close()
+                log_file.close()
             except OSError:
                 pass
-        self._session_log_file = None
-        self._session_log_path = None
-        self._event_log.event("session_end", title_id=exited_title, result=describe_exit(rc), duration_s=round(duration, 1))
-        if rc != 0:
+        stopped_by_user = self._stop_requested
+        if self._game_proc is proc:
+            self._game_proc = None
+            self._game_running = False
+            self._current_title_id = None
+            self._stop_requested = False
+            if self._session_log_file is log_file:
+                self._session_log_file = None
+                self._session_log_path = None
+            if self._session_guard is not None:
+                self._session_guard.cancel()
+                self._session_guard = None
+        self._event_log.event("session_end", title_id=exited_title, result=describe_exit(rc),
+                              duration_s=round(duration, 1), stopped_by_user=stopped_by_user)
+        crash: Optional[Path] = None
+        if rc != 0 and not stopped_by_user:
             blackbox = harvest_blackbox_shm(BLACKBOX_SHM_PATH, max_events=512)
             crash = self._event_log.write_crash_summary(
-                exited_title or "unknown", rc, duration, session_log,
+                exited_title or "unknown", rc, duration, log_path,
                 extra={"blackbox_events": len(blackbox)},
             )
             self._event_log.event("crash", title_id=exited_title, result=describe_exit(rc), summary=str(crash) if crash else None)
-        self._event_log.enforce_cap()
+        self._event_log.enforce_cap(keep=[log_path, crash])
         self._resume_builds()
         if exited_title:
             self._pending_sync.add(exited_title)
