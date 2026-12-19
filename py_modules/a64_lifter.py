@@ -4027,17 +4027,30 @@ UNRESOLVED_PC_TRAP_C = (
     'api->hle_log(2, "RECOMP", _m); __builtin_trap(); }\n'
 )
 
+UNRESOLVED_PC_TRAP_FN_C = (
+    "static RECOMP_NOINLINE_COLD RECOMP_NORETURN void recomp_trap_unresolved("
+    "const RecompHostAPI_v1 *api, uint64_t pc) {\n"
+    '  char _m[64] = "unresolved indirect branch target pc=0x0000000000000000";\n'
+    '  static const char _h[] = "0123456789abcdef";\n'
+    "  for (int _i = 0; _i < 16; _i++) _m[39 + _i] = _h[(pc >> ((15 - _i) * 4)) & 0xFULL];\n"
+    '  api->hle_log(2, "RECOMP", _m);\n'
+    "  __builtin_trap();\n"
+    "}\n"
+)
+
+RECOMP_L1_CACHE_SIZE = 1024
 RECOMP_LOOKUP_CACHE_SIZE = 32768
 
 
 def build_recomp_dispatch_c(pcs: Sequence[int]) -> str:
-    """Emit the sorted dispatch table, O(1) direct-mapped lookup cache, and recomp_call_pc."""
+    """Emit the sorted dispatch table, TLS L1 + shared L2 lookup caches, and recomp_call_pc."""
     sorted_pcs = sorted(set(pcs))
     decls = "\n".join(
         f"uint64_t recomp_fn_{pc:010X}(const RecompHostAPI_v1 *api, uint64_t *caller_x, uint64_t sp);"
         for pc in sorted_pcs
     )
     entries = ",\n".join(f"  {{0x{pc:X}ULL, recomp_fn_{pc:010X}}}" for pc in sorted_pcs)
+    l1_mask = RECOMP_L1_CACHE_SIZE - 1
     mask = RECOMP_LOOKUP_CACHE_SIZE - 1
     return (
         decls
@@ -4052,41 +4065,75 @@ def build_recomp_dispatch_c(pcs: Sequence[int]) -> str:
         "#define RECOMP_UNLIKELY(x) (x)\n"
         "#define RECOMP_ATOMIC_LOAD64(p) (*(volatile const uint64_t *)(p))\n"
         "#define RECOMP_ATOMIC_STORE64(p, v) (*(volatile uint64_t *)(p) = (v))\n"
+        "#define RECOMP_TLS __declspec(thread)\n"
+        "#define RECOMP_NOINLINE_COLD __declspec(noinline)\n"
+        "#define RECOMP_NORETURN __declspec(noreturn)\n"
+        "#define RECOMP_INLINE static __forceinline\n"
         "#else\n"
         "#define RECOMP_LIKELY(x) __builtin_expect(!!(x), 1)\n"
         "#define RECOMP_UNLIKELY(x) __builtin_expect(!!(x), 0)\n"
         "#define RECOMP_ATOMIC_LOAD64(p) __atomic_load_n((p), __ATOMIC_RELAXED)\n"
         "#define RECOMP_ATOMIC_STORE64(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)\n"
+        "#if defined(__linux__) && defined(__x86_64__)\n"
+        '#define RECOMP_TLS __thread __attribute__((tls_model("initial-exec")))\n'
+        "#else\n"
+        "#define RECOMP_TLS __thread\n"
         "#endif\n"
-        "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
-        "recomp_fn_t recomp_lookup_fn(uint64_t pc) {\n"
+        "#define RECOMP_NOINLINE_COLD __attribute__((noinline, cold))\n"
+        "#define RECOMP_NORETURN __attribute__((noreturn))\n"
+        "#define RECOMP_INLINE static inline __attribute__((always_inline))\n"
+        "#endif\n"
+        # Thread-local direct-mapped L1 cache (16 KiB, zero atomics, stores fn directly)
+        # to skip the shared 256 KiB cache and multi-MB table lookup on hot indirect calls.
+        f"static RECOMP_TLS recomp_dispatch_ent recomp_l1_cache[{RECOMP_L1_CACHE_SIZE}U];\n"
+        "static recomp_fn_t recomp_lookup_fn_slow(uint64_t pc) {\n"
+        f"  uint32_t l1_slot = (uint32_t)(((pc >> 2) ^ (pc >> 11)) & {l1_mask}U);\n"
         f"  uint32_t slot = (uint32_t)((pc >> 2) & {mask}U);\n"
         "  if (RECOMP_LIKELY((pc & 3ULL) == 0ULL && (pc >> 42) == 0ULL)) {\n"
         "    uint64_t ent = RECOMP_ATOMIC_LOAD64(&recomp_lookup_cache[slot]);\n"
         "    uint64_t tag = (pc >> 2) << 24;\n"
         "    if (RECOMP_LIKELY((ent & ~0xFFFFFFULL) == tag && (ent & 0xFFFFFFULL) != 0ULL)) {\n"
-        "      return recomp_dispatch_table[(uint32_t)(ent & 0xFFFFFFULL) - 1U].fn;\n"
+        "      recomp_fn_t f = recomp_dispatch_table[(uint32_t)(ent & 0xFFFFFFULL) - 1U].fn;\n"
+        "      recomp_l1_cache[l1_slot].pc = pc;\n"
+        "      recomp_l1_cache[l1_slot].fn = f;\n"
+        "      return f;\n"
         "    }\n"
         "  }\n"
         "  unsigned lo = 0, hi = (unsigned)(sizeof(recomp_dispatch_table) / sizeof(recomp_dispatch_table[0]));\n"
         "  while (lo < hi) {\n"
         "    unsigned mid = lo + ((hi - lo) >> 1);\n"
         "    if (recomp_dispatch_table[mid].pc == pc) {\n"
+        "      recomp_fn_t f = recomp_dispatch_table[mid].fn;\n"
         "      if ((pc & 3ULL) == 0ULL && (pc >> 42) == 0ULL && mid < 0xFFFFFFU - 1U) {\n"
         "        uint64_t packed = ((pc >> 2) << 24) | (uint64_t)(mid + 1U);\n"
         "        RECOMP_ATOMIC_STORE64(&recomp_lookup_cache[slot], packed);\n"
         "      }\n"
-        "      return recomp_dispatch_table[mid].fn;\n"
+        "      recomp_l1_cache[l1_slot].pc = pc;\n"
+        "      recomp_l1_cache[l1_slot].fn = f;\n"
+        "      return f;\n"
         "    }\n"
         "    if (recomp_dispatch_table[mid].pc < pc) lo = mid + 1; else hi = mid;\n"
         "  }\n"
         "  return 0;\n"
         "}\n"
+        "RECOMP_INLINE recomp_fn_t recomp_lookup_fn_fast(uint64_t pc) {\n"
+        f"  uint32_t l1_slot = (uint32_t)(((pc >> 2) ^ (pc >> 11)) & {l1_mask}U);\n"
+        "  recomp_dispatch_ent *e = &recomp_l1_cache[l1_slot];\n"
+        "  if (RECOMP_LIKELY(e->pc == pc && e->fn != 0)) {\n"
+        "    return e->fn;\n"
+        "  }\n"
+        "  return recomp_lookup_fn_slow(pc);\n"
+        "}\n"
+        + UNRESOLVED_PC_TRAP_FN_C
+        + "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
+        "recomp_fn_t recomp_lookup_fn(uint64_t pc) {\n"
+        "  return recomp_lookup_fn_fast(pc);\n"
+        "}\n"
         "uint64_t recomp_call_pc(const RecompHostAPI_v1 *api, uint64_t pc, uint64_t *x, uint64_t sp) {\n"
         "  if (RECOMP_UNLIKELY(api->snapshot_regs)) api->snapshot_regs(x, sp, pc);\n"
-        "  recomp_fn_t f = recomp_lookup_fn(pc);\n"
-        + UNRESOLVED_PC_TRAP_C
-        + "  return f(api, x, sp);\n}"
+        "  recomp_fn_t f = recomp_lookup_fn_fast(pc);\n"
+        "  if (RECOMP_UNLIKELY(!f)) recomp_trap_unresolved(api, pc);\n"
+        "  return f(api, x, sp);\n}"
     )
 
 

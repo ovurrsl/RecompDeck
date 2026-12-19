@@ -1067,16 +1067,22 @@ int main(void) {{
         self.assertIn("_rv[0].f[0] = _r;", joined)
 
     def test_recomp_lookup_cache_hit_miss_collision_and_bounds(self):
-        from py_modules.a64_lifter import RECOMP_LOOKUP_CACHE_SIZE, build_recomp_dispatch_c
+        from py_modules.a64_lifter import (
+            RECOMP_L1_CACHE_SIZE,
+            RECOMP_LOOKUP_CACHE_SIZE,
+            build_recomp_dispatch_c,
+        )
         from tests.test_lifter_sysreg import _compile_and_run_lifted_c
 
         slot_stride = RECOMP_LOOKUP_CACHE_SIZE * 4
+        l1_stride = RECOMP_L1_CACHE_SIZE * 4
         pc0 = 0x0
         pc_a = 0x7100000000
-        pc_b = pc_a + slot_stride  # Same direct-mapped slot as pc_a
+        pc_b = pc_a + slot_stride  # Same shared L2 slot and L1 slot as pc_a
+        pc_l1_col = pc_a + l1_stride  # Same L1 slot as pc_a, different L2 slot
         pc_unaligned = 0x7100000006
         pc_high = 1 << 43
-        pcs = [pc0, pc_a, pc_b, pc_unaligned, pc_high]
+        pcs = [pc0, pc_a, pc_b, pc_l1_col, pc_unaligned, pc_high]
         disp = build_recomp_dispatch_c(pcs)
         stubs = "\n".join(
             f"uint64_t recomp_fn_{pc:010X}(const RecompHostAPI_v1 *a, uint64_t *x, uint64_t s) "
@@ -1101,7 +1107,7 @@ int main(void) {{
     f = recomp_lookup_fn(0x{pc0:X}ULL);
     if (!f || f(&api, regs, 0) != 1ULL) return 10 + i;
   }}
-  /* Colliding aligned PCs sharing the same cache slot must never alias */
+  /* Colliding aligned PCs sharing L1/L2 slots must never alias */
   f = recomp_lookup_fn(0x{pc_a:X}ULL);
   if (!f || f(&api, regs, 0) != 2ULL) return 20;
   f = recomp_lookup_fn(0x{pc_a:X}ULL);
@@ -1110,13 +1116,18 @@ int main(void) {{
   if (!f || f(&api, regs, 0) != 3ULL) return 22;
   f = recomp_lookup_fn(0x{pc_b:X}ULL);
   if (!f || f(&api, regs, 0) != 3ULL) return 23;
+  f = recomp_lookup_fn(0x{pc_l1_col:X}ULL);
+  if (!f || f(&api, regs, 0) != 4ULL) return 25;
   f = recomp_lookup_fn(0x{pc_a:X}ULL);
   if (!f || f(&api, regs, 0) != 2ULL) return 24;
+  /* recomp_call_pc fast path (L1 hit) and slow path (L1 miss) */
+  if (recomp_call_pc(&api, 0x{pc_a:X}ULL, regs, 0) != 2ULL) return 26;
+  if (recomp_call_pc(&api, 0x{pc_l1_col:X}ULL, regs, 0) != 4ULL) return 27;
   /* Unaligned and >42-bit PCs fall back to binary search cleanly */
   f = recomp_lookup_fn(0x{pc_unaligned:X}ULL);
-  if (!f || f(&api, regs, 0) != 4ULL) return 30;
+  if (!f || f(&api, regs, 0) != 5ULL) return 30;
   f = recomp_lookup_fn(0x{pc_high:X}ULL);
-  if (!f || f(&api, regs, 0) != 5ULL) return 31;
+  if (!f || f(&api, regs, 0) != 6ULL) return 31;
   /* Missing PCs return NULL */
   if (recomp_lookup_fn(0x{pc_a + 4:X}ULL) != 0) return 40;
   if (recomp_lookup_fn(0x{pc_a + 8:X}ULL) != 0) return 41;
