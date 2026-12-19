@@ -119,7 +119,8 @@ class PluginSessionLogTests(unittest.TestCase):
                      patch.object(main_module, "DATA_ROOT", tdp / "data"), \
                      patch.object(main_module, "BLACKBOX_SHM_PATH", tdp / "no_blackbox.bin"), \
                      patch.object(plugin, "_build_launch_spec", return_value=([sys.executable, "-c", script], env)), \
-                     patch.object(plugin, "_flush_pending_sync", no_sync):
+                     patch.object(plugin, "_flush_pending_sync", no_sync), \
+                     patch.object(main_module, "deck_proc_kwargs", lambda: {}):
                     self.assertTrue(await plugin.launch_game("0123456789ABCDEF"))
                     for _ in range(100):
                         if not plugin._game_running:
