@@ -26,6 +26,7 @@ from py_modules.diagnostics import (
     harvest_blackbox_shm,
     start_live_console_server,
 )
+from py_modules.event_log import EventLog, describe_exit
 from py_modules.lan_archive import park_game_to_lan, restore_game_into_place
 
 # Persistent data root outside immutable SteamOS /usr partition
@@ -116,6 +117,10 @@ class Plugin:
         self._build_chunk_detail: str = ""
         self._sleeping: bool = False
         self._pending_sync: set = set()
+        self._event_log: EventLog = EventLog(LOGS_DIR)
+        self._session_log_path: Optional[Path] = None
+        self._session_log_file: Optional[Any] = None
+        self._session_started_at: float = 0.0
 
     def _load_settings(self) -> None:
         """Restore persisted developer toggles and runtime flags (survive plugin restarts)."""
@@ -176,6 +181,10 @@ class Plugin:
             chown_deck(d)
         install_hid_udev_rule()
         self._load_settings()
+        self._event_log.start()
+        chown_deck(LOGS_DIR, recursive=True)
+        self._event_log.event("plugin_start", runner_present=RUNNER_BIN.is_file())
+        self._event_log.enforce_cap()
         # The live console is never started from saved settings: it only starts
         # when the user selects a console telemetry mode in this session.
         asyncio.create_task(self._watch_prepare_for_sleep())
@@ -222,6 +231,8 @@ class Plugin:
     async def _unload(self) -> None:
         await self._stop_live_console()
         self._resume_builds()
+        self._event_log.event("plugin_stop", game_running=self._game_running)
+        self._event_log.stop()
 
     async def _forward_spoof_to_runner(self, svc_id: int, result_code: Optional[int]) -> None:
         if not self._developer_mode:
@@ -395,7 +406,9 @@ class Plugin:
                 message = "Container packages are not supported. " + EXTRACT_FIRST_MESSAGE
             else:
                 message = "The selected path is not a folder. " + EXTRACT_FIRST_MESSAGE
+            self._event_log.event("build_request", title_id=title_id, result="unsupported_input")
             return {"status": "error", "error_code": "unsupported_input", "message": message}
+        self._event_log.event("build_request", title_id=title_id, result="folder_build_unavailable")
         return {
             "status": "error",
             "error_code": "folder_build_unavailable",
@@ -858,9 +871,14 @@ class Plugin:
 
     async def launch_game(self, title_id: str) -> bool:
         if not RUNNER_BIN.is_file():
+            self._event_log.event("launch_failed", title_id=title_id, reason="runner_missing", runner=str(RUNNER_BIN))
             return False
         self._pause_builds()
         args, env = self._build_launch_spec(title_id)
+        flags = {k: v for k, v in sorted(env.items()) if k.startswith("RECOMPDECK_") and not k.endswith(("_DIR", "_PATH"))}
+        log_path, log_file = self._event_log.open_run_log(
+            "sessions", title_id, header=[f"title {title_id}", "command " + " ".join(args), f"flags {flags}"]
+        )
         DATA_ROOT.mkdir(parents=True, exist_ok=True)
         chown_deck(DATA_ROOT)
         save_dir = Path(env["RECOMPDECK_SAVE_DIR"])
@@ -868,18 +886,31 @@ class Plugin:
         chown_deck(save_dir)
         self._game_running = True
         self._current_title_id = title_id
+        output: Dict[str, Any] = {}
+        if log_file is not None:
+            output = {"stdout": log_file, "stderr": asyncio.subprocess.STDOUT}
         try:
             proc = await asyncio.create_subprocess_exec(
                 *args,
                 env=env,
+                **output,
                 **deck_proc_kwargs(),
             )
-        except Exception:
+        except Exception as exc:
             self._game_running = False
             self._current_title_id = None
             self._resume_builds()
+            if log_file is not None:
+                log_file.close()
+            self._event_log.event("launch_failed", title_id=title_id, reason=type(exc).__name__, detail=str(exc))
             return False
         self._game_proc = proc
+        self._session_log_path = log_path
+        self._session_log_file = log_file
+        self._session_started_at = time.monotonic()
+        if log_path is not None:
+            chown_deck(log_path)
+        self._event_log.event("launch", title_id=title_id, pid=proc.pid, session_log=str(log_path) if log_path else None)
         asyncio.create_task(self._watch_game_exit(proc))
         return True
 
@@ -902,8 +933,24 @@ class Plugin:
         self._game_proc = None
         self._game_running = False
         self._current_title_id = None
+        duration = time.monotonic() - self._session_started_at if self._session_started_at else 0.0
+        session_log = self._session_log_path
+        if self._session_log_file is not None:
+            try:
+                self._session_log_file.close()
+            except OSError:
+                pass
+        self._session_log_file = None
+        self._session_log_path = None
+        self._event_log.event("session_end", title_id=exited_title, result=describe_exit(rc), duration_s=round(duration, 1))
         if rc != 0:
-            harvest_blackbox_shm(BLACKBOX_SHM_PATH, max_events=512)
+            blackbox = harvest_blackbox_shm(BLACKBOX_SHM_PATH, max_events=512)
+            crash = self._event_log.write_crash_summary(
+                exited_title or "unknown", rc, duration, session_log,
+                extra={"blackbox_events": len(blackbox)},
+            )
+            self._event_log.event("crash", title_id=exited_title, result=describe_exit(rc), summary=str(crash) if crash else None)
+        self._event_log.enforce_cap()
         self._resume_builds()
         if exited_title:
             self._pending_sync.add(exited_title)
