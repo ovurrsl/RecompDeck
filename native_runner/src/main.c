@@ -1572,7 +1572,17 @@ int main(int argc, char **argv) {
         pthread_mutex_unlock(&g_guest_gpu_mtx);
     }
 
-    int rc = run_guest_entry_sequence(&api, handle, entry);
+    /* A stop unwinds the guest main thread back here (see hle_kernel_set_main_exit). */
+    static jmp_buf main_guest_exit;
+    volatile int rc = 0;
+    if (setjmp(main_guest_exit) == 0) {
+        hle_kernel_set_main_exit(&main_guest_exit);
+        rc = run_guest_entry_sequence(&api, handle, entry);
+    } else {
+        fprintf(stderr, "[deck-recomp-runner] guest main thread stopped\n");
+        rc = 0;
+    }
+    hle_kernel_set_main_exit(NULL);
     hle_threads_shutdown();
     if (input_pump_started) {
         g_input_pump_stop = 1;
