@@ -190,6 +190,8 @@ static void host_mem_barrier_isb(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST)
 
 static int g_crash_trace_enabled = 0;
 
+static void log_guest_break_frames(const uint64_t *x);
+
 static uint64_t host_svc_dispatch(uint32_t svc_id, uint64_t *regs_x0_x7) {
     uint64_t arg0 = regs_x0_x7 ? regs_x0_x7[0] : 0;
     uint64_t arg1 = regs_x0_x7 ? regs_x0_x7[1] : 0;
@@ -199,6 +201,9 @@ static uint64_t host_svc_dispatch(uint32_t svc_id, uint64_t *regs_x0_x7) {
         dual_unwinder_snapshot_regs(regs_x0_x7, 0, 0);
     }
     blackbox_shm_record(0, 0, 1, (uint16_t)svc_id, arg0, arg1, 0);
+    if (svc_id == (uint32_t)HLE_SVC_BREAK && regs_x0_x7) {
+        log_guest_break_frames(regs_x0_x7);
+    }
 
     if (svc_id < 256u && __atomic_load_n(&g_svc_spoof_active[svc_id], __ATOMIC_ACQUIRE)) {
         return __atomic_load_n(&g_svc_spoof_result[svc_id], __ATOMIC_RELAXED);
@@ -212,6 +217,32 @@ static void host_hle_log(int level, const char *tag, const char *msg) {
 }
 
 static uint8_t *g_runner_guest_base = NULL;
+
+/* Print the guest return address and frame-pointer chain when guest code breaks, so an
+   abort can be traced to its caller offline (tools/symbolize_guest_pc.py). Only lifted
+   code reaches host_svc_dispatch, and it always passes the full X0-X30 register file. */
+static void log_guest_break_frames(const uint64_t *x) {
+    enum { MAX_FRAMES = 16 };
+    uint64_t fp = x[29];
+    fprintf(stderr, "[HLE] svcBreak frames: lr=0x%llx", (unsigned long long)x[30]);
+    for (int i = 0; i < MAX_FRAMES && g_runner_guest_base; ++i) {
+        uint64_t rec[2];
+        if (fp == 0ULL || (fp & 0xFULL) != 0ULL || !hle_is_guest_range_mapped(fp, sizeof(rec))) {
+            break;
+        }
+        memcpy(rec, g_runner_guest_base + fp, sizeof(rec));
+        if (rec[1] == 0ULL) {
+            break;
+        }
+        fprintf(stderr, " 0x%llx", (unsigned long long)rec[1]);
+        if (rec[0] <= fp) {
+            break; /* frames must move up the stack */
+        }
+        fp = rec[0];
+    }
+    fputc('\n', stderr);
+    fflush(stderr);
+}
 static pthread_mutex_t g_guest_gpu_mtx = PTHREAD_MUTEX_INITIALIZER;
 static EdenVkContext g_guest_vk_ctx;
 static bool g_guest_vk_init_tried = false;
