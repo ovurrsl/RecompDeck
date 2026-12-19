@@ -18,11 +18,11 @@ component, the upstream source, the revision, the imported subset, the source
 URL of each license text, and all local modifications made after import.
 
 Component (path under native_runner/third_party/)     License (SPDX)
-- Shader recompiler from the Eden project, derived     GPL-2.0-or-later,
-  from the yuzu project (shader_recompiler/)           GPL-3.0-or-later,
+- Shader recompiler (shader_recompiler/); upstream     GPL-2.0-or-later,
+  projects are listed in VENDORED.md                   GPL-3.0-or-later,
                                                        WTFPL (one script)
-- Common support headers from the Eden project          GPL-2.0-or-later,
-  (eden_common/)                                        GPL-3.0-or-later,
+- Common support headers (eden_common/); upstream      GPL-2.0-or-later,
+  projects are listed in VENDORED.md                    GPL-3.0-or-later,
                                                         BSD-3-Clause, CC0-1.0
 - Boost 1.86.0, 232-header subset (boost/)              BSL-1.0
 - {fmt} 11.1.4 (fmt/)                                   MIT
