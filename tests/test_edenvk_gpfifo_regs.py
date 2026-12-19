@@ -5967,6 +5967,24 @@ int main() {
         self.assertIn("batch_ssbo_page_mask", src)
         self.assertIn("if (!slot.is_written && s < 32u)", src)
 
+    def test_page_indexed_invalidation_and_bbox_invariants(self):
+        src = Path("native_runner/gpu_edenvk/edenvk_maxwell_gpu.cpp").read_text(encoding="utf-8")
+        self.assertIn("uint64_t min_va = UINT64_MAX;", src)
+        self.assertIn("uint64_t max_end = 0ULL;", src)
+        self.assertIn("if (va >= max_end || end <= min_va)", src)
+        self.assertIn("IndexRangeByPage(", src)
+        self.assertIn("InvalidateCacheByPage(", src)
+        for name in (
+            "batch_vb_by_page",
+            "batch_ib_by_page",
+            "batch_ssbo_by_page",
+            "batch_static_tex_by_page",
+            "batch_static_tex_by_tic",
+            "batch_static_tex_by_tsc",
+            "batch_shader_hash_by_page",
+        ):
+            self.assertIn(name, src)
+
 
 if __name__ == "__main__":
     unittest.main()
