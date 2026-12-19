@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <setjmp.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -162,6 +163,8 @@ typedef enum {
 } hle_handle_t;
 
 void hle_kernel_init(uint8_t *guest_base, uint64_t guest_arena_size);
+/* Register (or clear with NULL) the jump target that ends the guest main thread on stop. */
+void hle_kernel_set_main_exit(jmp_buf *exit_jmp);
 void hle_kernel_signal_event(uint32_t handle);
 void hle_kernel_set_program_id(uint64_t tid);
 void hle_oe_set_docked_mode(bool docked);
