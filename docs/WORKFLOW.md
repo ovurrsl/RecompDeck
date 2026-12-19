@@ -38,4 +38,4 @@ Checks on a SteamOS device run from a separate scratch directory, with `RECOMPDE
 
 ## Releases
 
-Release builds are created as drafts. The project owner creates `v*` tags, which cannot be deleted or moved, and publishes releases.
+Release builds must be created as drafts. Only the project owner creates `v*` tags and publishes releases; the `version-tags` ruleset prevents deleting or moving `v*` tags, so a tag is permanent once pushed.
