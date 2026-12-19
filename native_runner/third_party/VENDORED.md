@@ -6,8 +6,10 @@ licenses, which subset was imported, and which files were changed locally after
 import. All paths below are relative to `native_runner/third_party/`.
 
 License texts sit next to each component. Every license text was downloaded
-unmodified (line endings are normalized to LF by the repository's Git
-settings) from the URL listed in the component's "License texts" entry.
+unmodified from the URL listed in the component's "License texts" entry. One
+exception in line endings only: `xbyak/COPYRIGHT` uses CRLF line endings
+upstream and is stored here with LF line endings; its text is otherwise
+unmodified.
 
 How revisions were determined: unless a section says otherwise, the vendored
 files were compared byte for byte with the upstream repository at the stated

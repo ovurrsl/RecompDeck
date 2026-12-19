@@ -61,5 +61,4 @@ at runtime.
 
 Content
 -------
-RecompDeck contains no cryptographic keys, firmware, or game data, and does not
-request or handle keys.
+RecompDeck does not include cryptographic keys, firmware, or game data.
