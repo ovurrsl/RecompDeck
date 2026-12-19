@@ -318,6 +318,7 @@ class Plugin:
                     (entry / fname).is_file()
                     for fname in (
                         "libgame.so",
+                        "libgame_multi_opt3.so",
                         "libgame_multi_opt2.so",
                         "libgame_multi_opt.so",
                         "libgame_multi.so",
@@ -712,7 +713,12 @@ class Plugin:
         if isinstance(manifest.get("lib_path"), str) and Path(manifest["lib_path"]).is_file():
             explicit_lib = Path(manifest["lib_path"])
         else:
-            for cand_name in ("libgame_multi_opt2.so", "libgame_multi_opt.so", "libgame_multi.so"):
+            for cand_name in (
+                "libgame_multi_opt3.so",
+                "libgame_multi_opt2.so",
+                "libgame_multi_opt.so",
+                "libgame_multi.so",
+            ):
                 cand_path = game_dir / cand_name
                 if cand_path.is_file():
                     explicit_lib = cand_path

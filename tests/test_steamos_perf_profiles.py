@@ -1265,9 +1265,11 @@ int main(int argc, char **argv) {
             tid = "01007EF00011E000"
             gdir = games_dir / tid
             gdir.mkdir(parents=True)
+            opt3_so = gdir / "libgame_multi_opt3.so"
             opt2_so = gdir / "libgame_multi_opt2.so"
             opt_so = gdir / "libgame_multi_opt.so"
             multi_so = gdir / "libgame_multi.so"
+            opt3_so.write_bytes(b"OPT3")
             opt2_so.write_bytes(b"OPT2")
             opt_so.write_bytes(b"OPT1")
             multi_so.write_bytes(b"BASE")
@@ -1291,9 +1293,13 @@ int main(int argc, char **argv) {
                 self.assertEqual([g["title_id"] for g in state["games"]], [tid])
 
                 args, env = plugin._build_launch_spec(tid)
-                self.assertEqual(args[4], str(opt2_so))
+                self.assertEqual(args[4], str(opt3_so))
                 self.assertEqual(env["RECOMPDECK_PATCH_ROMFS_DIR"], str(patch_romfs))
                 self.assertEqual(env["RECOMPDECK_DLC_DIR"], str(dlc_dir))
+
+                opt3_so.unlink()
+                args_opt2, _ = plugin._build_launch_spec(tid)
+                self.assertEqual(args_opt2[4], str(opt2_so))
 
                 opt2_so.unlink()
                 args_opt, _ = plugin._build_launch_spec(tid)
