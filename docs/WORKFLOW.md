@@ -12,16 +12,19 @@ This document summarizes the development rules, role split, and pull request wor
 
 ## Role Split
 
-- **Implementing agent (Claude by default):** Planning, issue authoring, implementation on dedicated branches, verification, an independent review pass before each pull request, and opening and updating pull requests.
+- **Claude:** Owns repository oversight. Claude reviews every pull request and checks it against these rules, whoever wrote it, and is the default implementing agent: planning, issue authoring, implementation on dedicated branches, verification, and opening and updating pull requests.
+- **Other implementing agents (for example Antigravity):** May implement tasks the project owner assigns them. Their pull requests go through the same Claude review before the owner merges.
 - **Project Owner:** Pull request approval and squash merging into `main`, repository and security settings, `v*` tags, and release publication.
 
 Agents never merge or approve pull requests, never push tags, never publish releases, and never change repository or security settings.
+
+Commit messages, commit trailers, pull request titles and bodies, and issues follow the same naming rule as the code: no third-party game titles or abbreviations, console or brand names, or emulator names. Co-author trailers name only the tools that actually wrote the change.
 
 ## Workflow
 
 1. Every task is an English issue or a work package listed in a tracking issue.
 2. The implementing agent branches from the latest `main`, implements the change, and verifies it with local checks, CI, and on-device checks where the change needs them.
-3. Before the pull request is opened, an independent review pass checks the diff. Its findings are fixed or answered in the pull request.
+3. Before the pull request is opened, an independent review pass checks the diff. Its findings are fixed or answered in the pull request. Claude reviews pull requests from other agents in the same way before the owner merges them.
 4. The pull request follows the pull request template and references its issue. Pull request bodies are written with `gh pr create --body-file`, never through shell-escaped strings.
 5. The project owner approves and squash-merges the pull request. A pull request that depends on an unmerged one waits for it; after that merge the agent rebases it on `main`.
 
